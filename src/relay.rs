@@ -11,7 +11,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::logger::Logger;
 use crate::oscquery::{
-    advertised_ipv4, DiscoveryStage, DiscoveryState, OscQueryService, SharedDiscoveryState,
+    DiscoveryStage, DiscoveryState, OscQueryService, SharedDiscoveryState,
 };
 use crate::portowner::{udp_port_owner, PortOwner};
 
@@ -226,7 +226,12 @@ impl RelayController {
         }
     }
 
-    pub fn start_fallback(&mut self, blocked_listen_port: u16) -> Result<u16, String> {
+    pub fn start_fallback(
+        &mut self,
+        blocked_listen_port: u16,
+        advertised_ip: std::net::Ipv4Addr,
+        advertised_is_override: bool,
+    ) -> Result<u16, String> {
         if self.is_running() {
             return Err("Relay is already running".to_string());
         }
@@ -243,10 +248,14 @@ impl RelayController {
         if let Some(ctx) = &self.repaint_ctx {
             discovery.set_repaint_ctx(ctx.clone());
         }
-        let oscquery =
-            OscQueryService::start(ephemeral_port, Arc::clone(&discovery), self.logger.clone())?;
+        let oscquery = OscQueryService::start(
+            ephemeral_port,
+            advertised_ip,
+            !advertised_is_override,
+            Arc::clone(&discovery),
+            self.logger.clone(),
+        )?;
         let http_port = oscquery.http_port();
-        let advertised_ip = advertised_ipv4();
 
         self.refresh_targets();
         self.spawn_relay(
@@ -462,6 +471,25 @@ mod tests {
     }
 
     #[test]
+    fn osc_message_pads_address_and_type_tags() {
+        // "/ping" is 5 bytes: +NUL, padded to 8. Type tags "," + NUL,
+        // padded to 4.
+        assert_eq!(
+            osc_message_no_args("/ping"),
+            b"/ping\0\0\0,\0\0\0".to_vec()
+        );
+        // "/a" is 2 bytes: +NUL, padded to 4.
+        assert_eq!(osc_message_no_args("/a"), b"/a\0\0,\0\0\0".to_vec());
+        // An address already a multiple of 4 still gets its NUL and a
+        // full 4 bytes of padding.
+        let msg = osc_message_no_args("/avatar/change");
+        assert_eq!(msg.len(), 20);
+        assert_eq!(&msg[..14], b"/avatar/change");
+        assert_eq!(&msg[14..16], b"\0\0");
+        assert_eq!(&msg[16..], b",\0\0\0");
+    }
+
+    #[test]
     fn local_host_detection() {
         let lan = std::net::Ipv4Addr::new(192, 168, 1, 10);
         assert!(is_local_host("127.0.0.1", lan));
@@ -505,6 +533,63 @@ fn resolve_target_ips(targets: &mut [RelayTarget], logger: &Logger) {
                 ));
             }
         }
+    }
+}
+
+/// Builds a minimal OSC 1.0 message: an address pattern and a type
+/// tag string for zero arguments, each NUL-terminated and padded to
+/// a multiple of 4 bytes.
+pub fn osc_message_no_args(address: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(address.len() + 8);
+    out.extend_from_slice(address.as_bytes());
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    // The type tag string for no arguments is just ",".
+    out.push(b',');
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+/// Sends one OSC "/ping" test packet to a destination from an
+/// ephemeral port, so it works whether or not the relay is running
+/// and never touches the listen port. The host is resolved with the
+/// same std path as target building. UDP is fire-and-forget: the log
+/// says the packet was sent, never that it arrived.
+pub fn send_test_packet(name: &str, host: &str, port: u16, logger: &Logger) {
+    if host.trim().is_empty() || port == 0 {
+        logger.push(format!(
+            "[{name}] Test packet not sent: host or port is not set"
+        ));
+        return;
+    }
+    let mut targets = [RelayTarget::new(name.to_string(), host.to_string(), port, true)];
+    // Logs a concrete resolve failure itself when the name does not
+    // resolve; nothing more to report in that case.
+    resolve_target_ips(&mut targets, logger);
+    let Some(addr) = targets[0].resolved_ip else {
+        return;
+    };
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().expect("static v6 bind address")
+    } else {
+        "0.0.0.0:0".parse().expect("static v4 bind address")
+    };
+    let packet = osc_message_no_args("/ping");
+    match std::net::UdpSocket::bind(bind) {
+        Ok(socket) => match socket.send_to(&packet, addr) {
+            Ok(_) => logger.push(format!(
+                "[{name}] Test packet sent to {addr} (UDP: sent only, delivery is not confirmed)"
+            )),
+            Err(err) => logger.push(format!("[{name}] Test packet to {addr} failed: {err}")),
+        },
+        Err(err) => logger.push(format!(
+            "[{name}] Test packet not sent: failed to open a UDP socket: {err}"
+        )),
     }
 }
 

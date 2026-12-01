@@ -149,6 +149,61 @@ pub fn advertised_ipv4() -> Ipv4Addr {
     }
 }
 
+/// What the fallback should advertise, decided from the user's
+/// override text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdvertisedAddress {
+    /// Blank override: use the automatically detected address.
+    Automatic,
+    /// The override parsed as an IPv4 address.
+    Override(Ipv4Addr),
+    /// Non-blank text that is not an IPv4 address. Carries the
+    /// trimmed text so the caller can name it in an error log.
+    Invalid(String),
+}
+
+pub fn advertised_address_choice(text: &str) -> AdvertisedAddress {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return AdvertisedAddress::Automatic;
+    }
+    match trimmed.parse::<Ipv4Addr>() {
+        Ok(ip) => AdvertisedAddress::Override(ip),
+        Err(_) => AdvertisedAddress::Invalid(trimmed.to_string()),
+    }
+}
+
+/// The outcome of applying the override text: the address the
+/// fallback advertises (the override when it parses, otherwise the
+/// automatically detected one), whether that address came from the
+/// override, and the offending text when the override was invalid so
+/// the caller can log the error. The user's text is never rewritten.
+pub struct AdvertisedResolution {
+    pub ip: Ipv4Addr,
+    pub is_override: bool,
+    pub invalid: Option<String>,
+}
+
+pub fn resolve_advertised(text: &str) -> AdvertisedResolution {
+    match advertised_address_choice(text) {
+        AdvertisedAddress::Automatic => AdvertisedResolution {
+            ip: advertised_ipv4(),
+            is_override: false,
+            invalid: None,
+        },
+        AdvertisedAddress::Override(ip) => AdvertisedResolution {
+            ip,
+            is_override: true,
+            invalid: None,
+        },
+        AdvertisedAddress::Invalid(text) => AdvertisedResolution {
+            ip: advertised_ipv4(),
+            is_override: false,
+            invalid: Some(text),
+        },
+    }
+}
+
 fn host_name() -> String {
     let raw = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -258,10 +313,11 @@ fn start_http_server(
 impl OscQueryService {
     pub fn start(
         udp_port: u16,
+        ip: Ipv4Addr,
+        addr_auto: bool,
         state: SharedDiscoveryState,
         logger: Logger,
     ) -> Result<Self, String> {
-        let ip = advertised_ipv4();
 
         // HTTP server for the OSCQuery tree.
         let mut http = start_http_server(udp_port, ip, state, logger)?;
@@ -289,9 +345,14 @@ impl OscQueryService {
             // mdns-sd uses a 120s TTL for host (SRV/A) records by default.
             // Its public API in 0.11 has no TTL setter; goodbye on unregister
             // still sends TTL=0 for every record.
+            // With addr_auto the daemon adds every interface address
+            // to the host records on top of `ip`. That is what the
+            // automatic mode wants, but an explicit override must be
+            // the only advertised address, so it turns addr_auto off.
             let info = match ServiceInfo::new(ty_domain, instance, &host, ip_str.as_str(), port, None)
             {
-                Ok(info) => info.enable_addr_auto(),
+                Ok(info) if addr_auto => info.enable_addr_auto(),
+                Ok(info) => info,
                 Err(err) => {
                     for name in &fullnames {
                         let _ = daemon.unregister(name);
@@ -429,6 +490,67 @@ mod tests {
         assert_eq!(node["FULL_PATH"], "/avatar");
         assert_eq!(node["ACCESS"], 3);
         assert!(node["CONTENTS"].is_object());
+    }
+
+    #[test]
+    fn advertised_choice_blank_is_automatic() {
+        assert_eq!(advertised_address_choice(""), AdvertisedAddress::Automatic);
+        assert_eq!(
+            advertised_address_choice("  "),
+            AdvertisedAddress::Automatic
+        );
+    }
+
+    #[test]
+    fn advertised_choice_valid_ipv4_is_override() {
+        assert_eq!(
+            advertised_address_choice("192.168.1.20"),
+            AdvertisedAddress::Override(Ipv4Addr::new(192, 168, 1, 20))
+        );
+        // Surrounding whitespace is not part of the address.
+        assert_eq!(
+            advertised_address_choice(" 10.0.0.2 "),
+            AdvertisedAddress::Override(Ipv4Addr::new(10, 0, 0, 2))
+        );
+    }
+
+    #[test]
+    fn advertised_choice_non_ipv4_is_invalid() {
+        assert_eq!(
+            advertised_address_choice("999.1.1.1"),
+            AdvertisedAddress::Invalid("999.1.1.1".to_string())
+        );
+        assert_eq!(
+            advertised_address_choice("example.com"),
+            AdvertisedAddress::Invalid("example.com".to_string())
+        );
+        // IPv6 is not accepted: the fallback advertises IPv4 only.
+        assert_eq!(
+            advertised_address_choice("::1"),
+            AdvertisedAddress::Invalid("::1".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_advertised_uses_override_without_error() {
+        let resolved = resolve_advertised("192.168.1.20");
+        assert_eq!(resolved.ip, Ipv4Addr::new(192, 168, 1, 20));
+        assert!(resolved.is_override);
+        assert_eq!(resolved.invalid, None);
+    }
+
+    #[test]
+    fn resolve_advertised_blank_is_automatic() {
+        let resolved = resolve_advertised("");
+        assert!(!resolved.is_override);
+        assert_eq!(resolved.invalid, None);
+    }
+
+    #[test]
+    fn resolve_advertised_invalid_falls_back_and_reports() {
+        let resolved = resolve_advertised("not-an-ip");
+        assert!(!resolved.is_override);
+        assert_eq!(resolved.invalid, Some("not-an-ip".to_string()));
     }
 
     #[test]

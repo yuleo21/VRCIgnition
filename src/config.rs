@@ -158,6 +158,11 @@ pub struct AppConfig {
     pub start_on_login: bool,
     #[serde(default)]
     pub minimize_to_tray: bool,
+    // Optional IPv4 address the OSCQuery fallback advertises instead of
+    // the automatically detected one (multi-NIC / VPN setups). Empty
+    // means automatic. Config files without this field load as empty.
+    #[serde(default)]
+    pub advertised_address_override: String,
     pub folders: Vec<String>,
     pub destinations: Vec<DestinationConfig>,
 }
@@ -223,6 +228,7 @@ impl Default for AppConfig {
             stop_apps_on_exit: false,
             start_on_login: false,
             minimize_to_tray: false,
+            advertised_address_override: String::new(),
             folders: Vec::new(),
             destinations: Vec::new(),
         }
@@ -628,6 +634,24 @@ mod tests {
         assert!(reloaded.start_on_login);
         assert!(reloaded.minimize_to_tray);
         assert!(reloaded.destinations[0].start_on_launch);
+    }
+
+    #[test]
+    fn advertised_address_override_defaults_to_empty() {
+        let raw = r#"{"listen_port": 9001, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert_eq!(config.advertised_address_override, "");
+        assert_eq!(AppConfig::default().advertised_address_override, "");
+    }
+
+    #[test]
+    fn advertised_address_override_roundtrips() {
+        let raw = r#"{"advertised_address_override": "192.168.1.20"}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert_eq!(config.advertised_address_override, "192.168.1.20");
+        let saved = serde_json::to_string(&config).expect("serialize");
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert_eq!(reloaded.advertised_address_override, "192.168.1.20");
     }
 
     #[test]

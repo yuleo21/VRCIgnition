@@ -64,6 +64,7 @@ pub struct OscRelayApp {
     logger: Logger,
     last_row_rects: Vec<(u64, egui::Rect)>,
     auto_oscquery_fallback: bool,
+    advertised_address_override: String,
     auto_start_relay: bool,
     stop_apps_on_exit: bool,
     start_on_login: bool,
@@ -113,6 +114,7 @@ impl OscRelayApp {
         }
 
         let auto_oscquery_fallback = loaded.config.auto_oscquery_fallback;
+        let advertised_address_override = loaded.config.advertised_address_override.clone();
         let auto_start_relay = loaded.config.auto_start_relay;
         let stop_apps_on_exit = loaded.config.stop_apps_on_exit;
         let start_on_login = loaded.config.start_on_login;
@@ -165,6 +167,7 @@ impl OscRelayApp {
             logger,
             last_row_rects: Vec::new(),
             auto_oscquery_fallback,
+            advertised_address_override,
             auto_start_relay,
             stop_apps_on_exit,
             start_on_login,
@@ -260,6 +263,7 @@ impl OscRelayApp {
             listen_port: self.listen_port,
             watch_interval_ms: self.watch_interval_ms,
             auto_oscquery_fallback: self.auto_oscquery_fallback,
+            advertised_address_override: self.advertised_address_override.clone(),
             auto_start_relay: self.auto_start_relay,
             stop_apps_on_exit: self.stop_apps_on_exit,
             start_on_login: self.start_on_login,
@@ -292,6 +296,7 @@ impl OscRelayApp {
             listen_port: self.listen_port,
             watch_interval_ms: self.watch_interval_ms,
             auto_oscquery_fallback: self.auto_oscquery_fallback,
+            advertised_address_override: self.advertised_address_override.clone(),
             auto_start_relay: self.auto_start_relay,
             stop_apps_on_exit: self.stop_apps_on_exit,
             start_on_login: self.start_on_login,
@@ -309,6 +314,13 @@ impl OscRelayApp {
             self.folders = cfg.folders;
         }
         ok
+    }
+
+    /// The address the OSCQuery fallback advertises: the override
+    /// when it parses as IPv4, otherwise the automatic one. Silent;
+    /// the fallback start logs an invalid override once.
+    fn effective_advertised_ip(&self) -> std::net::Ipv4Addr {
+        crate::oscquery::resolve_advertised(&self.advertised_address_override).ip
     }
 
     fn destination_points_at_listen_port(
@@ -397,12 +409,22 @@ impl OscRelayApp {
     }
 
     fn start_fallback_flow(&mut self) {
-        match self.relay.start_fallback(self.listen_port) {
+        let resolved = crate::oscquery::resolve_advertised(&self.advertised_address_override);
+        if let Some(text) = &resolved.invalid {
+            self.logger.push(format!(
+                "Advertised address override \"{text}\" is not a valid IPv4 address; using the automatic address for this fallback"
+            ));
+        }
+        let advertised_ip = resolved.ip;
+        match self
+            .relay
+            .start_fallback(self.listen_port, advertised_ip, resolved.is_override)
+        {
             Ok(ephemeral) => {
                 self.fallback_ephemeral_port = Some(ephemeral);
                 self.pending_conflict = None;
                 self.log_no_relay_targets_hint();
-                let local_ip = crate::oscquery::advertised_ipv4();
+                let local_ip = advertised_ip;
                 let names: Vec<String> = self
                     .destinations
                     .iter()
@@ -471,13 +493,7 @@ impl OscRelayApp {
 
             if let Some(id) = target_id {
                 if let Some(entry) = self.destinations.iter_mut().find(|d| d.id == id) {
-                    entry.config.exe_path = path_str.clone();
-                    if entry.config.name.trim().is_empty()
-                        || entry.config.name == "App"
-                        || entry.config.name == "Destination"
-                    {
-                        entry.config.name = stem;
-                    }
+                    retarget_entry_file(entry, &path);
                     self.logger.push(format!(
                         "[{}] Registered file: {path_str}",
                         entry.config.name
@@ -512,6 +528,7 @@ impl OscRelayApp {
         remove_idx: &mut Option<usize>,
         move_up_idx: &mut Option<usize>,
         move_down_idx: &mut Option<usize>,
+        test_idx: &mut Option<usize>,
         current_row_rects: &mut Vec<(u64, egui::Rect)>,
     ) {
         for &idx in idxs {
@@ -548,6 +565,9 @@ impl OscRelayApp {
             }
             if actions.move_down {
                 *move_down_idx = Some(idx);
+            }
+            if actions.test_packet {
+                *test_idx = Some(idx);
             }
             current_row_rects.push((entry_id, rect));
             ui.add_space(4.0);
@@ -731,6 +751,21 @@ impl OscRelayApp {
             });
 
             ui.horizontal(|ui| {
+                ui.label("Advertised address override:");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.advertised_address_override)
+                        .desired_width(120.0)
+                        .hint_text("Automatic"),
+                );
+                let resp = resp.on_hover_text(
+                    "The IPv4 address the OSCQuery fallback advertises to VRChat (mDNS and HOST_INFO). Blank means automatic detection. Set it only when the automatic address is wrong, for example with several network adapters or a VPN. A wrong value breaks discovery silently: VRChat will not find this app",
+                );
+                if resp.changed() {
+                    self.mark_config_dirty();
+                }
+            });
+
+            ui.horizontal(|ui| {
                 if ui
                     .checkbox(
                         &mut self.stop_apps_on_exit,
@@ -830,7 +865,7 @@ impl OscRelayApp {
                         "Listen port {} is in use by {owner_text}. VRChat will also send to that app. Use OSCQuery fallback instead?",
                         conflict.port
                     );
-                    let local_ip = crate::oscquery::advertised_ipv4();
+                    let local_ip = self.effective_advertised_ip();
                     let has_port_destination = self.destinations.iter().any(|d| {
                         self.destination_points_at_listen_port(&d.config, local_ip)
                     });
@@ -990,6 +1025,7 @@ impl eframe::App for OscRelayApp {
         let mut stop_idx: Option<usize> = None;
         let mut move_up_idx: Option<usize> = None;
         let mut move_down_idx: Option<usize> = None;
+        let mut test_idx: Option<usize> = None;
         let mut undo_delete = false;
         let mut folder_actions: Vec<PendingFolderAction> = Vec::new();
         let mut pending_drop: Option<(u64, Option<String>)> = None;
@@ -1178,6 +1214,7 @@ impl eframe::App for OscRelayApp {
                                                 &mut remove_idx,
                                                 &mut move_up_idx,
                                                 &mut move_down_idx,
+                                                &mut test_idx,
                                                 &mut current_row_rects,
                                             );
                                         });
@@ -1203,6 +1240,7 @@ impl eframe::App for OscRelayApp {
                                             &mut remove_idx,
                                             &mut move_up_idx,
                                             &mut move_down_idx,
+                                            &mut test_idx,
                                             &mut current_row_rects,
                                         );
                                     } else {
@@ -1220,6 +1258,7 @@ impl eframe::App for OscRelayApp {
                                                     &mut remove_idx,
                                                     &mut move_up_idx,
                                                     &mut move_down_idx,
+                                                    &mut test_idx,
                                                     &mut current_row_rects,
                                                 );
                                             });
@@ -1252,6 +1291,15 @@ impl eframe::App for OscRelayApp {
             let entry = &self.destinations[idx];
             self.launcher
                 .stop(entry.id, &entry.config.name, &self.logger);
+        }
+        if let Some(idx) = test_idx {
+            let entry = &self.destinations[idx];
+            crate::relay::send_test_packet(
+                &entry.config.name,
+                &entry.config.host,
+                entry.config.port,
+                &self.logger,
+            );
         }
         if let Some(idx) = remove_idx {
             let entry = self.destinations.remove(idx);
@@ -1430,6 +1478,7 @@ struct DestinationUiActions {
     remove: bool,
     move_up: bool,
     move_down: bool,
+    test_packet: bool,
 }
 
 /// Renders one destination row. Changes and button presses are reported
@@ -1466,7 +1515,7 @@ fn show_destination(
             ui.label("Name");
             // The name field takes the space left over by the fixed-size
             // controls that follow it on this row.
-            let tail_reserve = if use_osc { 590.0 } else { 532.0 };
+            let tail_reserve = if use_osc { 710.0 } else { 532.0 };
             let name_width = (ui.available_width() - tail_reserve).max(120.0);
             if ui
                 .add(egui::TextEdit::singleline(&mut entry.config.name).desired_width(name_width))
@@ -1526,6 +1575,18 @@ fn show_destination(
                 entry.port_text = entry.config.port.to_string();
             }
 
+            if use_osc {
+                if ui
+                    .button("Send test packet")
+                    .on_hover_text(
+                        "Send one OSC /ping packet to this app's host and port to check the address is reachable",
+                    )
+                    .clicked()
+                {
+                    actions.test_packet = true;
+                }
+            }
+
             ui.separator();
 
             if is_proc_running {
@@ -1569,9 +1630,10 @@ fn show_destination(
 
         ui.horizontal(|ui| {
             ui.label("File");
-            // The path field takes the space left over by the Args and
-            // Working Dir controls that follow it on this row.
-            let file_width = (ui.available_width() - 450.0).max(140.0);
+            // The path field takes the space left over by the Browse
+            // button and the Args and Working Dir controls that follow
+            // it on this row.
+            let file_width = (ui.available_width() - 516.0).max(140.0);
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut entry.config.exe_path)
@@ -1581,6 +1643,17 @@ fn show_destination(
                 .changed()
             {
                 actions.changed = true;
+            }
+
+            if ui
+                .button("Browse")
+                .on_hover_text("Pick a file to replace this app's file")
+                .clicked()
+            {
+                if let Some(path) = pick_file_dialog() {
+                    retarget_entry_file(entry, &path);
+                    actions.changed = true;
+                }
             }
 
             ui.label("Args");
@@ -1836,6 +1909,49 @@ mod tests {
     }
 
     #[test]
+    fn untouched_name_covers_defaults_and_current_file_stem() {
+        assert!(name_is_untouched("", "C:/tools/foo.exe"));
+        assert!(name_is_untouched("  ", "C:/tools/foo.exe"));
+        assert!(name_is_untouched("App", "C:/tools/foo.exe"));
+        assert!(name_is_untouched("Destination", "C:/tools/foo.exe"));
+        // The name still matches the file it points at.
+        assert!(name_is_untouched("foo", "C:/tools/foo.exe"));
+        assert!(name_is_untouched("My Tool", "C:/tools/My Tool.exe"));
+        // A name the user typed, or one matching a different file.
+        assert!(!name_is_untouched("Custom", "C:/tools/foo.exe"));
+        assert!(!name_is_untouched("foo", "C:/tools/bar.exe"));
+        // No current file: a non-default name cannot be a file stem.
+        assert!(!name_is_untouched("foo", ""));
+    }
+
+    #[test]
+    fn retarget_renames_untouched_entry_and_keeps_custom_name() {
+        let mut entry = DestinationEntry::from_config(
+            1,
+            DestinationConfig {
+                name: "foo".to_string(),
+                exe_path: "C:/tools/foo.exe".to_string(),
+                ..Default::default()
+            },
+        );
+        retarget_entry_file(&mut entry, Path::new("C:/other/bar.py"));
+        assert_eq!(entry.config.exe_path, "C:/other/bar.py");
+        assert_eq!(entry.config.name, "bar");
+
+        let mut entry = DestinationEntry::from_config(
+            2,
+            DestinationConfig {
+                name: "My Launcher".to_string(),
+                exe_path: "C:/tools/foo.exe".to_string(),
+                ..Default::default()
+            },
+        );
+        retarget_entry_file(&mut entry, Path::new("C:/other/bar.py"));
+        assert_eq!(entry.config.exe_path, "C:/other/bar.py");
+        assert_eq!(entry.config.name, "My Launcher");
+    }
+
+    #[test]
     fn destination_from_file_sets_name_path_and_defaults() {
         let cfg = destination_from_file(Path::new("C:/tools/My Tool.exe"), 9007);
         assert_eq!(cfg.name, "My Tool");
@@ -1911,6 +2027,28 @@ fn app_name_from_path(path: &Path) -> String {
         return name.to_string();
     }
     "App".to_string()
+}
+
+/// Whether an entry's name was left as the software set it, rather
+/// than typed by the user: empty, a default name ("App", or the
+/// pre-v7 "Destination"), or the stem of the file the entry
+/// currently points at. Untouched names follow the file when it is
+/// replaced; a name the user chose is kept.
+fn name_is_untouched(name: &str, current_exe_path: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name == "App" || name == "Destination" {
+        return true;
+    }
+    !current_exe_path.is_empty() && name == app_name_from_path(Path::new(current_exe_path))
+}
+
+/// Points an entry at a new file (file drop or the Browse button),
+/// renaming it after the new file when its name is untouched.
+fn retarget_entry_file(entry: &mut DestinationEntry, path: &Path) {
+    if name_is_untouched(&entry.config.name, &entry.config.exe_path) {
+        entry.config.name = app_name_from_path(path);
+    }
+    entry.config.exe_path = path.to_string_lossy().to_string();
 }
 
 /// A new entry for a picked or dropped file, named after the file.
