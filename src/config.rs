@@ -19,6 +19,8 @@ pub struct DestinationConfig {
     pub working_dir: Option<String>,
     pub start_on_hmd_connect: bool,
     pub stop_on_hmd_disconnect: bool,
+    pub start_on_steamvr_start: bool,
+    pub stop_on_steamvr_stop: bool,
 }
 
 impl Default for DestinationConfig {
@@ -33,6 +35,8 @@ impl Default for DestinationConfig {
             working_dir: None,
             start_on_hmd_connect: false,
             stop_on_hmd_disconnect: false,
+            start_on_steamvr_start: false,
+            stop_on_steamvr_stop: false,
         }
     }
 }

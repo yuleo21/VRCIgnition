@@ -49,6 +49,7 @@ pub struct OscRelayApp {
     launcher: Launcher,
     watcher: HmdWatcher,
     last_hmd_connected: bool,
+    last_steamvr_running: bool,
     logger: Logger,
     last_row_rects: Vec<(u64, egui::Rect)>,
 }
@@ -101,6 +102,7 @@ impl OscRelayApp {
             launcher: Launcher::default(),
             watcher,
             last_hmd_connected: false,
+            last_steamvr_running: false,
             logger,
             last_row_rects: Vec::new(),
         }
@@ -216,6 +218,30 @@ impl OscRelayApp {
             self.save_current_config();
         }
     }
+
+    fn handle_trigger_transition(
+        &mut self,
+        was_active: bool,
+        is_active: bool,
+        should_start: impl Fn(&DestinationConfig) -> bool,
+        should_stop: impl Fn(&DestinationConfig) -> bool,
+    ) {
+        if !was_active && is_active {
+            for entry in &self.destinations {
+                if should_start(&entry.config) && !self.launcher.is_running(entry.id) {
+                    self.launcher
+                        .start(entry.id, &entry.config, self.listen_port, &self.logger);
+                }
+            }
+        } else if was_active && !is_active {
+            for entry in &self.destinations {
+                if should_stop(&entry.config) && self.launcher.is_running(entry.id) {
+                    self.launcher
+                        .stop(entry.id, &entry.config.name, &self.logger);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for OscRelayApp {
@@ -223,22 +249,21 @@ impl eframe::App for OscRelayApp {
         self.launcher.poll_exits(&self.logger);
         let hmd_status = self.watcher.status();
 
-        if !self.last_hmd_connected && hmd_status.hmd_connected {
-            for entry in &self.destinations {
-                if entry.config.start_on_hmd_connect && !self.launcher.is_running(entry.id) {
-                    self.launcher
-                        .start(entry.id, &entry.config, self.listen_port, &self.logger);
-                }
-            }
-        } else if self.last_hmd_connected && !hmd_status.hmd_connected {
-            for entry in &self.destinations {
-                if entry.config.stop_on_hmd_disconnect && self.launcher.is_running(entry.id) {
-                    self.launcher
-                        .stop(entry.id, &entry.config.name, &self.logger);
-                }
-            }
-        }
+        self.handle_trigger_transition(
+            self.last_hmd_connected,
+            hmd_status.hmd_connected,
+            |c| c.start_on_hmd_connect,
+            |c| c.stop_on_hmd_disconnect,
+        );
         self.last_hmd_connected = hmd_status.hmd_connected;
+
+        self.handle_trigger_transition(
+            self.last_steamvr_running,
+            hmd_status.steamvr_running,
+            |c| c.start_on_steamvr_start,
+            |c| c.stop_on_steamvr_stop,
+        );
+        self.last_steamvr_running = hmd_status.steamvr_running;
 
         let is_relay_running = self.relay.is_running();
 
@@ -310,6 +335,14 @@ impl eframe::App for OscRelayApp {
                     ui.colored_label(egui::Color32::from_rgb(80, 200, 120), text);
                 } else {
                     ui.colored_label(egui::Color32::GRAY, "Not connected");
+                }
+
+                ui.separator();
+                ui.label("SteamVR:");
+                if hmd_status.steamvr_running {
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                } else {
+                    ui.colored_label(egui::Color32::GRAY, "Not running");
                 }
             });
             ui.add_space(4.0);
@@ -528,6 +561,24 @@ impl eframe::App for OscRelayApp {
                                         .checkbox(
                                             &mut entry.config.stop_on_hmd_disconnect,
                                             "Stop on HMD disconnect",
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut entry.config.start_on_steamvr_start,
+                                            "Start on SteamVR start",
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut entry.config.stop_on_steamvr_stop,
+                                            "Stop on SteamVR stop",
                                         )
                                         .changed()
                                     {
