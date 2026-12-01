@@ -2,14 +2,21 @@
 
 mod app;
 mod config;
+mod instance;
 mod launcher;
 mod logger;
+mod oscquery;
+mod portowner;
 mod relay;
 mod watcher;
 
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    if !instance::check_single_instance() {
+        instance::notify_already_running();
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VRC Tool Switcher")

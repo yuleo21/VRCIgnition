@@ -1,0 +1,440 @@
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use mdns_sd::{ServiceDaemon, ServiceInfo};
+
+const APP_NAME: &str = "VRC Tool Switcher";
+const MAX_REQUEST_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryStage {
+    WaitingForQuery,
+    TreeFetched,
+    Receiving,
+}
+
+impl fmt::Display for DiscoveryStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WaitingForQuery => write!(f, "Waiting for VRChat lookup"),
+            Self::TreeFetched => write!(f, "VRChat fetched the OSCQuery tree"),
+            Self::Receiving => write!(f, "Receiving packets"),
+        }
+    }
+}
+
+pub struct DiscoveryState {
+    stage: Mutex<DiscoveryStage>,
+}
+
+impl DiscoveryState {
+    pub fn new() -> Self {
+        Self {
+            stage: Mutex::new(DiscoveryStage::WaitingForQuery),
+        }
+    }
+
+    pub fn stage(&self) -> DiscoveryStage {
+        self.stage
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or(DiscoveryStage::WaitingForQuery)
+    }
+
+    pub fn set_tree_fetched(&self) {
+        if let Ok(mut guard) = self.stage.lock() {
+            if *guard == DiscoveryStage::WaitingForQuery {
+                *guard = DiscoveryStage::TreeFetched;
+            }
+        }
+    }
+
+    pub fn set_receiving(&self) {
+        if let Ok(mut guard) = self.stage.lock() {
+            *guard = DiscoveryStage::Receiving;
+        }
+    }
+}
+
+pub type SharedDiscoveryState = Arc<DiscoveryState>;
+
+pub struct OscQueryService {
+    daemon: Option<ServiceDaemon>,
+    fullnames: Vec<String>,
+    http_stop: Arc<AtomicBool>,
+    http_handle: Option<JoinHandle<()>>,
+    http_port: u16,
+}
+
+impl OscQueryService {
+    pub fn http_port(&self) -> u16 {
+        self.http_port
+    }
+}
+
+pub fn advertised_ipv4() -> Ipv4Addr {
+    let socket = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(_) => return Ipv4Addr::LOCALHOST,
+    };
+    if socket.connect("8.8.8.8:80").is_err() {
+        return Ipv4Addr::LOCALHOST;
+    }
+    match socket.local_addr() {
+        Ok(addr) => match addr.ip() {
+            IpAddr::V4(ip) if !ip.is_unspecified() => ip,
+            _ => Ipv4Addr::LOCALHOST,
+        },
+        Err(_) => Ipv4Addr::LOCALHOST,
+    }
+}
+
+fn host_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "pc".to_string());
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('-');
+    if cleaned.is_empty() {
+        "vrc-tool-switcher".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn instance_name() -> String {
+    // Simple FNV-1a hash of the host name, used as a short disambiguator.
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in host_name().bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{APP_NAME}-{:04x}", hash & 0xffff)
+}
+
+fn host_info_json(udp_port: u16, ip: Ipv4Addr) -> serde_json::Value {
+    serde_json::json!({
+        "NAME": APP_NAME,
+        "OSC_IP": ip.to_string(),
+        "OSC_PORT": udp_port,
+        "OSC_TRANSPORT": "UDP",
+        "EXTENSIONS": {
+            "ACCESS": true,
+            "VALUE": true,
+            "RANGE": true,
+            "TYPE": true,
+            "DESCRIPTION": true
+        }
+    })
+}
+
+fn avatar_node_json() -> serde_json::Value {
+    serde_json::json!({
+        "DESCRIPTION": "Avatar parameters",
+        "FULL_PATH": "/avatar",
+        "ACCESS": 3,
+        "CONTENTS": {
+            "parameters": {
+                "DESCRIPTION": "Avatar parameters",
+                "FULL_PATH": "/avatar/parameters",
+                "ACCESS": 3
+            },
+            "change": {
+                "DESCRIPTION": "Avatar change",
+                "FULL_PATH": "/avatar/change",
+                "ACCESS": 3,
+                "TYPE": "s"
+            }
+        }
+    })
+}
+
+fn full_tree_json() -> serde_json::Value {
+    serde_json::json!({
+        "DESCRIPTION": APP_NAME,
+        "FULL_PATH": "/",
+        "ACCESS": 0,
+        "CONTENTS": {
+            "avatar": avatar_node_json()
+        }
+    })
+}
+
+fn start_http_server(
+    udp_port: u16,
+    ip: Ipv4Addr,
+    state: SharedDiscoveryState,
+) -> Result<(u16, Arc<AtomicBool>, JoinHandle<()>), String> {
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|err| format!("Failed to start OSCQuery HTTP server: {err}"))?;
+    let http_port = listener
+        .local_addr()
+        .map_err(|err| format!("Failed to read OSCQuery HTTP port: {err}"))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("Failed to configure OSCQuery HTTP server: {err}"))?;
+
+    let http_stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&http_stop);
+    let http_handle = thread::Builder::new()
+        .name("oscquery-http".to_string())
+        .spawn(move || {
+            http_loop(listener, stop_flag, state, udp_port, ip);
+        })
+        .map_err(|err| format!("Failed to spawn OSCQuery HTTP thread: {err}"))?;
+
+    Ok((http_port, http_stop, http_handle))
+}
+
+impl OscQueryService {
+    pub fn start(udp_port: u16, state: SharedDiscoveryState) -> Result<Self, String> {
+        let ip = advertised_ipv4();
+
+        // HTTP server for the OSCQuery tree.
+        let (http_port, http_stop, http_handle) = start_http_server(udp_port, ip, state)?;
+
+        // mDNS advertisement for both services, with one shared instance name.
+        let daemon = match ServiceDaemon::new() {
+            Ok(d) => d,
+            Err(err) => {
+                http_stop.store(true, Ordering::SeqCst);
+                let _ = http_handle.join();
+                return Err(format!("Failed to start mDNS daemon: {err}"));
+            }
+        };
+
+        let instance = instance_name();
+        let host = format!("{}.local.", host_name());
+        let ip_str = ip.to_string();
+
+        let mut fullnames: Vec<String> = Vec::new();
+        let services = [
+            ("_osc._udp.local.", udp_port),
+            ("_oscjson._tcp.local.", http_port),
+        ];
+        for (ty_domain, port) in services {
+            // mdns-sd uses a 120s TTL for host (SRV/A) records by default.
+            // Its public API in 0.11 has no TTL setter; goodbye on unregister
+            // still sends TTL=0 for every record.
+            let info = match ServiceInfo::new(ty_domain, &instance, &host, ip_str.as_str(), port, None)
+            {
+                Ok(info) => info.enable_addr_auto(),
+                Err(err) => {
+                    for name in &fullnames {
+                        let _ = daemon.unregister(name);
+                    }
+                    let _ = daemon.shutdown();
+                    http_stop.store(true, Ordering::SeqCst);
+                    let _ = http_handle.join();
+                    return Err(format!("Failed to build mDNS service info: {err}"));
+                }
+            };
+            let fullname = info.get_fullname().to_string();
+            if let Err(err) = daemon.register(info) {
+                for name in &fullnames {
+                    let _ = daemon.unregister(name);
+                }
+                let _ = daemon.shutdown();
+                http_stop.store(true, Ordering::SeqCst);
+                let _ = http_handle.join();
+                return Err(format!("Failed to register mDNS service: {err}"));
+            }
+            fullnames.push(fullname);
+        }
+
+        Ok(Self {
+            daemon: Some(daemon),
+            fullnames,
+            http_stop,
+            http_handle: Some(http_handle),
+            http_port,
+        })
+    }
+}
+
+impl Drop for OscQueryService {
+    fn drop(&mut self) {
+        self.http_stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.http_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(daemon) = self.daemon.take() {
+            for name in &self.fullnames {
+                let _ = daemon.unregister(name);
+            }
+            let _ = daemon.shutdown();
+        }
+    }
+}
+
+fn http_loop(
+    listener: TcpListener,
+    stop_flag: Arc<AtomicBool>,
+    state: SharedDiscoveryState,
+    udp_port: u16,
+    ip: Ipv4Addr,
+) {
+    while !stop_flag.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                handle_http_connection(stream, &state, udp_port, ip);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn handle_http_connection(
+    mut stream: std::net::TcpStream,
+    state: &SharedDiscoveryState,
+    udp_port: u16,
+    ip: Ipv4Addr,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let mut buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    while buf.len() < MAX_REQUEST_BYTES && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return,
+        }
+    }
+
+    let request = String::from_utf8_lossy(&buf);
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/").to_string();
+    if method != "GET" {
+        write_response(&mut stream, 405, "Method Not Allowed", "{}");
+        return;
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target.as_str(), ""),
+    };
+
+    let (status, reason, body) = if path == "/" && query.contains("HOST_INFO") {
+        (200, "OK", host_info_json(udp_port, ip).to_string())
+    } else if path == "/" {
+        (200, "OK", full_tree_json().to_string())
+    } else if path == "/avatar" {
+        (200, "OK", avatar_node_json().to_string())
+    } else {
+        (404, "Not Found", "{}".to_string())
+    };
+
+    if status == 200 {
+        state.set_tree_fetched();
+    }
+    write_response(&mut stream, status, reason, &body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_node_has_write_access_and_object_contents() {
+        let node = avatar_node_json();
+        assert_eq!(node["FULL_PATH"], "/avatar");
+        assert_eq!(node["ACCESS"], 3);
+        assert!(node["CONTENTS"].is_object());
+    }
+
+    #[test]
+    fn host_info_has_required_keys() {
+        let info = host_info_json(49152, Ipv4Addr::LOCALHOST);
+        assert_eq!(info["NAME"], APP_NAME);
+        assert_eq!(info["OSC_IP"], "127.0.0.1");
+        assert_eq!(info["OSC_PORT"], 49152);
+        assert_eq!(info["OSC_TRANSPORT"], "UDP");
+        assert_eq!(info["EXTENSIONS"]["ACCESS"], true);
+        assert_eq!(info["EXTENSIONS"]["TYPE"], true);
+    }
+
+    #[test]
+    fn full_tree_contains_avatar() {
+        let tree = full_tree_json();
+        assert_eq!(tree["FULL_PATH"], "/");
+        assert_eq!(tree["CONTENTS"]["avatar"]["FULL_PATH"], "/avatar");
+    }
+
+    fn http_get(port: u16, target: &str) -> String {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stream.write_all(request.as_bytes()).expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+        response
+    }
+
+    #[test]
+    fn http_endpoints_respond_and_advance_stage() {
+        // Exercises the HTTP layer only; mDNS registration is covered by
+        // real-machine checks (this test environment blocks multicast).
+        let state: SharedDiscoveryState = Arc::new(DiscoveryState::new());
+        let (port, stop_flag, handle) =
+            start_http_server(49_555, Ipv4Addr::LOCALHOST, Arc::clone(&state))
+                .expect("start http server");
+        assert!(port > 0);
+        assert_eq!(state.stage(), DiscoveryStage::WaitingForQuery);
+
+        let root = http_get(port, "/");
+        assert!(root.starts_with("HTTP/1.1 200"), "root: {root}");
+        assert!(root.contains("\"/avatar\""));
+
+        let host_info = http_get(port, "/?HOST_INFO");
+        assert!(host_info.starts_with("HTTP/1.1 200"), "host_info: {host_info}");
+        assert!(host_info.contains("\"OSC_PORT\":49555"));
+
+        let avatar = http_get(port, "/avatar");
+        assert!(avatar.starts_with("HTTP/1.1 200"), "avatar: {avatar}");
+        assert!(avatar.contains("\"ACCESS\":3"));
+
+        let missing = http_get(port, "/nope");
+        assert!(missing.starts_with("HTTP/1.1 404"), "missing: {missing}");
+
+        assert_eq!(state.stage(), DiscoveryStage::TreeFetched);
+        state.set_receiving();
+        assert_eq!(state.stage(), DiscoveryStage::Receiving);
+
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+}
+
+fn write_response(stream: &mut std::net::TcpStream, status: u16, reason: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}

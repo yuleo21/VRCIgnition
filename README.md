@@ -9,6 +9,8 @@ A launcher for VRChat-related tools with OSC routing and automatic start/stop on
 In development. Initial draft for Phase 1 (core launcher, OSC routing, and launch arguments).
 See [SPEC.md](SPEC.md) for the specification.
 
+If the OSC listen port is already in use, the app names the process holding it and can fall back to OSCQuery reception on an ephemeral port after confirmation. Automatic fallback is an opt-in setting and is off by default.
+
 ## Build
 
 ```

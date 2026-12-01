@@ -1,6 +1,6 @@
-# VRC Tool Switcher Specification v2
+# VRC Tool Switcher Specification v3
 
-Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design).
+Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6, 2026-12-01).
 Implementation led by agy; Muse handles specification, design, and verification.
 
 ## Naming (derived from naming conventions, finalized on 2026-12-01 after AI verification)
@@ -75,17 +75,31 @@ Per registered app, allow toggling "start on connect" (on/off) and "stop on disc
 - Per registered app, allow toggling "start on SteamVR start" (on/off) and "stop on SteamVR exit" (on/off)
 - HMD connection detection via Steam Link (2.4) and SteamVR detection overlap since both watch vrcompositor. Do not launch an already-running app twice
 
+### 2.6 OSCQuery Fallback (on listen-port conflict)
+
+- Trigger: only when binding the configured listen port fails with AddrInUse. The fixed-port path stays the default and the normal path.
+- Default flow is notify-and-ask: the GUI names the process that owns the listen port (Windows UDP table lookup) and asks for confirmation before the fallback starts. If no process owns the port (possible with Windows excluded port ranges), the message says so instead of naming a process.
+- An opt-in setting `auto_oscquery_fallback` (default off, persisted in config.json) skips the confirmation and starts the fallback as soon as the conflict is detected.
+- Single-instance guard: a Windows named mutex keeps a second instance of this app from starting at all. If the listen port turns out to be held by this same app, the fallback is never offered; the user is only notified.
+- In fallback mode the relay binds an ephemeral UDP port (port 0) and advertises it via OSCQuery: mDNS services `_osc._udp` and `_oscjson._tcp` with identical instance names, plus a small read-only HTTP server for the OSCQuery tree (`GET /`, `GET /?HOST_INFO`, `GET /avatar` with ACCESS 3). VRChat discovers the app and sends avatar OSC to the ephemeral port.
+- The layer is thin on purpose: mDNS plus HTTP only. The raw-byte relay path is unchanged; packets are never parsed as OSC.
+- mDNS hygiene: host records use a short TTL (120 s); stopping the relay unregisters the services, which sends goodbye (TTL=0) records.
+- Duplicate-delivery guard: VRChat sends both to whoever holds the fixed port and to OSCQuery-discovered ports. While the fallback is active, destinations that point at the configured listen port on a local host are skipped and warned about, because relaying to them would deliver every packet twice.
+- No automatic switch-back: if the fixed port frees up mid-session, the relay stays in fallback mode. A manual "Retry fixed port" button stops the fallback and tries the fixed port again.
+- Discovery status in the GUI (fallback mode): "Waiting for VRChat lookup", then "VRChat fetched the OSCQuery tree", then "Receiving packets", so a silent discovery failure (firewall, Public network profile, VPN) is visible instead of looking like a healthy relay.
+
 ## 3. GUI and Settings
 
 - GUI uses egui. Shows the registered apps list (button, name, enabled checkbox, OSC destination, auto-start settings), listen port input, relay start/stop, RX/TX packet counts, and log view
 - Settings are saved to a JSON file in the same folder as the exe. Loaded on startup and saved on change. If the config file is corrupted, start with default settings and report it (do not fail to start)
-- Config fields: listen port, watch interval, array of registered apps (name, exe path, args template, working directory, OSC destination host/port/enabled, start on HMD connect, stop on HMD disconnect, start on SteamVR start, stop on SteamVR exit)
+- Config fields: listen port, watch interval, auto OSCQuery fallback (on/off, default off), array of registered apps (name, exe path, args template, working directory, OSC destination host/port/enabled, start on HMD connect, stop on HMD disconnect, start on SteamVR start, stop on SteamVR exit)
 
 ## 4. Implementation Order
 
 1. Phase 1: Core launcher + OSC routing + launch arguments (2.1-2.3). Draft implemented, under review
 2. Phase 2: HMD connection detection and auto start/stop (2.4)
 3. Phase 3: SteamVR start/exit detection and auto start/stop (2.5)
+4. OSCQuery fallback on listen-port conflict (2.6)
 
 ## 5. Items to Check
 

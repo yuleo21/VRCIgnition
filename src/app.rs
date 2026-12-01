@@ -6,7 +6,7 @@ use eframe::egui;
 use crate::config::{self, AppConfig, DestinationConfig};
 use crate::launcher::Launcher;
 use crate::logger::Logger;
-use crate::relay::{RelayController, RelayTarget};
+use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::watcher::HmdWatcher;
 
 struct DestinationEntry {
@@ -52,6 +52,9 @@ pub struct OscRelayApp {
     last_steamvr_running: bool,
     logger: Logger,
     last_row_rects: Vec<(u64, egui::Rect)>,
+    auto_oscquery_fallback: bool,
+    pending_conflict: Option<PortConflict>,
+    fallback_ephemeral_port: Option<u16>,
 }
 
 impl OscRelayApp {
@@ -65,6 +68,8 @@ impl OscRelayApp {
         if let Some(warning) = loaded.warning {
             logger.push(warning);
         }
+
+        let auto_oscquery_fallback = loaded.config.auto_oscquery_fallback;
 
         let mut next_id = 1_u64;
         let destinations: Vec<DestinationEntry> = loaded
@@ -105,6 +110,9 @@ impl OscRelayApp {
             last_steamvr_running: false,
             logger,
             last_row_rects: Vec::new(),
+            auto_oscquery_fallback,
+            pending_conflict: None,
+            fallback_ephemeral_port: None,
         }
     }
 
@@ -143,10 +151,67 @@ impl OscRelayApp {
         let cfg = AppConfig {
             listen_port: self.listen_port,
             watch_interval_ms: self.watch_interval_ms,
+            auto_oscquery_fallback: self.auto_oscquery_fallback,
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
         };
         if let Err(err) = config::save_config(&self.config_path, &cfg) {
             self.logger.push(err);
+        }
+    }
+
+    fn destination_points_at_listen_port(&self, cfg: &DestinationConfig) -> bool {
+        if cfg.port != self.listen_port {
+            return false;
+        }
+        let host = cfg.host.trim();
+        host == "127.0.0.1"
+            || host.eq_ignore_ascii_case("localhost")
+            || host == "0.0.0.0"
+            || host == "::1"
+    }
+
+    fn start_relay_flow(&mut self) {
+        match self.relay.start(self.listen_port) {
+            StartOutcome::Started => {
+                self.pending_conflict = None;
+                self.fallback_ephemeral_port = None;
+            }
+            StartOutcome::PortInUse(conflict) => {
+                if conflict.owner_is_self {
+                    self.logger.push(
+                        "Listen port is held by another VRC Tool Switcher instance; not starting OSCQuery fallback",
+                    );
+                } else if self.auto_oscquery_fallback {
+                    self.start_fallback_flow();
+                } else {
+                    self.pending_conflict = Some(conflict);
+                }
+            }
+            StartOutcome::Failed => {}
+        }
+    }
+
+    fn start_fallback_flow(&mut self) {
+        match self.relay.start_fallback(self.listen_port) {
+            Ok(ephemeral) => {
+                self.fallback_ephemeral_port = Some(ephemeral);
+                self.pending_conflict = None;
+                let names: Vec<String> = self
+                    .destinations
+                    .iter()
+                    .filter(|d| self.destination_points_at_listen_port(&d.config))
+                    .map(|d| d.config.name.clone())
+                    .collect();
+                for name in names {
+                    self.logger.push(format!(
+                        "Destination {name} points at listen port {}; it is skipped while OSCQuery fallback is active (duplicate delivery)",
+                        self.listen_port
+                    ));
+                }
+            }
+            Err(msg) => {
+                self.logger.push(msg);
+            }
         }
     }
 
@@ -266,8 +331,10 @@ impl eframe::App for OscRelayApp {
         self.last_steamvr_running = hmd_status.steamvr_running;
 
         let is_relay_running = self.relay.is_running();
+        let relay_mode = self.relay.mode();
+        let discovery_stage = self.relay.discovery_stage();
 
-        if is_relay_running || self.launcher.has_running() {
+        if is_relay_running || self.launcher.has_running() || self.pending_conflict.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
@@ -312,11 +379,31 @@ impl eframe::App for OscRelayApp {
                 if is_relay_running {
                     if ui.button("Stop Relay").clicked() {
                         self.relay.stop();
+                        self.fallback_ephemeral_port = None;
                     }
-                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                    if relay_mode == Some(RelayMode::OscQueryFallback) {
+                        let ephemeral = self
+                            .fallback_ephemeral_port
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "?".to_string());
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 200, 120),
+                            format!("Running (OSCQuery fallback, UDP {ephemeral})"),
+                        );
+                        if let Some(stage) = discovery_stage {
+                            ui.label(stage.to_string());
+                        }
+                        if ui.button("Retry fixed port").clicked() {
+                            self.relay.stop();
+                            self.fallback_ephemeral_port = None;
+                            self.start_relay_flow();
+                        }
+                    } else {
+                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                    }
                 } else {
                     if ui.button("Start Relay").clicked() {
-                        let _ = self.relay.start(self.listen_port);
+                        self.start_relay_flow();
                     }
                     ui.colored_label(egui::Color32::GRAY, "Stopped");
                 }
@@ -345,6 +432,52 @@ impl eframe::App for OscRelayApp {
                     ui.colored_label(egui::Color32::GRAY, "Not running");
                 }
             });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut self.auto_oscquery_fallback, "Auto OSCQuery fallback")
+                    .on_hover_text(
+                        "Start OSCQuery fallback without asking when the listen port is in use",
+                    )
+                    .changed()
+                {
+                    self.save_current_config();
+                }
+            });
+
+            if let Some(conflict) = self.pending_conflict.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    let owner_text = match &conflict.owner {
+                        Some(owner) => {
+                            format!("{} (PID {})", owner.process_name, owner.pid)
+                        }
+                        None => {
+                            "no process (possibly a Windows excluded port range)".to_string()
+                        }
+                    };
+                    let mut text = format!(
+                        "Listen port {} is in use by {owner_text}. VRChat will also send to that app. Use OSCQuery fallback instead?",
+                        conflict.port
+                    );
+                    let has_port_destination = self
+                        .destinations
+                        .iter()
+                        .any(|d| self.destination_points_at_listen_port(&d.config));
+                    if has_port_destination {
+                        text.push_str(&format!(
+                            " Note: destination(s) on port {} will be skipped in fallback mode.",
+                            conflict.port
+                        ));
+                    }
+                    ui.colored_label(egui::Color32::from_rgb(230, 200, 90), text);
+                    if ui.button("Use OSCQuery fallback").clicked() {
+                        self.start_fallback_flow();
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        self.pending_conflict = None;
+                    }
+                });
+            }
             ui.add_space(4.0);
         });
 

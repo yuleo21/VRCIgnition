@@ -46,6 +46,7 @@ impl Default for DestinationConfig {
 pub struct AppConfig {
     pub listen_port: u16,
     pub watch_interval_ms: u64,
+    pub auto_oscquery_fallback: bool,
     pub destinations: Vec<DestinationConfig>,
 }
 
@@ -54,6 +55,7 @@ impl Default for AppConfig {
         Self {
             listen_port: DEFAULT_LISTEN_PORT,
             watch_interval_ms: DEFAULT_WATCH_INTERVAL_MS,
+            auto_oscquery_fallback: false,
             destinations: Vec::new(),
         }
     }
@@ -115,6 +117,19 @@ pub fn load_config() -> LoadResult {
                 path.display()
             )),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_config_without_fallback_field_still_loads() {
+        let raw = r#"{"listen_port": 9001, "watch_interval_ms": 2000, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert!(!config.auto_oscquery_fallback);
+        assert_eq!(config.listen_port, 9001);
     }
 }
 

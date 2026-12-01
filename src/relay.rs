@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,6 +12,10 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::logger::Logger;
+use crate::oscquery::{
+    advertised_ipv4, DiscoveryStage, DiscoveryState, OscQueryService, SharedDiscoveryState,
+};
+use crate::portowner::{udp_port_owner, PortOwner};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayTarget {
@@ -54,10 +59,32 @@ impl RelayStats {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayMode {
+    Fixed,
+    OscQueryFallback,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortConflict {
+    pub port: u16,
+    pub owner: Option<PortOwner>,
+    pub owner_is_self: bool,
+}
+
+pub enum StartOutcome {
+    Started,
+    PortInUse(PortConflict),
+    Failed,
+}
+
 struct RunningRelay {
     listen_port: u16,
+    mode: RelayMode,
     stop_tx: Option<oneshot::Sender<()>>,
     is_active: Arc<AtomicBool>,
+    discovery: Option<SharedDiscoveryState>,
+    oscquery: Option<OscQueryService>,
     _handle: JoinHandle<()>,
 }
 
@@ -102,32 +129,114 @@ impl RelayController {
         false
     }
 
-    pub fn start(&mut self, listen_port: u16) -> Result<(), String> {
+    pub fn mode(&self) -> Option<RelayMode> {
+        self.running.as_ref().map(|running| running.mode)
+    }
+
+    pub fn discovery_stage(&self) -> Option<DiscoveryStage> {
+        self.running
+            .as_ref()
+            .and_then(|running| running.discovery.as_ref())
+            .map(|state| state.stage())
+    }
+
+    pub fn start(&mut self, listen_port: u16) -> StartOutcome {
         if self.is_running() {
-            return Ok(());
+            return StartOutcome::Started;
         }
         if listen_port == 0 {
             let msg = "Listen port must be between 1 and 65535".to_string();
             self.logger.push(&msg);
-            return Err(msg);
+            return StartOutcome::Failed;
         }
 
         let bind_addr = SocketAddr::from(([0, 0, 0, 0], listen_port));
+        let recv_socket = match self.runtime.block_on(UdpSocket::bind(bind_addr)) {
+            Ok(socket) => socket,
+            Err(err) => {
+                if err.kind() == ErrorKind::AddrInUse {
+                    let owner = udp_port_owner(listen_port);
+                    let owner_is_self = owner
+                        .as_ref()
+                        .map(|o| is_own_process_name(&o.process_name))
+                        .unwrap_or(false);
+                    let msg = match &owner {
+                        Some(owner) => format!(
+                            "Listen port {listen_port} is already in use by {} (PID {}): {err}",
+                            owner.process_name, owner.pid
+                        ),
+                        None => format!(
+                            "Listen port {listen_port} is already in use (no owning process found; possibly a Windows excluded port range): {err}"
+                        ),
+                    };
+                    self.logger.push(&msg);
+                    return StartOutcome::PortInUse(PortConflict {
+                        port: listen_port,
+                        owner,
+                        owner_is_self,
+                    });
+                }
+                let msg = format!("Failed to bind listen port {listen_port}: {err}");
+                self.logger.push(&msg);
+                return StartOutcome::Failed;
+            }
+        };
+
+        match self.spawn_relay(recv_socket, listen_port, RelayMode::Fixed, None, None, None) {
+            Ok(()) => {
+                self.logger
+                    .push(format!("Relay started (UDP port {listen_port})"));
+                StartOutcome::Started
+            }
+            Err(_) => StartOutcome::Failed,
+        }
+    }
+
+    pub fn start_fallback(&mut self, blocked_listen_port: u16) -> Result<u16, String> {
+        if self.is_running() {
+            return Err("Relay is already running".to_string());
+        }
+
+        let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
         let recv_socket = self
             .runtime
             .block_on(UdpSocket::bind(bind_addr))
-            .map_err(|err| {
-                let msg = if err.kind() == ErrorKind::AddrInUse {
-                    format!(
-                        "Listen port {listen_port} is already in use (check other apps): {err}"
-                    )
-                } else {
-                    format!("Failed to bind listen port {listen_port}: {err}")
-                };
-                self.logger.push(&msg);
-                msg
-            })?;
+            .map_err(|err| format!("Failed to bind fallback UDP port: {err}"))?;
+        let ephemeral_port = recv_socket
+            .local_addr()
+            .map_err(|err| format!("Failed to read fallback UDP port: {err}"))?
+            .port();
 
+        let discovery: SharedDiscoveryState = Arc::new(DiscoveryState::new());
+        let oscquery = OscQueryService::start(ephemeral_port, Arc::clone(&discovery))?;
+        let http_port = oscquery.http_port();
+        let advertised_ip = advertised_ipv4();
+
+        self.spawn_relay(
+            recv_socket,
+            ephemeral_port,
+            RelayMode::OscQueryFallback,
+            Some(discovery),
+            Some(oscquery),
+            Some((blocked_listen_port, advertised_ip)),
+        )?;
+
+        self.logger.push(format!(
+            "Relay started (OSCQuery fallback, UDP port {ephemeral_port}, HTTP port {})",
+            http_port
+        ));
+        Ok(ephemeral_port)
+    }
+
+    fn spawn_relay(
+        &mut self,
+        recv_socket: UdpSocket,
+        effective_port: u16,
+        mode: RelayMode,
+        discovery: Option<SharedDiscoveryState>,
+        oscquery: Option<OscQueryService>,
+        blocked: Option<(u16, std::net::Ipv4Addr)>,
+    ) -> Result<(), String> {
         let send_v4 = self
             .runtime
             .block_on(UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))))
@@ -149,6 +258,7 @@ impl RelayController {
         let stats = self.stats.clone();
         let logger = self.logger.clone();
         let repaint_ctx = self.repaint_ctx.clone();
+        let loop_discovery = discovery.clone();
 
         let handle = self.runtime.spawn(async move {
             relay_loop(
@@ -160,20 +270,23 @@ impl RelayController {
                 stats,
                 logger,
                 repaint_ctx,
+                loop_discovery,
+                blocked,
             )
             .await;
             active_flag.store(false, Ordering::SeqCst);
         });
 
         self.running = Some(RunningRelay {
-            listen_port,
+            listen_port: effective_port,
+            mode,
             stop_tx: Some(stop_tx),
             is_active,
+            discovery,
+            oscquery,
             _handle: handle,
         });
 
-        self.logger
-            .push(format!("Relay started (UDP port {listen_port})"));
         Ok(())
     }
 
@@ -182,8 +295,20 @@ impl RelayController {
             if let Some(tx) = running.stop_tx.take() {
                 let _ = tx.send(());
             }
-            self.logger
-                .push(format!("Relay stopped (port {})", running.listen_port));
+            match running.mode {
+                RelayMode::Fixed => {
+                    self.logger
+                        .push(format!("Relay stopped (port {})", running.listen_port));
+                }
+                RelayMode::OscQueryFallback => {
+                    self.logger.push(format!(
+                        "Relay stopped (OSCQuery fallback, UDP port {})",
+                        running.listen_port
+                    ));
+                }
+            }
+            // Dropping the service unregisters mDNS (goodbye) and stops HTTP.
+            drop(running.oscquery.take());
         }
     }
 }
@@ -198,6 +323,51 @@ impl Drop for RelayController {
     }
 }
 
+fn is_own_process_name(process_name: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(file_name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if process_name.eq_ignore_ascii_case(file_name) {
+        return true;
+    }
+    let without_ext = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    process_name.eq_ignore_ascii_case(without_ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_host_detection() {
+        let lan = std::net::Ipv4Addr::new(192, 168, 1, 10);
+        assert!(is_local_host("127.0.0.1", lan));
+        assert!(is_local_host("localhost", lan));
+        assert!(is_local_host("LOCALHOST", lan));
+        assert!(is_local_host("0.0.0.0", lan));
+        assert!(is_local_host("::1", lan));
+        assert!(is_local_host("192.168.1.10", lan));
+        assert!(!is_local_host("192.168.1.20", lan));
+        assert!(!is_local_host("example.com", lan));
+    }
+}
+
+fn is_local_host(host: &str, local_ip: std::net::Ipv4Addr) -> bool {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match trimmed.parse::<IpAddr>() {
+        Ok(ip) => {
+            ip.is_loopback() || ip.is_unspecified() || ip == IpAddr::V4(local_ip)
+        }
+        Err(_) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn relay_loop(
     recv_socket: UdpSocket,
@@ -208,11 +378,15 @@ async fn relay_loop(
     stats: RelayStats,
     logger: Logger,
     repaint_ctx: Option<egui::Context>,
+    discovery: Option<SharedDiscoveryState>,
+    blocked: Option<(u16, std::net::Ipv4Addr)>,
 ) {
     let mut buf = vec![0u8; 65_535];
     let mut cached_targets = targets_rx.borrow_and_update().clone();
     let mut last_repaint = Instant::now() - Duration::from_secs(1);
     let mut last_send_err_log = Instant::now() - Duration::from_secs(10);
+    let mut warned_blocked: HashSet<String> = HashSet::new();
+    let mut receiving_marked = false;
 
     loop {
         tokio::select! {
@@ -223,6 +397,12 @@ async fn relay_loop(
                 match recv_res {
                     Ok((len, _src)) => {
                         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+                        if !receiving_marked {
+                            receiving_marked = true;
+                            if let Some(ref state) = discovery {
+                                state.set_receiving();
+                            }
+                        }
                         if targets_rx.has_changed().unwrap_or(false) {
                             cached_targets = targets_rx.borrow_and_update().clone();
                         }
@@ -231,6 +411,20 @@ async fn relay_loop(
                         for target in &cached_targets {
                             if !target.enabled || target.port == 0 || target.host.is_empty() {
                                 continue;
+                            }
+
+                            if let Some((blocked_port, local_ip)) = blocked {
+                                if target.port == blocked_port
+                                    && is_local_host(&target.host, local_ip)
+                                {
+                                    if warned_blocked.insert(target.name.clone()) {
+                                        logger.push(format!(
+                                            "Skipping destination {} ({}:{}) in OSCQuery fallback mode: it points at the listen port and would receive every packet twice",
+                                            target.name, target.host, target.port
+                                        ));
+                                    }
+                                    continue;
+                                }
                             }
 
                             let send_res = match target.resolved_ip {
