@@ -136,6 +136,9 @@ impl Default for DestinationConfig {
 pub struct AppConfig {
     pub listen_port: u16,
     pub watch_interval_ms: u64,
+    // On by default by user decision. Config files without this field load
+    // as true; an explicitly saved false stays false.
+    #[serde(default = "default_true")]
     pub auto_oscquery_fallback: bool,
     pub folders: Vec<String>,
     pub destinations: Vec<DestinationConfig>,
@@ -197,7 +200,7 @@ impl Default for AppConfig {
         Self {
             listen_port: DEFAULT_LISTEN_PORT,
             watch_interval_ms: DEFAULT_WATCH_INTERVAL_MS,
-            auto_oscquery_fallback: false,
+            auto_oscquery_fallback: true,
             folders: Vec::new(),
             destinations: Vec::new(),
         }
@@ -274,8 +277,20 @@ mod tests {
     fn old_config_without_fallback_field_still_loads() {
         let raw = r#"{"listen_port": 9001, "watch_interval_ms": 2000, "destinations": []}"#;
         let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
-        assert!(!config.auto_oscquery_fallback);
+        assert!(config.auto_oscquery_fallback);
         assert_eq!(config.listen_port, 9001);
+    }
+
+    #[test]
+    fn explicit_fallback_off_is_preserved() {
+        let raw = r#"{"auto_oscquery_fallback": false, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert!(!config.auto_oscquery_fallback);
+    }
+
+    #[test]
+    fn fresh_config_defaults_to_auto_fallback_on() {
+        assert!(AppConfig::default().auto_oscquery_fallback);
     }
 
     #[test]

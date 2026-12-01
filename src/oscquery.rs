@@ -116,14 +116,11 @@ fn host_name() -> String {
     }
 }
 
-fn instance_name() -> String {
-    // Simple FNV-1a hash of the host name, used as a short disambiguator.
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in host_name().bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    format!("{APP_NAME}-{:04x}", hash & 0xffff)
+fn instance_name() -> &'static str {
+    // Exactly APP_NAME, so the name in VRChat's discovery notification
+    // reads cleanly. The single-instance guard prevents a second copy of
+    // this app; a conflict rename by the mDNS layer is acceptable.
+    APP_NAME
 }
 
 fn host_info_json(udp_port: u16, ip: Ipv4Addr) -> serde_json::Value {
@@ -231,7 +228,7 @@ impl OscQueryService {
             // mdns-sd uses a 120s TTL for host (SRV/A) records by default.
             // Its public API in 0.11 has no TTL setter; goodbye on unregister
             // still sends TTL=0 for every record.
-            let info = match ServiceInfo::new(ty_domain, &instance, &host, ip_str.as_str(), port, None)
+            let info = match ServiceInfo::new(ty_domain, instance, &host, ip_str.as_str(), port, None)
             {
                 Ok(info) => info.enable_addr_auto(),
                 Err(err) => {
@@ -363,6 +360,13 @@ mod tests {
         assert_eq!(node["FULL_PATH"], "/avatar");
         assert_eq!(node["ACCESS"], 3);
         assert!(node["CONTENTS"].is_object());
+    }
+
+    #[test]
+    fn advertised_name_is_app_name() {
+        assert_eq!(instance_name(), APP_NAME);
+        let info = host_info_json(49152, Ipv4Addr::LOCALHOST);
+        assert_eq!(info["NAME"], APP_NAME);
     }
 
     #[test]

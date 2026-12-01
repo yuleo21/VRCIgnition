@@ -9,7 +9,7 @@ A launcher for VRChat-related tools with OSC routing and automatic start/stop on
 In development. Initial draft for Phase 1 (core launcher, OSC routing, and launch arguments).
 See [SPEC.md](SPEC.md) for the specification.
 
-If the OSC listen port is already in use, the app names the process holding it and can fall back to OSCQuery reception on an ephemeral port after confirmation. Automatic fallback is an opt-in setting and is off by default.
+If the OSC listen port is already in use, the app logs the name of the process holding it and falls back to OSCQuery reception on an ephemeral port. This automatic fallback is on by default (the "Auto OSCQuery fallback" setting); turn it off and the app asks for confirmation before falling back instead.
 
 OSC is optional per app: turn off "Use OSC" for apps that only need launching, and they are excluded from OSC relaying. Each HMD and SteamVR event (connect, disconnect, start, stop) has its own action per app: None, Start, or Stop.
 

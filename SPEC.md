@@ -1,7 +1,7 @@
-# VRC Tool Switcher Specification v5
+# VRC Tool Switcher Specification v6
 
-Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6; v4 adds per-event trigger actions, per-app OSC opt-in, and shell-association launching; v5 adds folders for grouping registered apps in section 2.7, 2026-12-01).
-Implementation led by agy; Muse handles specification, design, and verification. The v4 and v5 changes were implemented by Muse directly because agy's quota was exhausted.
+Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6; v4 adds per-event trigger actions, per-app OSC opt-in, and shell-association launching; v5 adds folders for grouping registered apps in section 2.7; v6 makes the OSCQuery fallback automatic by default and cleans up the advertised OSCQuery name, 2026-12-01).
+Implementation led by agy; Muse handles specification, design, and verification. The v4, v5, and v6 changes were implemented by Muse directly because agy's quota was exhausted.
 
 ## Naming (derived from naming conventions, finalized on 2026-12-01 after AI verification)
 
@@ -82,11 +82,11 @@ Config migration: older config files stored four booleans (start on HMD connect,
 
 ### 2.6 OSCQuery Fallback (on listen-port conflict)
 
-- Trigger: only when binding the configured listen port fails with AddrInUse. The fixed-port path stays the default and the normal path.
-- Default flow is notify-and-ask: the GUI names the process that owns the listen port (Windows UDP table lookup) and asks for confirmation before the fallback starts. If no process owns the port (possible with Windows excluded port ranges), the message says so instead of naming a process.
-- An opt-in setting `auto_oscquery_fallback` (default off, persisted in config.json) skips the confirmation and starts the fallback as soon as the conflict is detected.
+- Trigger: only when binding the configured listen port fails with AddrInUse. The fixed-port path stays the normal path when the port is free.
+- The fallback is automatic by default (user decision, 2026-12-01). The setting `auto_oscquery_fallback` defaults to on: fresh installs and config files that lack the field load as on, and an explicitly saved off stays off. With the setting on, a conflict is logged naming the process that owns the listen port (Windows UDP table lookup; if no process owns the port, possible with Windows excluded port ranges, the log says so instead of naming a process) and the fallback starts immediately. The in-app notification (log line and discovery status) is still shown; only the confirmation wait is skipped.
+- With `auto_oscquery_fallback` off, the flow is notify-and-ask: the GUI names the owning process and asks for confirmation before the fallback starts. The "Auto OSCQuery fallback" checkbox in the GUI is where the setting is changed.
 - Single-instance guard: a Windows named mutex keeps a second instance of this app from starting at all. If the listen port turns out to be held by this same app, the fallback is never offered; the user is only notified.
-- In fallback mode the relay binds an ephemeral UDP port (port 0) and advertises it via OSCQuery: mDNS services `_osc._udp` and `_oscjson._tcp` with identical instance names, plus a small read-only HTTP server for the OSCQuery tree (`GET /`, `GET /?HOST_INFO`, `GET /avatar` with ACCESS 3). VRChat discovers the app and sends avatar OSC to the ephemeral port.
+- In fallback mode the relay binds an ephemeral UDP port (port 0) and advertises it via OSCQuery: mDNS services `_osc._udp` and `_oscjson._tcp` with identical instance names, plus a small read-only HTTP server for the OSCQuery tree (`GET /`, `GET /?HOST_INFO`, `GET /avatar` with ACCESS 3). VRChat discovers the app and sends avatar OSC to the ephemeral port. The advertised instance name for both services is exactly "VRC Tool Switcher" (the same as the HOST_INFO NAME), so the name shown in VRChat's discovery notification reads cleanly. The single-instance guard prevents a second copy of this app; if the mDNS layer renames on a genuine conflict with another app, that is accepted and no extra disambiguation is added.
 - The layer is thin on purpose: mDNS plus HTTP only. The raw-byte relay path is unchanged; packets are never parsed as OSC.
 - mDNS hygiene: host records use a short TTL (120 s); stopping the relay unregisters the services, which sends goodbye (TTL=0) records.
 - Duplicate-delivery guard: VRChat sends both to whoever holds the fixed port and to OSCQuery-discovered ports. While the fallback is active, destinations that point at the configured listen port on a local host are skipped and warned about, because relaying to them would deliver every packet twice.
@@ -106,7 +106,7 @@ Config migration: older config files stored four booleans (start on HMD connect,
 
 - GUI uses egui. Shows the registered apps list grouped by folder (collapsible sections, flat when no folders exist; selection checkbox, button, name, "Relay" checkbox, Use OSC checkbox, OSC destination, folder dropdown), Select all / Clear selection / Start selected / Stop selected buttons in the destinations header, folder add/rename/delete controls and per-folder Start all / Stop all buttons, listen port input, relay start/stop, RX/TX packet counts, and log view. The four per-event trigger actions (None/Start/Stop dropdowns) sit in a collapsible "Automation" subsection per app, laid out as a 2x2 grid (rows HMD and SteamVR, columns "On connect / start" and "On disconnect / stop"); the subsection is collapsed by default and its header shows a summary of the set actions, for example "Automation: HMD connect Start, SteamVR stop Start". HMD and SteamVR status share the single status row in the top panel The "Relay" checkbox at the start of an app row is shown only when Use OSC is on for that app; when Use OSC is off, its host and port controls are disabled
 - Settings are saved to a JSON file in the same folder as the exe. Loaded on startup and saved on change. If the config file is corrupted, start with default settings and report it (do not fail to start)
-- Config fields: listen port, watch interval, auto OSCQuery fallback (on/off, default off), array of folder names (in display order), array of registered apps (name, file path, args template, working directory, folder name or empty for ungrouped, use OSC on/off, OSC destination host/port/enabled, action on HMD connect, action on HMD disconnect, action on SteamVR start, action on SteamVR stop; each action is None, Start, or Stop)
+- Config fields: listen port, watch interval, auto OSCQuery fallback (on/off, default on), array of folder names (in display order), array of registered apps (name, file path, args template, working directory, folder name or empty for ungrouped, use OSC on/off, OSC destination host/port/enabled, action on HMD connect, action on HMD disconnect, action on SteamVR start, action on SteamVR stop; each action is None, Start, or Stop)
 
 ## 4. Implementation Order
 
@@ -116,6 +116,7 @@ Config migration: older config files stored four booleans (start on HMD connect,
 4. OSCQuery fallback on listen-port conflict (2.6)
 5. Per-event trigger actions, per-app OSC opt-in, shell-association launching (v4)
 6. Folders for grouping registered apps (v5)
+7. OSCQuery fallback on by default, clean advertised instance name (v6)
 
 ## 5. Items to Check
 
