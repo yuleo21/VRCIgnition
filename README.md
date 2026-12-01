@@ -25,6 +25,8 @@ Apps can also be started or stopped in bulk by selection: tick the checkbox at t
 
 Deleting an app can be undone: after a delete, "Undo delete" appears next to "Add App" and restores the app where it was. Only the last deleted app can be restored.
 
+The relay listens on UDP port 9001 by default, the port VRChat sends OSC to. If a config saved by an early version still has 9000, the app keeps the value but logs a hint about the two ports.
+
 ## Build
 
 ```

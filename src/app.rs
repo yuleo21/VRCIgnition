@@ -147,6 +147,12 @@ impl OscRelayApp {
             deleted_snapshot: None,
         };
 
+        if app.destinations.is_empty() {
+            app.logger.push(
+                "No apps registered. Use \"Add App\" or drag and drop a file to register one, then press \"Start Relay\" to forward OSC to it",
+            );
+        }
+
         if app.auto_start_relay {
             app.start_relay_on_launch();
         }
@@ -248,15 +254,33 @@ impl OscRelayApp {
         }
     }
 
-    fn destination_points_at_listen_port(&self, cfg: &DestinationConfig) -> bool {
+    fn destination_points_at_listen_port(
+        &self,
+        cfg: &DestinationConfig,
+        local_ip: std::net::Ipv4Addr,
+    ) -> bool {
         if !cfg.use_osc || cfg.port != self.listen_port {
             return false;
         }
-        let host = cfg.host.trim();
-        host == "127.0.0.1"
-            || host.eq_ignore_ascii_case("localhost")
-            || host == "0.0.0.0"
-            || host == "::1"
+        // Same local-host test the relay loop applies when it skips
+        // destinations in fallback mode, so the apps named in the
+        // fallback warnings are exactly the apps that will be skipped.
+        points_at_local_host(&cfg.host, local_ip)
+    }
+
+    /// New entries start with Use OSC off, so a relay can be running
+    /// with nothing to forward to. Say so once per start instead of
+    /// leaving the user to guess why no app receives anything.
+    fn log_no_relay_targets_hint(&self) {
+        let has_targets = self
+            .destinations
+            .iter()
+            .any(|d| d.config.use_osc && d.config.enabled);
+        if !has_targets {
+            self.logger.push(
+                "Relay is running, but no app can receive OSC: enable \"Use OSC\" and \"Relay\" on an app to forward packets to it",
+            );
+        }
     }
 
     fn start_relay_flow(&mut self) {
@@ -264,6 +288,7 @@ impl OscRelayApp {
             StartOutcome::Started => {
                 self.pending_conflict = None;
                 self.fallback_ephemeral_port = None;
+                self.log_no_relay_targets_hint();
             }
             StartOutcome::PortInUse(conflict) => {
                 if conflict.owner_is_self {
@@ -290,6 +315,7 @@ impl OscRelayApp {
         match self.relay.start(self.listen_port) {
             StartOutcome::Started => {
                 self.logger.push("Relay auto-start: started on launch");
+                self.log_no_relay_targets_hint();
             }
             StartOutcome::PortInUse(conflict) => {
                 if conflict.owner_is_self {
@@ -318,10 +344,12 @@ impl OscRelayApp {
             Ok(ephemeral) => {
                 self.fallback_ephemeral_port = Some(ephemeral);
                 self.pending_conflict = None;
+                self.log_no_relay_targets_hint();
+                let local_ip = crate::oscquery::advertised_ipv4();
                 let names: Vec<String> = self
                     .destinations
                     .iter()
-                    .filter(|d| self.destination_points_at_listen_port(&d.config))
+                    .filter(|d| self.destination_points_at_listen_port(&d.config, local_ip))
                     .map(|d| d.config.name.clone())
                     .collect();
                 for name in names {
@@ -592,6 +620,9 @@ impl eframe::App for OscRelayApp {
                 }
                 if port_resp.lost_focus() {
                     self.listen_port_text = self.listen_port.to_string();
+                    if let Some(hint) = config::stale_listen_port_hint(self.listen_port) {
+                        self.logger.push(hint);
+                    }
                 }
 
                 if is_relay_running {
@@ -685,10 +716,10 @@ impl eframe::App for OscRelayApp {
                         "Listen port {} is in use by {owner_text}. VRChat will also send to that app. Use OSCQuery fallback instead?",
                         conflict.port
                     );
-                    let has_port_destination = self
-                        .destinations
-                        .iter()
-                        .any(|d| self.destination_points_at_listen_port(&d.config));
+                    let local_ip = crate::oscquery::advertised_ipv4();
+                    let has_port_destination = self.destinations.iter().any(|d| {
+                        self.destination_points_at_listen_port(&d.config, local_ip)
+                    });
                     if has_port_destination {
                         text.push_str(&format!(
                             " Note: app(s) on port {} will be skipped in fallback mode.",
@@ -1081,7 +1112,13 @@ impl eframe::App for OscRelayApp {
         for action in folder_actions {
             match action {
                 PendingFolderAction::Rename { old, new } => {
-                    if self.apply_folder_op(|cfg| cfg.rename_folder(&old, &new)) {
+                    if new.trim() == old {
+                        // Unchanged name: just leave edit mode, this is
+                        // not a rejection.
+                        if self.renaming_folder.as_deref() == Some(old.as_str()) {
+                            self.renaming_folder = None;
+                        }
+                    } else if self.apply_folder_op(|cfg| cfg.rename_folder(&old, &new)) {
                         if self.renaming_folder.as_deref() == Some(old.as_str()) {
                             self.renaming_folder = None;
                         }
@@ -1770,6 +1807,20 @@ mod tests {
     }
 
     #[test]
+    fn points_at_local_host_matches_relay_skip_test() {
+        let lan = std::net::Ipv4Addr::new(192, 168, 1, 10);
+        assert!(points_at_local_host("127.0.0.1", lan));
+        assert!(points_at_local_host("localhost", lan));
+        assert!(points_at_local_host("LOCALHOST", lan));
+        assert!(points_at_local_host("0.0.0.0", lan));
+        assert!(points_at_local_host("::1", lan));
+        assert!(points_at_local_host("[::1]", lan));
+        assert!(points_at_local_host("192.168.1.10", lan));
+        assert!(!points_at_local_host("192.168.1.20", lan));
+        assert!(!points_at_local_host("example.com", lan));
+    }
+
+    #[test]
     fn automation_summary_lists_only_set_actions() {
         let mut cfg = DestinationConfig::default();
         assert_eq!(automation_summary(&cfg), "");
@@ -1779,6 +1830,21 @@ mod tests {
             automation_summary(&cfg),
             "HMD connect Start, SteamVR stop Start"
         );
+    }
+}
+
+/// Whether a destination host refers to this machine: a loopback or
+/// unspecified address, "localhost", or this machine's LAN address.
+/// Mirrors the relay loop's local-host test for the fallback skip.
+fn points_at_local_host(host: &str, local_ip: std::net::Ipv4Addr) -> bool {
+    use std::net::IpAddr;
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match trimmed.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified() || ip == IpAddr::V4(local_ip),
+        Err(_) => false,
     }
 }
 

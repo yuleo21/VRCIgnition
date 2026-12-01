@@ -218,6 +218,23 @@ pub struct LoadResult {
     pub warning: Option<String>,
 }
 
+/// A saved listen port of 9000 is ambiguous: the earliest build saved it
+/// as its (wrong) default, but a user may also have set it deliberately.
+/// The value is kept as saved; this hint only surfaces the fact that
+/// VRChat sends OSC on 9001 and receives on 9000, so a leftover default
+/// does not fail silently.
+pub fn stale_listen_port_hint(listen_port: u16) -> Option<String> {
+    if listen_port == 9000 {
+        Some(
+            "Listen port is 9000. VRChat sends OSC on 9001 and receives on 9000; \
+             if 9000 is a leftover from an early version, set the listen port to 9001"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
 pub fn config_file_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -239,6 +256,9 @@ pub fn load_config() -> LoadResult {
                     warning = Some(format!(
                         "Invalid listen port in config; using default ({DEFAULT_LISTEN_PORT})"
                     ));
+                }
+                if warning.is_none() {
+                    warning = stale_listen_port_hint(config.listen_port);
                 }
                 if config.watch_interval_ms == 0 {
                     config.watch_interval_ms = DEFAULT_WATCH_INTERVAL_MS;
@@ -509,6 +529,50 @@ mod tests {
         assert!(!path.with_extension("json.tmp").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_listen_port_hint_only_for_9000() {
+        assert!(stale_listen_port_hint(9000).is_some());
+        assert!(stale_listen_port_hint(9001).is_none());
+        assert!(stale_listen_port_hint(0).is_none());
+        assert!(stale_listen_port_hint(9010).is_none());
+    }
+
+    #[test]
+    fn earliest_build_config_loads_without_data_loss() {
+        // Fixture in the earliest build's format: listen port saved as
+        // 9000 (that build's default), destinations with only the fields
+        // that existed then (no folders, no use_osc, no trigger actions,
+        // no fallback or auto-start fields).
+        let raw = r#"{
+            "listen_port": 9000,
+            "watch_interval_ms": 2000,
+            "destinations": [{
+                "name": "Destination",
+                "host": "127.0.0.1",
+                "port": 9002,
+                "enabled": true,
+                "exe_path": "C:\\tools\\osc-tool.exe",
+                "args_template": "/ReceivePort:{RcvPort}"
+            }]
+        }"#;
+        let mut config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        // The saved port is the user's value and is kept, not rewritten.
+        assert_eq!(config.listen_port, 9000);
+        assert!(stale_listen_port_hint(config.listen_port).is_some());
+        assert!(config.auto_oscquery_fallback);
+        assert!(!config.auto_start_relay);
+        assert!(config.folders.is_empty());
+        let dest = &mut config.destinations[0];
+        dest.migrate_legacy_triggers();
+        assert_eq!(dest.name, "Destination");
+        assert_eq!(dest.port, 9002);
+        assert!(dest.enabled);
+        assert!(dest.use_osc);
+        assert_eq!(dest.folder, "");
+        assert_eq!(dest.on_hmd_connect, TriggerAction::None);
+        assert_eq!(dest.exe_path, "C:\\tools\\osc-tool.exe");
     }
 
     #[test]
