@@ -10,7 +10,6 @@ struct ManagedProcess {
     child: Child,
 }
 
-/// 送信先ごとの外部プロセス起動・停止を管理する。
 #[derive(Default)]
 pub struct Launcher {
     processes: HashMap<u64, ManagedProcess>,
@@ -25,19 +24,18 @@ impl Launcher {
         !self.processes.is_empty()
     }
 
-    /// 終了したプロセスを検知して管理テーブルから取り除く。
     pub fn poll_exits(&mut self, logger: &Logger) {
         let mut finished = Vec::new();
         for (&id, proc) in &mut self.processes {
             match proc.child.try_wait() {
                 Ok(Some(status)) => {
-                    finished.push((id, format!("[{}] 終了しました ({status})", proc.name)));
+                    finished.push((id, format!("[{}] Exited ({status})", proc.name)));
                 }
                 Ok(None) => {}
                 Err(err) => {
                     finished.push((
                         id,
-                        format!("[{}] プロセス状態の取得に失敗しました: {err}", proc.name),
+                        format!("[{}] Failed to check process status: {err}", proc.name),
                     ));
                 }
             }
@@ -50,14 +48,14 @@ impl Launcher {
 
     pub fn start(&mut self, id: u64, cfg: &DestinationConfig, listen_port: u16, logger: &Logger) {
         if self.processes.contains_key(&id) {
-            logger.push(format!("[{}] 既に起動中です", cfg.name));
+            logger.push(format!("[{}] Already running", cfg.name));
             return;
         }
 
         let exe = cfg.exe_path.trim();
         if exe.is_empty() {
             logger.push(format!(
-                "[{}] 起動失敗: exe パスが指定されていません",
+                "[{}] Failed to start: exe path is empty",
                 cfg.name
             ));
             return;
@@ -85,10 +83,10 @@ impl Launcher {
                         child,
                     },
                 );
-                logger.push(format!("[{}] 起動しました (PID: {pid}, {exe})", cfg.name));
+                logger.push(format!("[{}] Started (PID: {pid}, {exe})", cfg.name));
             }
             Err(err) => {
-                logger.push(format!("[{}] 起動失敗 ({exe}): {err}", cfg.name));
+                logger.push(format!("[{}] Failed to start ({exe}): {err}", cfg.name));
             }
         }
     }
@@ -99,18 +97,18 @@ impl Launcher {
         };
 
         if let Ok(Some(status)) = proc.child.try_wait() {
-            logger.push(format!("[{name}] 既に終了していました ({status})"));
+            logger.push(format!("[{name}] Already exited ({status})"));
             return;
         }
 
         match proc.child.kill() {
             Ok(()) => {
                 let _ = proc.child.wait();
-                logger.push(format!("[{name}] 停止しました ({})", proc.exe_path));
+                logger.push(format!("[{name}] Stopped ({})", proc.exe_path));
             }
             Err(err) => {
                 logger.push(format!(
-                    "[{name}] 停止に失敗しました ({}): {err}",
+                    "[{name}] Failed to stop ({}): {err}",
                     proc.exe_path
                 ));
             }
@@ -120,7 +118,7 @@ impl Launcher {
 
 const SRC_IP: &str = "127.0.0.1";
 
-/// 引数テンプレートを分割し、OscRaw 互換および従来形式のプレースホルダを置換して返す。
+/// Splits the template and expands OscRaw-compatible and legacy placeholders.
 pub fn build_args(template: &str, host: &str, port: u16, listen_port: u16) -> Vec<String> {
     let rcv_port = port.to_string();
     let src_port = listen_port.to_string();
@@ -157,7 +155,7 @@ fn replace_placeholders(input: &str, replacements: &[(&str, &str)]) -> String {
     out
 }
 
-/// Windows パスのバックスラッシュを壊さないよう、引用符のみを扱う引数分割。
+/// Splits arguments by quotes only so Windows path backslashes are preserved.
 fn split_args(template: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();

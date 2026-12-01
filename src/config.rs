@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 9000;
+pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 2000;
 
-/// 送信先 1 件分の永続化設定。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DestinationConfig {
@@ -17,27 +17,31 @@ pub struct DestinationConfig {
     pub args_template: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    pub start_on_hmd_connect: bool,
+    pub stop_on_hmd_disconnect: bool,
 }
 
 impl Default for DestinationConfig {
     fn default() -> Self {
         Self {
-            name: "送信先".to_string(),
+            name: "Destination".to_string(),
             host: "127.0.0.1".to_string(),
             port: 9001,
             enabled: true,
             exe_path: String::new(),
             args_template: String::new(),
             working_dir: None,
+            start_on_hmd_connect: false,
+            stop_on_hmd_disconnect: false,
         }
     }
 }
 
-/// アプリ全体の設定。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
     pub listen_port: u16,
+    pub watch_interval_ms: u64,
     pub destinations: Vec<DestinationConfig>,
 }
 
@@ -45,6 +49,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             listen_port: DEFAULT_LISTEN_PORT,
+            watch_interval_ms: DEFAULT_WATCH_INTERVAL_MS,
             destinations: Vec::new(),
         }
     }
@@ -56,7 +61,6 @@ pub struct LoadResult {
     pub warning: Option<String>,
 }
 
-/// exe と同じフォルダにある config.json のパスを返す。
 pub fn config_file_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -64,7 +68,6 @@ pub fn config_file_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("config.json"))
 }
 
-/// config.json を読み込む。破損時は既定設定を返し、警告文言を添える。
 pub fn load_config() -> LoadResult {
     let path = config_file_path();
     match std::fs::read_to_string(&path) {
@@ -74,8 +77,11 @@ pub fn load_config() -> LoadResult {
                 if config.listen_port == 0 {
                     config.listen_port = DEFAULT_LISTEN_PORT;
                     warning = Some(format!(
-                        "受信ポート設定が不正なため既定値 ({DEFAULT_LISTEN_PORT}) を使用します"
+                        "Invalid listen port in config; using default ({DEFAULT_LISTEN_PORT})"
                     ));
+                }
+                if config.watch_interval_ms == 0 {
+                    config.watch_interval_ms = DEFAULT_WATCH_INTERVAL_MS;
                 }
                 LoadResult {
                     config,
@@ -87,7 +93,7 @@ pub fn load_config() -> LoadResult {
                 config: AppConfig::default(),
                 path: path.clone(),
                 warning: Some(format!(
-                    "設定ファイルが壊れているため既定設定で起動しました ({}): {err}",
+                    "Config file is corrupted; started with defaults ({}): {err}",
                     path.display()
                 )),
             },
@@ -101,7 +107,7 @@ pub fn load_config() -> LoadResult {
             config: AppConfig::default(),
             path: path.clone(),
             warning: Some(format!(
-                "設定ファイルを読み込めないため既定設定で起動しました ({}): {err}",
+                "Failed to read config file; started with defaults ({}): {err}",
                 path.display()
             )),
         },
@@ -110,7 +116,7 @@ pub fn load_config() -> LoadResult {
 
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(config)
-        .map_err(|err| format!("設定のシリアライズに失敗しました: {err}"))?;
+        .map_err(|err| format!("Failed to serialize config: {err}"))?;
     std::fs::write(path, json)
-        .map_err(|err| format!("設定ファイルの保存に失敗しました ({}): {err}", path.display()))
+        .map_err(|err| format!("Failed to save config file ({}): {err}", path.display()))
 }

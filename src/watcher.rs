@@ -1,0 +1,368 @@
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
+
+use eframe::egui;
+use sysinfo::System;
+
+use crate::logger::Logger;
+
+const VIRTUAL_DESKTOP_TCP_PORT: u16 = 38840;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectionMethod {
+    Oculus,
+    SteamLink,
+    VirtualDesktop,
+    PicoConnect,
+}
+
+impl fmt::Display for DetectionMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Oculus => write!(f, "Oculus"),
+            Self::SteamLink => write!(f, "Steam Link"),
+            Self::VirtualDesktop => write!(f, "Virtual Desktop"),
+            Self::PicoConnect => write!(f, "PICO Connect"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HmdStatus {
+    pub hmd_connected: bool,
+    pub steamvr_running: bool,
+    pub method: Option<DetectionMethod>,
+}
+
+pub struct HmdWatcher {
+    status: Arc<Mutex<HmdStatus>>,
+    stop_tx: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HmdWatcher {
+    pub fn start(interval_ms: u64, logger: Logger, repaint_ctx: Option<egui::Context>) -> Self {
+        let interval = Duration::from_millis(interval_ms.max(100));
+        let status = Arc::new(Mutex::new(HmdStatus::default()));
+        let shared_status = Arc::clone(&status);
+        let (stop_tx, stop_rx) = mpsc::channel();
+
+        let handle = thread::Builder::new()
+            .name("hmd-watcher".to_string())
+            .spawn(move || {
+                watch_loop(interval, stop_rx, shared_status, logger, repaint_ctx);
+            })
+            .ok();
+
+        Self {
+            status,
+            stop_tx: Some(stop_tx),
+            handle,
+        }
+    }
+
+    pub fn status(&self) -> HmdStatus {
+        self.status
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for HmdWatcher {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn watch_loop(
+    interval: Duration,
+    stop_rx: mpsc::Receiver<()>,
+    shared_status: Arc<Mutex<HmdStatus>>,
+    logger: Logger,
+    repaint_ctx: Option<egui::Context>,
+) {
+    let mut sys = System::new();
+    let mut pico_tailer = PicoLogTailer::default();
+    let mut prev = HmdStatus::default();
+
+    loop {
+        let next = poll_once(&mut sys, &mut pico_tailer);
+
+        if next != prev {
+            if let Ok(mut guard) = shared_status.lock() {
+                *guard = next;
+            }
+
+            if !prev.hmd_connected && next.hmd_connected {
+                let via = next
+                    .method
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                logger.push(format!("HMD connected (detected via {via})"));
+            } else if prev.hmd_connected && !next.hmd_connected {
+                let via = prev
+                    .method
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                logger.push(format!("HMD disconnected (previously {via})"));
+            }
+
+            if let Some(ref ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+            prev = next;
+        }
+
+        match stop_rx.recv_timeout(interval) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
+    sys.refresh_processes();
+
+    let mut oculus = false;
+    let mut steamvr_running = false;
+    let mut vd_pids = Vec::new();
+
+    for (pid, proc_info) in sys.processes() {
+        let name = proc_info.name();
+        if process_matches(name, "OculusDash") {
+            oculus = true;
+        }
+        if process_matches(name, "vrcompositor") {
+            steamvr_running = true;
+        }
+        if process_matches(name, "VirtualDesktop.Streamer") {
+            vd_pids.push(pid.as_u32());
+        }
+    }
+
+    let virtual_desktop =
+        !vd_pids.is_empty() && has_established_tcp_on_port(&vd_pids, VIRTUAL_DESKTOP_TCP_PORT);
+    let pico_connect = pico_tailer.poll();
+
+    // Check dedicated runtimes before SteamVR so SteamVR running under them keeps the primary source.
+    let method = if oculus {
+        Some(DetectionMethod::Oculus)
+    } else if virtual_desktop {
+        Some(DetectionMethod::VirtualDesktop)
+    } else if pico_connect {
+        Some(DetectionMethod::PicoConnect)
+    } else if steamvr_running {
+        Some(DetectionMethod::SteamLink)
+    } else {
+        None
+    };
+
+    HmdStatus {
+        hmd_connected: method.is_some(),
+        steamvr_running,
+        method,
+    }
+}
+
+fn process_matches(proc_name: &str, expected: &str) -> bool {
+    if proc_name.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    proc_name.is_ascii()
+        && proc_name.len() == expected.len() + 4
+        && proc_name[..expected.len()].eq_ignore_ascii_case(expected)
+        && proc_name[expected.len()..].eq_ignore_ascii_case(".exe")
+}
+
+#[cfg(windows)]
+fn has_established_tcp_on_port(pids: &[u32], port: u16) -> bool {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB,
+        TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    if pids.is_empty() {
+        return false;
+    }
+
+    let mut size: u32 = 0;
+    let mut buf: Vec<u32> = Vec::new();
+    let header_bytes = std::mem::size_of::<u32>();
+    let row_bytes = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+
+    for _ in 0..4 {
+        let ptr: *mut c_void = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast()
+        };
+        let ret = unsafe {
+            GetExtendedTcpTable(
+                ptr,
+                &mut size,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if ret == NO_ERROR {
+            let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+            if buf.is_empty() || buf_bytes < header_bytes {
+                return false;
+            }
+            let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+            let count = unsafe { (*table_ptr).dwNumEntries } as usize;
+            let max_rows = (buf_bytes - header_bytes) / row_bytes;
+            let safe_count = count.min(max_rows);
+            let row_ptr =
+                unsafe { std::ptr::addr_of!((*table_ptr).table) }.cast::<MIB_TCPROW_OWNER_PID>();
+            let rows = unsafe { std::slice::from_raw_parts(row_ptr, safe_count) };
+            return rows.iter().any(|row| {
+                pids.contains(&row.dwOwningPid)
+                    && row.dwState == MIB_TCP_STATE_ESTAB as u32
+                    && u16::from_be(row.dwLocalPort as u16) == port
+            });
+        }
+        if ret != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return false;
+        }
+        buf.resize((size as usize).div_ceil(std::mem::size_of::<u32>()), 0);
+    }
+
+    false
+}
+
+#[cfg(not(windows))]
+fn has_established_tcp_on_port(_pids: &[u32], _port: u16) -> bool {
+    false
+}
+
+#[derive(Default)]
+struct PicoLogTailer {
+    initialized: bool,
+    current_file: Option<PathBuf>,
+    offset: u64,
+    pending: Vec<u8>,
+    connected: bool,
+}
+
+impl PicoLogTailer {
+    fn reset_file(&mut self) {
+        self.current_file = None;
+        self.offset = 0;
+        self.pending.clear();
+        self.connected = false;
+    }
+
+    fn poll(&mut self) -> bool {
+        let is_first_poll = !self.initialized;
+        self.initialized = true;
+
+        let Some(dir) = pico_logs_dir() else {
+            self.reset_file();
+            return false;
+        };
+        let Some(newest) = find_newest_pico_log(&dir) else {
+            self.reset_file();
+            return false;
+        };
+
+        if self.current_file.as_ref() != Some(&newest) {
+            self.current_file = Some(newest.clone());
+            self.pending.clear();
+            if is_first_poll {
+                // Start tailing from EOF on startup so stale logs don't trigger a false connect.
+                self.offset = fs::metadata(&newest).map(|m| m.len()).unwrap_or(0);
+                return self.connected;
+            }
+            self.offset = 0;
+        }
+
+        let Ok(mut file) = File::open(&newest) else {
+            return self.connected;
+        };
+        let Ok(meta) = file.metadata() else {
+            return self.connected;
+        };
+        let len = meta.len();
+        if len < self.offset {
+            self.offset = 0;
+            self.pending.clear();
+        }
+        if len == self.offset {
+            return self.connected;
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return self.connected;
+        }
+
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return self.connected;
+        }
+        self.offset += buf.len() as u64;
+        self.pending.extend_from_slice(&buf);
+
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            if line.contains("key: start_link,") {
+                self.connected = true;
+            } else if line.contains("type: DisconnectFromPeerDeviceRequest") {
+                self.connected = false;
+            }
+        }
+
+        self.connected
+    }
+}
+
+fn pico_logs_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("PICO Connect").join("logs"))
+}
+
+fn find_newest_pico_log(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !(lower.starts_with("pico_connect") && lower.ends_with(".log")) {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let replace = match &best {
+            None => true,
+            Some((best_time, best_name, _)) => (modified, &name) > (*best_time, best_name),
+        };
+        if replace {
+            best = Some((modified, name, path));
+        }
+    }
+    best.map(|(_, _, path)| path)
+}

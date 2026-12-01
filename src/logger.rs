@@ -6,7 +6,6 @@ use eframe::egui;
 
 const MAX_LOG_LINES: usize = 500;
 
-/// UI とバックグラウンドタスク間で共有する簡易ログバッファ。
 #[derive(Clone, Default)]
 pub struct Logger {
     inner: Arc<Mutex<LoggerInner>>,

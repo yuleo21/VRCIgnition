@@ -7,6 +7,7 @@ use crate::config::{self, AppConfig, DestinationConfig};
 use crate::launcher::Launcher;
 use crate::logger::Logger;
 use crate::relay::{RelayController, RelayTarget};
+use crate::watcher::HmdWatcher;
 
 struct DestinationEntry {
     id: u64,
@@ -41,10 +42,13 @@ pub struct OscRelayApp {
     config_path: PathBuf,
     listen_port: u16,
     listen_port_text: String,
+    watch_interval_ms: u64,
     destinations: Vec<DestinationEntry>,
     next_id: u64,
     relay: RelayController,
     launcher: Launcher,
+    watcher: HmdWatcher,
+    last_hmd_connected: bool,
     logger: Logger,
     last_row_rects: Vec<(u64, egui::Rect)>,
 }
@@ -80,14 +84,23 @@ impl OscRelayApp {
             .collect();
         relay.update_targets(targets);
 
+        let watcher = HmdWatcher::start(
+            loaded.config.watch_interval_ms,
+            logger.clone(),
+            Some(cc.egui_ctx.clone()),
+        );
+
         Self {
             config_path: loaded.path,
             listen_port: loaded.config.listen_port,
             listen_port_text: loaded.config.listen_port.to_string(),
+            watch_interval_ms: loaded.config.watch_interval_ms,
             destinations,
             next_id,
             relay,
             launcher: Launcher::default(),
+            watcher,
+            last_hmd_connected: false,
             logger,
             last_row_rects: Vec::new(),
         }
@@ -127,6 +140,7 @@ impl OscRelayApp {
     fn save_current_config(&self) {
         let cfg = AppConfig {
             listen_port: self.listen_port,
+            watch_interval_ms: self.watch_interval_ms,
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
         };
         if let Err(err) = config::save_config(&self.config_path, &cfg) {
@@ -168,11 +182,11 @@ impl OscRelayApp {
             if let Some(id) = target_id {
                 if let Some(entry) = self.destinations.iter_mut().find(|d| d.id == id) {
                     entry.config.exe_path = path_str.clone();
-                    if entry.config.name.trim().is_empty() || entry.config.name == "送信先" {
+                    if entry.config.name.trim().is_empty() || entry.config.name == "Destination" {
                         entry.config.name = stem;
                     }
                     self.logger.push(format!(
-                        "[{}] exe を登録しました: {path_str}",
+                        "[{}] Registered exe: {path_str}",
                         entry.config.name
                     ));
                     changed = true;
@@ -188,11 +202,12 @@ impl OscRelayApp {
                 exe_path: path_str.clone(),
                 args_template: String::new(),
                 working_dir: None,
+                ..Default::default()
             };
             let id = self.alloc_id();
             self.destinations.push(DestinationEntry::from_config(id, cfg));
             self.logger
-                .push(format!("[{stem}] exe を送信先として追加しました: {path_str}"));
+                .push(format!("[{stem}] Added exe as destination: {path_str}"));
             changed = true;
         }
 
@@ -206,6 +221,25 @@ impl OscRelayApp {
 impl eframe::App for OscRelayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.launcher.poll_exits(&self.logger);
+        let hmd_status = self.watcher.status();
+
+        if !self.last_hmd_connected && hmd_status.hmd_connected {
+            for entry in &self.destinations {
+                if entry.config.start_on_hmd_connect && !self.launcher.is_running(entry.id) {
+                    self.launcher
+                        .start(entry.id, &entry.config, self.listen_port, &self.logger);
+                }
+            }
+        } else if self.last_hmd_connected && !hmd_status.hmd_connected {
+            for entry in &self.destinations {
+                if entry.config.stop_on_hmd_disconnect && self.launcher.is_running(entry.id) {
+                    self.launcher
+                        .stop(entry.id, &entry.config.name, &self.logger);
+                }
+            }
+        }
+        self.last_hmd_connected = hmd_status.hmd_connected;
+
         let is_relay_running = self.relay.is_running();
 
         if is_relay_running || self.launcher.has_running() {
@@ -230,11 +264,10 @@ impl eframe::App for OscRelayApp {
             None
         };
 
-        // 上部バー: 受信ポート・開始/停止・送受信カウンタ
         egui::TopBottomPanel::top("top_controls").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("受信ポート:");
+                ui.label("Listen Port:");
                 let port_resp = ui.add_enabled(
                     !is_relay_running,
                     egui::TextEdit::singleline(&mut self.listen_port_text).desired_width(64.0),
@@ -252,25 +285,36 @@ impl eframe::App for OscRelayApp {
                 }
 
                 if is_relay_running {
-                    if ui.button("中継停止").clicked() {
+                    if ui.button("Stop Relay").clicked() {
                         self.relay.stop();
                     }
-                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "稼働中");
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
                 } else {
-                    if ui.button("中継開始").clicked() {
+                    if ui.button("Start Relay").clicked() {
                         let _ = self.relay.start(self.listen_port);
                     }
-                    ui.colored_label(egui::Color32::GRAY, "停止中");
+                    ui.colored_label(egui::Color32::GRAY, "Stopped");
                 }
 
                 ui.separator();
-                ui.label(format!("受信: {}", self.relay.stats().rx()));
-                ui.label(format!("送信: {}", self.relay.stats().tx()));
+                ui.label(format!("RX: {}", self.relay.stats().rx()));
+                ui.label(format!("TX: {}", self.relay.stats().tx()));
+
+                ui.separator();
+                ui.label("HMD:");
+                if hmd_status.hmd_connected {
+                    let text = match hmd_status.method {
+                        Some(method) => format!("Connected ({method})"),
+                        None => "Connected".to_string(),
+                    };
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), text);
+                } else {
+                    ui.colored_label(egui::Color32::GRAY, "Not connected");
+                }
             });
             ui.add_space(4.0);
         });
 
-        // 下部パネル: ログ表示エリア
         egui::TopBottomPanel::bottom("log_panel")
             .resizable(true)
             .default_height(160.0)
@@ -278,9 +322,9 @@ impl eframe::App for OscRelayApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.strong("ログ");
+                    ui.strong("Log");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("クリア").clicked() {
+                        if ui.button("Clear").clicked() {
                             self.logger.clear();
                         }
                     });
@@ -300,7 +344,6 @@ impl eframe::App for OscRelayApp {
                 });
             });
 
-        // 中央パネル: 送信先一覧とランチャー操作
         let mut config_dirty = false;
         let mut remove_idx: Option<usize> = None;
         let mut start_idx: Option<usize> = None;
@@ -309,8 +352,8 @@ impl eframe::App for OscRelayApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("送信先");
-                if ui.button("+ 追加").clicked() {
+                ui.strong("Destinations");
+                if ui.button("+ Add").clicked() {
                     self.add_destination(DestinationConfig {
                         port: self.next_available_port(),
                         ..Default::default()
@@ -319,10 +362,10 @@ impl eframe::App for OscRelayApp {
                 if is_hovering_files {
                     ui.colored_label(
                         egui::Color32::from_rgb(90, 170, 255),
-                        "行にドロップで exe 登録 / 余白にドロップで新規追加",
+                        "Drop on a row to set exe / drop on empty area to add new",
                     );
                 } else {
-                    ui.label(egui::RichText::new("exe のドラッグ＆ドロップで登録できます").weak());
+                    ui.label(egui::RichText::new("Drag & drop an exe to register").weak());
                 }
             });
             ui.separator();
@@ -335,7 +378,7 @@ impl eframe::App for OscRelayApp {
                             ui.add_space(12.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "送信先がありません。「+ 追加」または exe をドロップしてください。",
+                                    "No destinations. Click \"+ Add\" or drop an exe file.",
                                 )
                                 .weak(),
                             );
@@ -358,13 +401,13 @@ impl eframe::App for OscRelayApp {
                                 ui.horizontal(|ui| {
                                     if ui
                                         .checkbox(&mut entry.config.enabled, "")
-                                        .on_hover_text("中継の有効／無効")
+                                        .on_hover_text("Enable/disable relay")
                                         .changed()
                                     {
                                         config_dirty = true;
                                     }
 
-                                    ui.label("名前");
+                                    ui.label("Name");
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut entry.config.name)
@@ -375,7 +418,7 @@ impl eframe::App for OscRelayApp {
                                         config_dirty = true;
                                     }
 
-                                    ui.label("ホスト");
+                                    ui.label("Host");
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut entry.config.host)
@@ -386,7 +429,7 @@ impl eframe::App for OscRelayApp {
                                         config_dirty = true;
                                     }
 
-                                    ui.label("ポート");
+                                    ui.label("Port");
                                     let port_resp = ui.add(
                                         egui::TextEdit::singleline(&mut entry.port_text)
                                             .desired_width(56.0),
@@ -408,19 +451,19 @@ impl eframe::App for OscRelayApp {
                                     if is_proc_running {
                                         ui.colored_label(
                                             egui::Color32::from_rgb(80, 200, 120),
-                                            "起動中",
+                                            "Running",
                                         );
-                                        if ui.button("停止").clicked() {
+                                        if ui.button("Stop").clicked() {
                                             stop_idx = Some(idx);
                                         }
                                     } else {
-                                        ui.colored_label(egui::Color32::GRAY, "停止");
-                                        if ui.button("起動").clicked() {
+                                        ui.colored_label(egui::Color32::GRAY, "Stopped");
+                                        if ui.button("Start").clicked() {
                                             start_idx = Some(idx);
                                         }
                                     }
 
-                                    if ui.button("削除").clicked() {
+                                    if ui.button("Remove").clicked() {
                                         remove_idx = Some(idx);
                                     }
                                 });
@@ -431,14 +474,14 @@ impl eframe::App for OscRelayApp {
                                         .add(
                                             egui::TextEdit::singleline(&mut entry.config.exe_path)
                                                 .desired_width(240.0)
-                                                .hint_text("exe パス（ドロップ可）"),
+                                                .hint_text("exe path (drop supported)"),
                                         )
                                         .changed()
                                     {
                                         config_dirty = true;
                                     }
 
-                                    ui.label("引数");
+                                    ui.label("Args");
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(
@@ -452,12 +495,12 @@ impl eframe::App for OscRelayApp {
                                         config_dirty = true;
                                     }
 
-                                    ui.label("作業フォルダ");
+                                    ui.label("Working Dir");
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut entry.working_dir_text)
                                                 .desired_width(150.0)
-                                                .hint_text("任意"),
+                                                .hint_text("Optional"),
                                         )
                                         .changed()
                                     {
@@ -467,6 +510,27 @@ impl eframe::App for OscRelayApp {
                                         } else {
                                             Some(trimmed.to_string())
                                         };
+                                        config_dirty = true;
+                                    }
+                                });
+
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(
+                                            &mut entry.config.start_on_hmd_connect,
+                                            "Start on HMD connect",
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut entry.config.stop_on_hmd_disconnect,
+                                            "Stop on HMD disconnect",
+                                        )
+                                        .changed()
+                                    {
                                         config_dirty = true;
                                     }
                                 });
@@ -518,7 +582,7 @@ fn path_stem_name(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("アプリ")
+        .unwrap_or("App")
         .to_string()
 }
 

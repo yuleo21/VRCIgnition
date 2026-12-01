@@ -12,7 +12,6 @@ use tokio::task::JoinHandle;
 
 use crate::logger::Logger;
 
-/// 中継先 1 件分の情報。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayTarget {
     pub name: String,
@@ -62,7 +61,6 @@ struct RunningRelay {
     _handle: JoinHandle<()>,
 }
 
-/// UDP 中継タスクの制御を行う。
 pub struct RelayController {
     runtime: Runtime,
     targets_tx: watch::Sender<Vec<RelayTarget>>,
@@ -74,7 +72,7 @@ pub struct RelayController {
 
 impl RelayController {
     pub fn new(logger: Logger, repaint_ctx: Option<egui::Context>) -> Self {
-        let runtime = Runtime::new().expect("tokio ランタイムの初期化に失敗しました");
+        let runtime = Runtime::new().expect("Failed to initialize tokio runtime");
         let (targets_tx, _) = watch::channel(Vec::new());
         Self {
             runtime,
@@ -109,7 +107,7 @@ impl RelayController {
             return Ok(());
         }
         if listen_port == 0 {
-            let msg = "受信ポートには 1〜65535 を指定してください".to_string();
+            let msg = "Listen port must be between 1 and 65535".to_string();
             self.logger.push(&msg);
             return Err(msg);
         }
@@ -121,10 +119,10 @@ impl RelayController {
             .map_err(|err| {
                 let msg = if err.kind() == ErrorKind::AddrInUse {
                     format!(
-                        "受信ポート {listen_port} は既に使用中です（他のアプリを確認してください）: {err}"
+                        "Listen port {listen_port} is already in use (check other apps): {err}"
                     )
                 } else {
-                    format!("受信ポート {listen_port} を開けません: {err}")
+                    format!("Failed to bind listen port {listen_port}: {err}")
                 };
                 self.logger.push(&msg);
                 msg
@@ -134,7 +132,7 @@ impl RelayController {
             .runtime
             .block_on(UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))))
             .map_err(|err| {
-                let msg = format!("送信ソケットの初期化に失敗しました: {err}");
+                let msg = format!("Failed to initialize send socket: {err}");
                 self.logger.push(&msg);
                 msg
             })?;
@@ -175,7 +173,7 @@ impl RelayController {
         });
 
         self.logger
-            .push(format!("中継を開始しました (UDP ポート {listen_port})"));
+            .push(format!("Relay started (UDP port {listen_port})"));
         Ok(())
     }
 
@@ -185,7 +183,7 @@ impl RelayController {
                 let _ = tx.send(());
             }
             self.logger
-                .push(format!("中継を停止しました (ポート {})", running.listen_port));
+                .push(format!("Relay stopped (port {})", running.listen_port));
         }
     }
 }
@@ -243,7 +241,7 @@ async fn relay_loop(
                                     } else {
                                         Err(std::io::Error::new(
                                             ErrorKind::AddrNotAvailable,
-                                            "IPv6 ソケットを利用できません",
+                                            "IPv6 socket is unavailable",
                                         ))
                                     }
                                 }
@@ -262,7 +260,7 @@ async fn relay_loop(
                                     if last_send_err_log.elapsed() >= Duration::from_secs(5) {
                                         last_send_err_log = Instant::now();
                                         logger.push(format!(
-                                            "[{}] 送信失敗 ({}:{}): {err}",
+                                            "[{}] Send failed ({}:{}): {err}",
                                             target.name, target.host, target.port
                                         ));
                                     }
@@ -278,7 +276,7 @@ async fn relay_loop(
                         }
                     }
                     Err(err) => {
-                        // Windows では送信先ポート未待機時の WSAECONNRESET を無視して継続する。
+                        // Ignore WSAECONNRESET on Windows when a target port has no listener.
                         if matches!(
                             err.kind(),
                             ErrorKind::ConnectionReset
@@ -288,7 +286,7 @@ async fn relay_loop(
                         ) {
                             continue;
                         }
-                        logger.push(format!("UDP 受信エラー: {err}"));
+                        logger.push(format!("UDP receive error: {err}"));
                         break;
                     }
                 }
