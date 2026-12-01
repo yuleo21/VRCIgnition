@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_LISTEN_PORT: u16 = 9000;
+pub const DEFAULT_LISTEN_PORT: u16 = 9001;
 pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 2000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

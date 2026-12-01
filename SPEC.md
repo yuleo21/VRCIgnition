@@ -34,10 +34,10 @@ Concrete lightweight targets:
 
 ### 2.2 OSC Routing (OscRaw Equivalent)
 
-- Forward UDP packets received on the listen port (default 9000, configurable) as-is to all enabled destinations without parsing them as OSC
+- Forward UDP packets received on the listen port (default 9001, configurable) as-is to all enabled destinations without parsing them as OSC
 - Associate destinations with registered apps (host + port, default 127.0.0.1). Each destination can be enabled/disabled with immediate effect without restarting
 - If the listen port is already held by another app, show a clear error message when starting
-- Reverse direction (app -> VRChat) is not relayed, as apps can send directly to VRChat's listen port (default 9001). Whether OscRaw relays the reverse direction is unconfirmed (kept in open questions)
+- Reverse direction (app -> VRChat) is not relayed, as apps can send directly to VRChat's listen port (default 9000). Whether OscRaw relays the reverse direction is unconfirmed (kept in open questions)
 
 ### 2.3 Launch Arguments
 
