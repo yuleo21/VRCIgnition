@@ -41,7 +41,7 @@ fn default_true() -> bool {
 }
 
 fn default_name() -> String {
-    "Destination".to_string()
+    "App".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,7 +109,7 @@ impl DestinationConfig {
 impl Default for DestinationConfig {
     fn default() -> Self {
         Self {
-            name: "Destination".to_string(),
+            name: "App".to_string(),
             host: "127.0.0.1".to_string(),
             port: 9001,
             enabled: true,

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -61,7 +60,9 @@ pub struct OscRelayApp {
     fallback_ephemeral_port: Option<u16>,
     folders: Vec<String>,
     new_folder_text: String,
-    rename_texts: HashMap<String, String>,
+    // Runtime state for folder rename edit mode. Never saved to config.json.
+    renaming_folder: Option<String>,
+    rename_buffer: String,
 }
 
 enum PendingFolderAction {
@@ -131,7 +132,8 @@ impl OscRelayApp {
             fallback_ephemeral_port: None,
             folders,
             new_folder_text: String::new(),
-            rename_texts: HashMap::new(),
+            renaming_folder: None,
+            rename_buffer: String::new(),
         }
     }
 
@@ -261,7 +263,7 @@ impl OscRelayApp {
                     .collect();
                 for name in names {
                     self.logger.push(format!(
-                        "Destination {name} points at listen port {}; it is skipped while OSCQuery fallback is active (duplicate delivery)",
+                        "App {name} points at listen port {}; it is skipped while OSCQuery fallback is active (duplicate delivery)",
                         self.listen_port
                     ));
                 }
@@ -270,6 +272,22 @@ impl OscRelayApp {
                 self.logger.push(msg);
             }
         }
+    }
+
+    /// "Add App" button: on Windows, pick a file in the native dialog and
+    /// register it (canceling adds nothing); elsewhere, add a blank entry
+    /// as before.
+    fn add_app_from_dialog(&mut self) {
+        if let Some(path) = pick_file_dialog() {
+            let cfg = destination_from_file(&path, self.next_available_port());
+            self.add_destination(cfg);
+            return;
+        }
+        #[cfg(not(windows))]
+        self.add_destination(DestinationConfig {
+            port: self.next_available_port(),
+            ..Default::default()
+        });
     }
 
     fn add_destination(&mut self, mut cfg: DestinationConfig) {
@@ -301,12 +319,15 @@ impl OscRelayApp {
                 continue;
             };
             let path_str = path.to_string_lossy().to_string();
-            let stem = path_stem_name(&path);
+            let stem = app_name_from_path(&path);
 
             if let Some(id) = target_id {
                 if let Some(entry) = self.destinations.iter_mut().find(|d| d.id == id) {
                     entry.config.exe_path = path_str.clone();
-                    if entry.config.name.trim().is_empty() || entry.config.name == "Destination" {
+                    if entry.config.name.trim().is_empty()
+                        || entry.config.name == "App"
+                        || entry.config.name == "Destination"
+                    {
                         entry.config.name = stem;
                     }
                     self.logger.push(format!(
@@ -318,20 +339,10 @@ impl OscRelayApp {
                 }
             }
 
-            let cfg = DestinationConfig {
-                name: stem.clone(),
-                host: "127.0.0.1".to_string(),
-                port: self.next_available_port(),
-                enabled: true,
-                exe_path: path_str.clone(),
-                args_template: String::new(),
-                working_dir: None,
-                ..Default::default()
-            };
+            let cfg = destination_from_file(&path, self.next_available_port());
             let id = self.alloc_id();
             self.destinations.push(DestinationEntry::from_config(id, cfg));
-            self.logger
-                .push(format!("[{stem}] Added file as destination: {path_str}"));
+            self.logger.push(format!("[{stem}] Added app: {path_str}"));
             changed = true;
         }
 
@@ -585,7 +596,7 @@ impl eframe::App for OscRelayApp {
                         .any(|d| self.destination_points_at_listen_port(&d.config));
                     if has_port_destination {
                         text.push_str(&format!(
-                            " Note: destination(s) on port {} will be skipped in fallback mode.",
+                            " Note: app(s) on port {} will be skipped in fallback mode.",
                             conflict.port
                         ));
                     }
@@ -635,20 +646,19 @@ impl eframe::App for OscRelayApp {
         let mut start_idx: Option<usize> = None;
         let mut stop_idx: Option<usize> = None;
         let mut folder_actions: Vec<PendingFolderAction> = Vec::new();
+        let mut pending_drop: Option<(u64, Option<String>)> = None;
         let mut start_selected = false;
         let mut stop_selected = false;
         let mut select_all = false;
         let mut clear_selection = false;
+        let mut cancel_rename = false;
         let mut current_row_rects = Vec::with_capacity(self.destinations.len());
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Destinations");
-                if ui.button("+ Add").clicked() {
-                    self.add_destination(DestinationConfig {
-                        port: self.next_available_port(),
-                        ..Default::default()
-                    });
+                ui.strong("Apps");
+                if ui.button("Add App").clicked() {
+                    self.add_app_from_dialog();
                 }
                 if is_hovering_files {
                     ui.colored_label(
@@ -666,7 +676,7 @@ impl eframe::App for OscRelayApp {
                         .desired_width(120.0)
                         .hint_text("Folder name"),
                 );
-                if ui.button("Add folder").clicked() {
+                if ui.button("Create Folder").clicked() {
                     let name = self.new_folder_text.trim().to_string();
                     if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
                         self.new_folder_text.clear();
@@ -702,7 +712,7 @@ impl eframe::App for OscRelayApp {
                             ui.add_space(12.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "No destinations. Click \"+ Add\" or drop a file.",
+                                    "No apps. Click \"Add App\" or drop a file.",
                                 )
                                 .weak(),
                             );
@@ -745,54 +755,61 @@ impl eframe::App for OscRelayApp {
                         for (section_folder, idxs) in &sections {
                             match section_folder {
                                 Some(name) => {
-                                    egui::CollapsingHeader::new(name.clone())
+                                    let section = egui::CollapsingHeader::new(name.clone())
                                         .id_salt(("folder_section", name.clone()))
                                         .default_open(true)
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                ui.label("Rename to");
-                                                let text = self
-                                                    .rename_texts
-                                                    .entry(name.clone())
-                                                    .or_insert_with(|| name.clone());
-                                                ui.add(
-                                                    egui::TextEdit::singleline(text)
+                                                if self.renaming_folder.as_deref()
+                                                    == Some(name.as_str())
+                                                {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.rename_buffer,
+                                                        )
                                                         .desired_width(120.0),
-                                                );
-                                                if ui.button("Rename").clicked() {
-                                                    let new_name = self
-                                                        .rename_texts
-                                                        .get(name)
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    folder_actions.push(
-                                                        PendingFolderAction::Rename {
-                                                            old: name.clone(),
-                                                            new: new_name,
-                                                        },
                                                     );
-                                                }
-                                                if ui.button("Delete folder").clicked() {
-                                                    folder_actions.push(
-                                                        PendingFolderAction::Delete(
-                                                            name.clone(),
-                                                        ),
-                                                    );
-                                                }
-                                                ui.separator();
-                                                if ui.button("Start all").clicked() {
-                                                    folder_actions.push(
-                                                        PendingFolderAction::StartAll(
-                                                            name.clone(),
-                                                        ),
-                                                    );
-                                                }
-                                                if ui.button("Stop all").clicked() {
-                                                    folder_actions.push(
-                                                        PendingFolderAction::StopAll(
-                                                            name.clone(),
-                                                        ),
-                                                    );
+                                                    if ui.button("OK").clicked() {
+                                                        folder_actions.push(
+                                                            PendingFolderAction::Rename {
+                                                                old: name.clone(),
+                                                                new: self
+                                                                    .rename_buffer
+                                                                    .clone(),
+                                                            },
+                                                        );
+                                                    }
+                                                    if ui.button("Cancel").clicked() {
+                                                        cancel_rename = true;
+                                                    }
+                                                } else {
+                                                    if ui.button("Rename").clicked() {
+                                                        self.renaming_folder =
+                                                            Some(name.clone());
+                                                        self.rename_buffer = name.clone();
+                                                    }
+                                                    if ui.button("Delete folder").clicked() {
+                                                        folder_actions.push(
+                                                            PendingFolderAction::Delete(
+                                                                name.clone(),
+                                                            ),
+                                                        );
+                                                    }
+                                                    ui.separator();
+                                                    if ui.button("Start all").clicked() {
+                                                        folder_actions.push(
+                                                            PendingFolderAction::StartAll(
+                                                                name.clone(),
+                                                            ),
+                                                        );
+                                                    }
+                                                    if ui.button("Stop all").clicked() {
+                                                        folder_actions.push(
+                                                            PendingFolderAction::StopAll(
+                                                                name.clone(),
+                                                            ),
+                                                        );
+                                                    }
                                                 }
                                             });
                                             ui.separator();
@@ -807,6 +824,15 @@ impl eframe::App for OscRelayApp {
                                                 &mut current_row_rects,
                                             );
                                         });
+                                    let mut rect = section.header_response.rect;
+                                    if let Some(body) = &section.body_response {
+                                        rect = rect.union(body.rect);
+                                    }
+                                    if let Some(dragged_id) =
+                                        section_drop(ui, rect, pointer_pos)
+                                    {
+                                        pending_drop = Some((dragged_id, Some(name.clone())));
+                                    }
                                 }
                                 None => {
                                     if self.folders.is_empty() {
@@ -821,7 +847,7 @@ impl eframe::App for OscRelayApp {
                                             &mut current_row_rects,
                                         );
                                     } else {
-                                        egui::CollapsingHeader::new("Ungrouped")
+                                        let section = egui::CollapsingHeader::new("Ungrouped")
                                             .id_salt("ungrouped_section")
                                             .default_open(true)
                                             .show(ui, |ui| {
@@ -836,6 +862,15 @@ impl eframe::App for OscRelayApp {
                                                     &mut current_row_rects,
                                                 );
                                             });
+                                        let mut rect = section.header_response.rect;
+                                        if let Some(body) = &section.body_response {
+                                            rect = rect.union(body.rect);
+                                        }
+                                        if let Some(dragged_id) =
+                                            section_drop(ui, rect, pointer_pos)
+                                        {
+                                            pending_drop = Some((dragged_id, None));
+                                        }
                                     }
                                 }
                             }
@@ -864,6 +899,10 @@ impl eframe::App for OscRelayApp {
                     .stop(entry.id, &entry.config.name, &self.logger);
             }
             config_dirty = true;
+        }
+
+        if cancel_rename {
+            self.renaming_folder = None;
         }
 
         if select_all {
@@ -901,10 +940,12 @@ impl eframe::App for OscRelayApp {
             match action {
                 PendingFolderAction::Rename { old, new } => {
                     if self.apply_folder_op(|cfg| cfg.rename_folder(&old, &new)) {
-                        self.rename_texts.remove(&old);
-                        self.rename_texts.insert(new.clone(), new);
+                        if self.renaming_folder.as_deref() == Some(old.as_str()) {
+                            self.renaming_folder = None;
+                        }
                         config_dirty = true;
                     } else {
+                        // Stay in edit mode so the name can be fixed.
                         self.logger.push(format!(
                             "Folder rename rejected: \"{new}\" is empty or already used"
                         ));
@@ -912,7 +953,9 @@ impl eframe::App for OscRelayApp {
                 }
                 PendingFolderAction::Delete(name) => {
                     if self.apply_folder_op(|cfg| cfg.remove_folder(&name)) {
-                        self.rename_texts.remove(&name);
+                        if self.renaming_folder.as_deref() == Some(name.as_str()) {
+                            self.renaming_folder = None;
+                        }
                         config_dirty = true;
                     }
                 }
@@ -938,6 +981,18 @@ impl eframe::App for OscRelayApp {
                         self.apply_trigger_action(id, TriggerAction::Stop);
                     }
                 }
+            }
+        }
+
+        if let Some((dragged_id, target)) = pending_drop {
+            let folders_snapshot = self.folders.clone();
+            if move_destination_to_folder(
+                &mut self.destinations,
+                &folders_snapshot,
+                dragged_id,
+                target.as_deref(),
+            ) {
+                config_dirty = true;
             }
         }
 
@@ -982,14 +1037,21 @@ fn show_destination(
     }
 
     let resp = frame.show(ui, |ui| {
+        // Fill the available width so the box grows and shrinks with the
+        // window instead of staying at its content width.
+        ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let use_osc = entry.config.use_osc;
             ui.checkbox(&mut entry.selected, "")
                 .on_hover_text("Select for bulk start/stop");
 
             ui.label("Name");
+            // The name field takes the space left over by the fixed-size
+            // controls that follow it on this row.
+            let tail_reserve = if use_osc { 590.0 } else { 532.0 };
+            let name_width = (ui.available_width() - tail_reserve).max(120.0);
             if ui
-                .add(egui::TextEdit::singleline(&mut entry.config.name).desired_width(120.0))
+                .add(egui::TextEdit::singleline(&mut entry.config.name).desired_width(name_width))
                 .changed()
             {
                 actions.changed = true;
@@ -1060,14 +1122,39 @@ fn show_destination(
             if ui.button("Remove").clicked() {
                 actions.remove = true;
             }
+
+            // Grip handle at the right end of the row. Only this area
+            // starts a drag; the payload is the destination id.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 20.0), egui::Sense::drag());
+                response.dnd_set_drag_payload(entry.id);
+                let response = response
+                    .on_hover_cursor(egui::CursorIcon::Grab)
+                    .on_hover_text("Drag to move to a folder");
+                if response.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                let color = ui.visuals().weak_text_color();
+                let painter = ui.painter();
+                for dx in [-2.5_f32, 2.5] {
+                    for dy in [-5.0_f32, 0.0, 5.0] {
+                        let center = rect.center() + egui::vec2(dx, dy);
+                        painter.circle_filled(center, 1.6, color);
+                    }
+                }
+            });
         });
 
         ui.horizontal(|ui| {
             ui.label("File");
+            // The path field takes the space left over by the Args and
+            // Working Dir controls that follow it on this row.
+            let file_width = (ui.available_width() - 450.0).max(140.0);
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut entry.config.exe_path)
-                        .desired_width(240.0)
+                        .desired_width(file_width)
                         .hint_text("file path (drop supported)"),
                 )
                 .changed()
@@ -1251,6 +1338,57 @@ fn automation_summary(cfg: &DestinationConfig) -> String {
     parts.join(", ")
 }
 
+/// Drop handling for one folder section while a grip drag is in progress.
+/// Highlights the section when the pointer is over it and returns the
+/// dragged destination id on the frame the pointer is released over it.
+fn section_drop(ui: &egui::Ui, rect: egui::Rect, pointer_pos: Option<egui::Pos2>) -> Option<u64> {
+    let payload = egui::DragAndDrop::payload::<u64>(ui.ctx())?;
+    let pos = pointer_pos?;
+    if !rect.contains(pos) {
+        return None;
+    }
+    ui.painter().rect_stroke(
+        rect,
+        4.0_f32,
+        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 170, 255)),
+    );
+    if ui.ctx().input(|i| i.pointer.any_released()) {
+        Some(*payload)
+    } else {
+        None
+    }
+}
+
+/// Moves a destination to the target folder (None = Ungrouped). A stored
+/// or target name that is not in the folder list counts as ungrouped.
+/// Returns true when the destination's folder actually changed.
+fn move_destination_to_folder(
+    destinations: &mut [DestinationEntry],
+    folders: &[String],
+    id: u64,
+    target: Option<&str>,
+) -> bool {
+    let normalized = |name: &str| -> Option<String> {
+        if name.is_empty() {
+            None
+        } else {
+            folders
+                .iter()
+                .find(|f| f.as_str() == name)
+                .map(|f| f.to_string())
+        }
+    };
+    let target = target.and_then(normalized);
+    let Some(entry) = destinations.iter_mut().find(|d| d.id == id) else {
+        return false;
+    };
+    if normalized(&entry.config.folder) == target {
+        return false;
+    }
+    entry.config.folder = target.unwrap_or_default();
+    true
+}
+
 fn selected_entry_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
     destinations
         .iter()
@@ -1282,6 +1420,78 @@ mod tests {
     }
 
     #[test]
+    fn app_name_from_path_uses_file_stem() {
+        assert_eq!(
+            app_name_from_path(Path::new("C:/tools/My Tool.exe")),
+            "My Tool"
+        );
+        assert_eq!(app_name_from_path(Path::new("/opt/apps/run.py")), "run");
+        assert_eq!(
+            app_name_from_path(Path::new("archive.tar.gz")),
+            "archive.tar"
+        );
+        // No extension: the whole file name is the stem.
+        assert_eq!(app_name_from_path(Path::new("launcher")), "launcher");
+        // Trailing dot: stem still wins.
+        assert_eq!(app_name_from_path(Path::new("tool.")), "tool");
+    }
+
+    #[test]
+    fn destination_from_file_sets_name_path_and_defaults() {
+        let cfg = destination_from_file(Path::new("C:/tools/My Tool.exe"), 9007);
+        assert_eq!(cfg.name, "My Tool");
+        assert_eq!(cfg.exe_path, "C:/tools/My Tool.exe");
+        assert_eq!(cfg.port, 9007);
+        assert!(!cfg.use_osc);
+    }
+
+    #[test]
+    fn move_destination_to_folder_moves_and_ungroups() {
+        let folders = vec!["Streaming".to_string(), "Avatars".to_string()];
+        let mut entries: Vec<DestinationEntry> = (1..=2)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+
+        assert!(move_destination_to_folder(
+            &mut entries,
+            &folders,
+            1,
+            Some("Streaming")
+        ));
+        assert_eq!(entries[0].config.folder, "Streaming");
+        assert_eq!(entries[1].config.folder, "");
+
+        assert!(move_destination_to_folder(&mut entries, &folders, 1, None));
+        assert_eq!(entries[0].config.folder, "");
+    }
+
+    #[test]
+    fn move_destination_to_current_folder_is_noop() {
+        let folders = vec!["Streaming".to_string()];
+        let mut cfg = DestinationConfig::default();
+        cfg.folder = "Streaming".to_string();
+        let mut entries = vec![DestinationEntry::from_config(1, cfg)];
+        assert!(!move_destination_to_folder(
+            &mut entries,
+            &folders,
+            1,
+            Some("Streaming")
+        ));
+        assert_eq!(entries[0].config.folder, "Streaming");
+
+        // Ungrouped onto Ungrouped is also a no-op, as is an unknown id.
+        let mut entries: Vec<DestinationEntry> =
+            vec![DestinationEntry::from_config(2, DestinationConfig::default())];
+        assert!(!move_destination_to_folder(&mut entries, &folders, 2, None));
+        assert!(!move_destination_to_folder(
+            &mut entries,
+            &folders,
+            99,
+            Some("Streaming")
+        ));
+    }
+
+    #[test]
     fn automation_summary_lists_only_set_actions() {
         let mut cfg = DestinationConfig::default();
         assert_eq!(automation_summary(&cfg), "");
@@ -1294,13 +1504,68 @@ mod tests {
     }
 }
 
-fn path_stem_name(path: &Path) -> String {
-    path.file_stem()
+/// Display name for an app registered from a file: the file stem, or the
+/// full file name when the stem is empty.
+fn app_name_from_path(path: &Path) -> String {
+    if let Some(stem) = path
+        .file_stem()
         .and_then(|s| s.to_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("App")
-        .to_string()
+    {
+        return stem.to_string();
+    }
+    if let Some(name) = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    "App".to_string()
+}
+
+/// A new entry for a picked or dropped file, named after the file.
+fn destination_from_file(path: &Path, port: u16) -> DestinationConfig {
+    DestinationConfig {
+        name: app_name_from_path(path),
+        exe_path: path.to_string_lossy().to_string(),
+        port,
+        ..Default::default()
+    }
+}
+
+/// Native open-file dialog (all files). Windows only; returns None on
+/// other platforms and when the user cancels.
+#[cfg(windows)]
+fn pick_file_dialog() -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST,
+    };
+
+    let mut buffer = vec![0u16; 32768];
+    let filter: Vec<u16> = "All Files (*.*)\0*.*\0\0".encode_utf16().collect();
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buffer.as_mut_ptr();
+    ofn.nMaxFile = buffer.len() as u32;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = buffer
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(buffer.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
+}
+
+#[cfg(not(windows))]
+fn pick_file_dialog() -> Option<PathBuf> {
+    None
 }
 
 fn setup_fonts(ctx: &egui::Context) {

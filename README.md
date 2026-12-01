@@ -15,7 +15,9 @@ OSC is optional per app: turn off "Use OSC" for apps that only need launching, a
 
 Registered files do not have to be executables. Files such as .py scripts are opened through their Windows default association and tracked like directly started programs.
 
-Registered apps can be grouped into folders. Each folder is a collapsible section with Rename, Delete, and Start all / Stop all; apps without a folder stay under "Ungrouped". Folders only organize the list and do not change OSC relaying or trigger actions.
+Use "Add App" to register a file from a file-open dialog; the new entry is named after the picked file. Drag and drop onto the list works too.
+
+Registered apps can be grouped into folders, created with the "Create Folder" button. Each folder is a collapsible section with Rename, Delete, and Start all / Stop all; apps without a folder stay under "Ungrouped". To move an app, drag it by the grip handle (six dots) at the right end of its row onto a folder section, or use the folder dropdown in the row. Folders only organize the list and do not change OSC relaying or trigger actions.
 
 Apps can also be started or stopped in bulk by selection: tick the checkbox at the start of a row, then use Start selected / Stop selected in the list header (Select all and Clear selection sit next to them). Per-app HMD and SteamVR trigger actions live in the collapsible "Automation" subsection of each row, which shows the set actions in its header.
 

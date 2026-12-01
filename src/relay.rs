@@ -419,7 +419,7 @@ async fn relay_loop(
                                 {
                                     if warned_blocked.insert(target.name.clone()) {
                                         logger.push(format!(
-                                            "Skipping destination {} ({}:{}) in OSCQuery fallback mode: it points at the listen port and would receive every packet twice",
+                                            "Skipping app {} ({}:{}) in OSCQuery fallback mode: it points at the listen port and would receive every packet twice",
                                             target.name, target.host, target.port
                                         ));
                                     }
