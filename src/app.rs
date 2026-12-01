@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -6,7 +8,9 @@ use eframe::egui;
 use crate::config::{self, AppConfig, DestinationConfig, TriggerAction};
 use crate::launcher::Launcher;
 use crate::logger::Logger;
+use crate::platform;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
+use crate::tray::TrayIcon;
 use crate::watcher::HmdWatcher;
 
 struct DestinationEntry {
@@ -57,6 +61,15 @@ pub struct OscRelayApp {
     last_row_rects: Vec<(u64, egui::Rect)>,
     auto_oscquery_fallback: bool,
     auto_start_relay: bool,
+    stop_apps_on_exit: bool,
+    start_on_login: bool,
+    minimize_to_tray: bool,
+    // Tray icon thread, present only while minimize_to_tray is on and
+    // the icon was created. Runtime state only.
+    tray: Option<TrayIcon>,
+    // Set by the tray thread when the user picks Exit in the tray menu,
+    // so the close handler knows this close is a real exit.
+    allow_exit: Arc<AtomicBool>,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
     folders: Vec<String>,
@@ -93,7 +106,15 @@ impl OscRelayApp {
 
         let auto_oscquery_fallback = loaded.config.auto_oscquery_fallback;
         let auto_start_relay = loaded.config.auto_start_relay;
+        let stop_apps_on_exit = loaded.config.stop_apps_on_exit;
+        let start_on_login = loaded.config.start_on_login;
+        let minimize_to_tray = loaded.config.minimize_to_tray;
         let folders = loaded.config.folders.clone();
+
+        // Keep the Run registry value pointing at this exe. Done before
+        // the first frame; it is a single registry read (and a write
+        // only when the exe moved), and failures only log.
+        platform::reconcile_start_on_login(start_on_login, &logger);
 
         let mut next_id = 1_u64;
         let destinations: Vec<DestinationEntry> = loaded
@@ -137,6 +158,11 @@ impl OscRelayApp {
             last_row_rects: Vec::new(),
             auto_oscquery_fallback,
             auto_start_relay,
+            stop_apps_on_exit,
+            start_on_login,
+            minimize_to_tray,
+            tray: None,
+            allow_exit: Arc::new(AtomicBool::new(false)),
             pending_conflict: None,
             fallback_ephemeral_port: None,
             folders,
@@ -153,10 +179,36 @@ impl OscRelayApp {
             );
         }
 
+        // The relay starts before the apps, so it is already listening
+        // when apps that read the OSC ports from their arguments start.
         if app.auto_start_relay {
             app.start_relay_on_launch();
         }
+        app.start_apps_on_launch();
+
+        if app.minimize_to_tray {
+            app.tray = TrayIcon::spawn(cc.egui_ctx.clone(), Arc::clone(&app.allow_exit));
+            if app.tray.is_none() {
+                app.logger
+                    .push("Minimize to tray is on, but the tray icon could not be created");
+            }
+        }
         app
+    }
+
+    /// Starts every app flagged "Start on launch" that is not already
+    /// running. Each outcome is logged by the launcher.
+    fn start_apps_on_launch(&mut self) {
+        for id in start_on_launch_ids(&self.destinations) {
+            if self.launcher.is_running(id) {
+                continue;
+            }
+            let Some(entry) = self.destinations.iter().find(|d| d.id == id) else {
+                continue;
+            };
+            self.launcher
+                .start(entry.id, &entry.config, self.listen_port, &self.logger);
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -197,6 +249,9 @@ impl OscRelayApp {
             watch_interval_ms: self.watch_interval_ms,
             auto_oscquery_fallback: self.auto_oscquery_fallback,
             auto_start_relay: self.auto_start_relay,
+            stop_apps_on_exit: self.stop_apps_on_exit,
+            start_on_login: self.start_on_login,
+            minimize_to_tray: self.minimize_to_tray,
             folders: self.folders.clone(),
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
         };
@@ -226,6 +281,9 @@ impl OscRelayApp {
             watch_interval_ms: self.watch_interval_ms,
             auto_oscquery_fallback: self.auto_oscquery_fallback,
             auto_start_relay: self.auto_start_relay,
+            stop_apps_on_exit: self.stop_apps_on_exit,
+            start_on_login: self.start_on_login,
+            minimize_to_tray: self.minimize_to_tray,
             folders: std::mem::take(&mut self.folders),
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
         };
@@ -546,6 +604,20 @@ impl OscRelayApp {
 
 impl eframe::App for OscRelayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // With minimize-to-tray on, a window close hides the window
+        // instead of exiting. A close the tray menu asked for (Exit)
+        // sets allow_exit first, so it goes through as a real exit.
+        // Without a tray icon there would be no way back, so the close
+        // only hides when the icon exists.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.minimize_to_tray
+            && self.tray.is_some()
+            && !self.allow_exit.load(Ordering::SeqCst)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
         self.launcher.poll_exits(&self.logger);
 
         // Debounced config save: write once changes settle, and schedule
@@ -699,6 +771,92 @@ impl eframe::App for OscRelayApp {
                     .changed()
                 {
                     self.mark_config_dirty();
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.stop_apps_on_exit,
+                        "Stop launched apps when VRC Tool Switcher exits",
+                    )
+                    .on_hover_text(
+                        "Stop every app this launcher started when the app itself exits. Off: launched apps keep running",
+                    )
+                    .changed()
+                {
+                    self.mark_config_dirty();
+                }
+                #[cfg(windows)]
+                {
+                    ui.separator();
+                    let login_resp = ui
+                        .checkbox(&mut self.start_on_login, "Start on Windows login")
+                        .on_hover_text(
+                            "Register VRC Tool Switcher in the per-user Run key so it starts when you sign in",
+                        );
+                    if login_resp.changed() {
+                        match platform::set_start_on_login(self.start_on_login) {
+                            Ok(()) => {
+                                self.logger.push(if self.start_on_login {
+                                    "Start on Windows login: registered in the Run key"
+                                } else {
+                                    "Start on Windows login: removed from the Run key"
+                                });
+                                self.mark_config_dirty();
+                            }
+                            Err(err) => {
+                                // The registry does not match the checkbox;
+                                // put the flag back so the UI stays true.
+                                self.start_on_login = !self.start_on_login;
+                                self.logger.push(format!(
+                                    "Start on Windows login: setting not applied: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    ui.separator();
+                    let tray_resp = ui
+                        .checkbox(&mut self.minimize_to_tray, "Minimize to tray on close")
+                        .on_hover_text(
+                            "Closing the window hides it to the notification area; use the tray icon's Exit to quit",
+                        );
+                    if tray_resp.changed() {
+                        self.mark_config_dirty();
+                        if self.minimize_to_tray {
+                            if self.tray.is_none() {
+                                self.tray = TrayIcon::spawn(
+                                    ctx.clone(),
+                                    Arc::clone(&self.allow_exit),
+                                );
+                                if self.tray.is_none() {
+                                    self.logger.push(
+                                        "Tray icon could not be created; closing the window will exit",
+                                    );
+                                }
+                            }
+                        } else if let Some(tray) = self.tray.take() {
+                            tray.shutdown();
+                        }
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Config: {}", self.config_path.display()))
+                        .weak()
+                        .small(),
+                );
+                #[cfg(windows)]
+                if ui
+                    .button("Open folder")
+                    .on_hover_text("Open the folder containing the config file in Explorer")
+                    .clicked()
+                {
+                    if let Err(err) = platform::open_folder_of(&self.config_path) {
+                        self.logger.push(err);
+                    }
                 }
             });
 
@@ -1194,6 +1352,12 @@ impl eframe::App for OscRelayApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.stop_apps_on_exit {
+            self.launcher.stop_all(&self.logger);
+        }
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown();
+        }
         // Do not lose changes still waiting out the save debounce.
         self.flush_config_save();
     }
@@ -1418,6 +1582,15 @@ fn show_destination(
                         move_down = true;
                     }
                 });
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut entry.config.start_on_launch, "Start on launch")
+                        .on_hover_text("Start this app when VRC Tool Switcher launches")
+                        .changed()
+                    {
+                        automation_changed = true;
+                    }
+                });
                 ui.add_space(2.0);
                 egui::Grid::new((entry.id, "automation_grid"))
                     .num_columns(3)
@@ -1542,6 +1715,9 @@ fn trigger_combo_cell(
 /// Automation header while the subsection is collapsed.
 fn automation_summary(cfg: &DestinationConfig) -> String {
     let mut parts = Vec::new();
+    if cfg.start_on_launch {
+        parts.push("Start on launch".to_string());
+    }
     for (label, action) in [
         ("HMD connect", cfg.on_hmd_connect),
         ("HMD disconnect", cfg.on_hmd_disconnect),
@@ -1642,6 +1818,15 @@ fn selected_entry_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
     destinations
         .iter()
         .filter(|d| d.selected)
+        .map(|d| d.id)
+        .collect()
+}
+
+/// Ids of the apps flagged "Start on launch", in list order.
+fn start_on_launch_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
+    destinations
+        .iter()
+        .filter(|d| d.config.start_on_launch)
         .map(|d| d.id)
         .collect()
 }
@@ -1830,6 +2015,22 @@ mod tests {
             automation_summary(&cfg),
             "HMD connect Start, SteamVR stop Start"
         );
+        cfg.start_on_launch = true;
+        assert_eq!(
+            automation_summary(&cfg),
+            "Start on launch, HMD connect Start, SteamVR stop Start"
+        );
+    }
+
+    #[test]
+    fn start_on_launch_ids_returns_flagged_in_order() {
+        let mut entries: Vec<DestinationEntry> = (1..=4)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        assert!(start_on_launch_ids(&entries).is_empty());
+        entries[2].config.start_on_launch = true;
+        entries[0].config.start_on_launch = true;
+        assert_eq!(start_on_launch_ids(&entries), vec![1, 3]);
     }
 }
 

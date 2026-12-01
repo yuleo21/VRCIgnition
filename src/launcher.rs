@@ -283,6 +283,27 @@ impl Launcher {
         }
     }
 
+    /// Ids of all processes this launcher started and still tracks.
+    pub fn running_ids(&self) -> Vec<u64> {
+        self.processes.keys().copied().collect()
+    }
+
+    /// Stops every process this launcher started and still tracks.
+    pub fn stop_all(&mut self, logger: &Logger) {
+        let targets: Vec<(u64, String)> = self
+            .running_ids()
+            .into_iter()
+            .filter_map(|id| {
+                self.processes
+                    .get(&id)
+                    .map(|proc| (id, proc.name.clone()))
+            })
+            .collect();
+        for (id, name) in targets {
+            self.stop(id, &name, logger);
+        }
+    }
+
     pub fn stop(&mut self, id: u64, name: &str, logger: &Logger) {
         let Some(mut proc) = self.processes.remove(&id) else {
             return;
@@ -558,6 +579,25 @@ mod tests {
         let original = r"C:\a b\";
         let quoted = quote_arg(original);
         assert_eq!(split_args(&quoted), vec![original.to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_stops_every_tracked_process() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        let cfg = DestinationConfig {
+            name: "Sleeper".to_string(),
+            exe_path: "sleep".to_string(),
+            args_template: "30".to_string(),
+            ..Default::default()
+        };
+        launcher.start(1, &cfg, 9001, &logger);
+        launcher.start(2, &cfg, 9001, &logger);
+        assert_eq!(launcher.running_ids().len(), 2);
+
+        launcher.stop_all(&logger);
+        assert!(!launcher.has_running());
     }
 
     #[test]

@@ -13,6 +13,14 @@ If the OSC listen port is already in use, the app logs the name of the process h
 
 The relay can also start by itself on launch: turn on "Start relay automatically on launch". If the port is in use and the fallback would need confirmation, the auto-start is skipped instead of asking at startup.
 
+Individual apps can start on launch too: tick "Start on launch" in an app's Automation subsection. The relay auto-start runs first, so the relay is listening before those apps start.
+
+Closing the launcher leaves launched apps running by default. To stop them when the launcher exits, turn on "Stop launched apps when VRC Tool Switcher exits".
+
+The settings area shows where the config file lives, with an "Open folder" button that opens that folder in Explorer.
+
+Two Windows-only options sit next to it. "Start on Windows login" registers the app in the per-user Run key (and unregisters it when turned off); if the exe moves, the entry is updated on the next start. "Minimize to tray on close" puts an icon in the notification area: closing the window hides it there, double-clicking the icon brings it back, and the icon's menu has Show and Exit.
+
 OSC is optional per app: turn off "Use OSC" for apps that only need launching, and they are excluded from OSC relaying. Each HMD and SteamVR event (connect, disconnect, start, stop) has its own action per app: None, Start, or Stop.
 
 Registered files do not have to be executables. Files such as .py scripts are opened through their Windows default association and tracked like directly started programs.

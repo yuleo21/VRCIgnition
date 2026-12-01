@@ -1,0 +1,243 @@
+//! Windows integration that does not fit elsewhere: the Run registry
+//! value for start-on-login, and opening the config folder in Explorer.
+
+use std::path::Path;
+
+#[cfg(windows)]
+pub const RUN_VALUE_NAME: &str = "VRC Tool Switcher";
+
+/// The Run value data for an exe path: the path in double quotes, so a
+/// path containing spaces still starts correctly at login.
+// Only called on Windows; kept for the unit tests on other platforms.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn run_value_data(exe_path: &Path) -> String {
+    format!("\"{}\"", exe_path.display())
+}
+
+/// Writes or removes the Run value so it matches `enabled`, using the
+/// current exe path. Returns an error message on failure.
+#[cfg(windows)]
+pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    set_run_value(enabled, &exe)
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn set_start_on_login(_enabled: bool) -> Result<(), String> {
+    Err("Start on Windows login is only available on Windows".to_string())
+}
+
+/// If start-on-login is on but the Run value is missing or points at a
+/// different exe (the exe was moved), rewrite it and say so in the log.
+/// When the setting is off the registry is not touched.
+#[cfg(windows)]
+pub fn reconcile_start_on_login(enabled: bool, logger: &crate::logger::Logger) {
+    if !enabled {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let expected = run_value_data(&exe);
+    match get_run_value() {
+        Some(current) if current == expected => {}
+        _ => {
+            if let Err(err) = set_run_value(true, &exe) {
+                logger.push(format!(
+                    "Start on Windows login: failed to update the registry entry: {err}"
+                ));
+            } else {
+                logger.push(
+                    "Start on Windows login: registry entry updated to the current exe path",
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reconcile_start_on_login(_enabled: bool, _logger: &crate::logger::Logger) {}
+
+/// Opens the folder containing `file` in Explorer.
+#[cfg(windows)]
+pub fn open_folder_of(file: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+    let dir = file.parent().ok_or("Config path has no parent folder")?;
+    let dir_w: Vec<u16> = OsStr::new(dir)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            dir_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    // ShellExecuteW returns a value above 32 on success.
+    if (result as usize) > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to open folder {} (ShellExecute code {})",
+            dir.display(),
+            result as usize
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn open_folder_of(_file: &Path) -> Result<(), String> {
+    Err("Opening the folder is only available on Windows".to_string())
+}
+
+#[cfg(windows)]
+fn set_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let key_path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut key: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegCreateKeyExW failed (code {status})"));
+    }
+
+    let value_name = wide(RUN_VALUE_NAME);
+    let result = if enabled {
+        let data = wide(&run_value_data(exe_path));
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * std::mem::size_of::<u16>()) as u32,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("RegSetValueExW failed (code {status})"))
+        }
+    } else {
+        let status = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
+        // ERROR_FILE_NOT_FOUND (2) means the value is already gone,
+        // which is the state the user asked for.
+        if status == ERROR_SUCCESS || status == 2 {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteValueW failed (code {status})"))
+        }
+    };
+    unsafe { RegCloseKey(key) };
+    result
+}
+
+#[cfg(windows)]
+fn get_run_value() -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let key_path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut key: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let value_name = wide(RUN_VALUE_NAME);
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    let value = if status == ERROR_SUCCESS && size >= 2 {
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe { RegCloseKey(key) };
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_value_data_quotes_the_path() {
+        assert_eq!(
+            run_value_data(Path::new(r"C:\tools\VRC Tool Switcher.exe")),
+            "\"C:\\tools\\VRC Tool Switcher.exe\""
+        );
+        assert_eq!(
+            run_value_data(Path::new(r"C:\tools\switcher.exe")),
+            "\"C:\\tools\\switcher.exe\""
+        );
+    }
+}

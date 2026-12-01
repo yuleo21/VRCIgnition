@@ -6,8 +6,10 @@ mod instance;
 mod launcher;
 mod logger;
 mod oscquery;
+mod platform;
 mod portowner;
 mod relay;
+mod tray;
 mod watcher;
 
 use eframe::egui;

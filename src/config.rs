@@ -75,6 +75,10 @@ pub struct DestinationConfig {
     pub on_steamvr_start: TriggerAction,
     #[serde(default)]
     pub on_steamvr_stop: TriggerAction,
+    // Off unless the user enables it. Config files without this field
+    // load as false, and new entries start with it off.
+    #[serde(default)]
+    pub start_on_launch: bool,
     // Legacy trigger flags. Read from old config files, never written back.
     #[serde(default, skip_serializing)]
     pub start_on_hmd_connect: bool,
@@ -123,6 +127,7 @@ impl Default for DestinationConfig {
             on_hmd_disconnect: TriggerAction::None,
             on_steamvr_start: TriggerAction::None,
             on_steamvr_stop: TriggerAction::None,
+            start_on_launch: false,
             start_on_hmd_connect: false,
             stop_on_hmd_disconnect: false,
             start_on_steamvr_start: false,
@@ -144,6 +149,15 @@ pub struct AppConfig {
     // load as false.
     #[serde(default)]
     pub auto_start_relay: bool,
+    // All three default to off: closing the launcher leaves launched
+    // apps running, nothing is written to the registry, and closing the
+    // window exits. Config files without these fields load as false.
+    #[serde(default)]
+    pub stop_apps_on_exit: bool,
+    #[serde(default)]
+    pub start_on_login: bool,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
     pub folders: Vec<String>,
     pub destinations: Vec<DestinationConfig>,
 }
@@ -206,6 +220,9 @@ impl Default for AppConfig {
             watch_interval_ms: DEFAULT_WATCH_INTERVAL_MS,
             auto_oscquery_fallback: true,
             auto_start_relay: false,
+            stop_apps_on_exit: false,
+            start_on_login: false,
+            minimize_to_tray: false,
             folders: Vec::new(),
             destinations: Vec::new(),
         }
@@ -573,6 +590,44 @@ mod tests {
         assert_eq!(dest.folder, "");
         assert_eq!(dest.on_hmd_connect, TriggerAction::None);
         assert_eq!(dest.exe_path, "C:\\tools\\osc-tool.exe");
+    }
+
+    #[test]
+    fn new_feature_flags_default_to_off() {
+        let raw = r#"{"listen_port": 9001, "destinations": [{"name": "App"}]}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert!(!config.stop_apps_on_exit);
+        assert!(!config.start_on_login);
+        assert!(!config.minimize_to_tray);
+        assert!(!config.destinations[0].start_on_launch);
+
+        let defaults = AppConfig::default();
+        assert!(!defaults.stop_apps_on_exit);
+        assert!(!defaults.start_on_login);
+        assert!(!defaults.minimize_to_tray);
+        assert!(!DestinationConfig::default().start_on_launch);
+    }
+
+    #[test]
+    fn new_feature_flags_roundtrip_when_on() {
+        let raw = r#"{
+            "stop_apps_on_exit": true,
+            "start_on_login": true,
+            "minimize_to_tray": true,
+            "destinations": [{"name": "App", "start_on_launch": true}]
+        }"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert!(config.stop_apps_on_exit);
+        assert!(config.start_on_login);
+        assert!(config.minimize_to_tray);
+        assert!(config.destinations[0].start_on_launch);
+
+        let saved = serde_json::to_string(&config).expect("serialize");
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert!(reloaded.stop_apps_on_exit);
+        assert!(reloaded.start_on_login);
+        assert!(reloaded.minimize_to_tray);
+        assert!(reloaded.destinations[0].start_on_launch);
     }
 
     #[test]
