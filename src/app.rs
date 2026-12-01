@@ -83,6 +83,7 @@ pub struct OscRelayApp {
     // The most recently deleted app and its index, for "Undo delete".
     // Runtime state only. Never saved to config.json.
     deleted_snapshot: Option<(DestinationConfig, usize)>,
+    launch_actions_pending: bool,
 }
 
 enum PendingFolderAction {
@@ -171,6 +172,7 @@ impl OscRelayApp {
             rename_buffer: String::new(),
             save_deadline: None,
             deleted_snapshot: None,
+            launch_actions_pending: true,
         };
 
         if app.destinations.is_empty() {
@@ -178,13 +180,6 @@ impl OscRelayApp {
                 "No apps registered. Use \"Add App\" or drag and drop a file to register one, then press \"Start Relay\" to forward OSC to it",
             );
         }
-
-        // The relay starts before the apps, so it is already listening
-        // when apps that read the OSC ports from their arguments start.
-        if app.auto_start_relay {
-            app.start_relay_on_launch();
-        }
-        app.start_apps_on_launch();
 
         if app.minimize_to_tray {
             app.tray = TrayIcon::spawn(cc.egui_ctx.clone(), Arc::clone(&app.allow_exit));
@@ -555,7 +550,17 @@ impl OscRelayApp {
         }
     }
 
-    fn apply_trigger_action(&mut self, entry_id: u64, action: TriggerAction) {
+    /// Applies a Start/Stop to one app. `context` names the event
+    /// behind an automatic (trigger) action; when it is set, a skipped
+    /// action is logged with its reason, so a trigger that did nothing
+    /// is visible instead of silent. Manual actions pass None: the
+    /// user clicked the button and sees the result directly.
+    fn apply_trigger_action(
+        &mut self,
+        entry_id: u64,
+        action: TriggerAction,
+        context: Option<&str>,
+    ) {
         let Some(entry) = self.destinations.iter().find(|d| d.id == entry_id) else {
             return;
         };
@@ -565,12 +570,22 @@ impl OscRelayApp {
                 if !self.launcher.is_running(entry.id) {
                     self.launcher
                         .start(entry.id, &entry.config, self.listen_port, &self.logger);
+                } else if let Some(context) = context {
+                    self.logger.push(format!(
+                        "[{}] {context}: start skipped (already running)",
+                        entry.config.name
+                    ));
                 }
             }
             TriggerAction::Stop => {
                 if self.launcher.is_running(entry.id) {
                     self.launcher
                         .stop(entry.id, &entry.config.name, &self.logger);
+                } else if let Some(context) = context {
+                    self.logger.push(format!(
+                        "[{}] {context}: stop skipped (not running)",
+                        entry.config.name
+                    ));
                 }
             }
         }
@@ -580,14 +595,16 @@ impl OscRelayApp {
         &mut self,
         was_active: bool,
         is_active: bool,
+        rise_label: &str,
+        fall_label: &str,
         on_rise: impl Fn(&DestinationConfig) -> TriggerAction,
         on_fall: impl Fn(&DestinationConfig) -> TriggerAction,
     ) {
-        let action_of: &dyn Fn(&DestinationConfig) -> TriggerAction =
+        let (action_of, label): (&dyn Fn(&DestinationConfig) -> TriggerAction, &str) =
             if !was_active && is_active {
-                &on_rise
+                (&on_rise, rise_label)
             } else if was_active && !is_active {
-                &on_fall
+                (&on_fall, fall_label)
             } else {
                 return;
             };
@@ -597,7 +614,7 @@ impl OscRelayApp {
                 continue;
             };
             let action = action_of(&entry.config);
-            self.apply_trigger_action(id, action);
+            self.apply_trigger_action(id, action, Some(label));
         }
     }
 }
@@ -618,6 +635,20 @@ impl eframe::App for OscRelayApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
+        // Launch actions (relay auto-start, start-on-launch apps) run
+        // on the first frame, not in new(): starting apps can be slow
+        // (shell association launches especially), and the window
+        // should paint first. The relay still starts before the apps,
+        // so it is already listening when apps that read the OSC ports
+        // from their arguments start.
+        if self.launch_actions_pending {
+            self.launch_actions_pending = false;
+            if self.auto_start_relay {
+                self.start_relay_on_launch();
+            }
+            self.start_apps_on_launch();
+        }
+
         self.launcher.poll_exits(&self.logger);
 
         // Debounced config save: write once changes settle, and schedule
@@ -635,6 +666,8 @@ impl eframe::App for OscRelayApp {
         self.handle_trigger_transition(
             self.last_hmd_connected,
             hmd_status.hmd_connected,
+            "HMD connect",
+            "HMD disconnect",
             |c| c.on_hmd_connect,
             |c| c.on_hmd_disconnect,
         );
@@ -643,6 +676,8 @@ impl eframe::App for OscRelayApp {
         self.handle_trigger_transition(
             self.last_steamvr_running,
             hmd_status.steamvr_running,
+            "SteamVR start",
+            "SteamVR stop",
             |c| c.on_steamvr_start,
             |c| c.on_steamvr_stop,
         );
@@ -652,8 +687,13 @@ impl eframe::App for OscRelayApp {
         let relay_mode = self.relay.mode();
         let discovery_stage = self.relay.discovery_stage();
 
-        if is_relay_running || self.launcher.has_running() || self.pending_conflict.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        // The relay needs no timer: incoming packets and discovery
+        // stage changes request repaints themselves, and the conflict
+        // banner is static. Running apps are the one state that only
+        // this frame loop can observe (process exits), so poll for
+        // those at a slow rate.
+        if self.launcher.has_running() {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
 
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -1248,7 +1288,7 @@ impl eframe::App for OscRelayApp {
             let mut count = 0;
             for id in selected_entry_ids(&self.destinations) {
                 let was_running = self.launcher.is_running(id);
-                self.apply_trigger_action(id, TriggerAction::Start);
+                self.apply_trigger_action(id, TriggerAction::Start, None);
                 if !was_running && self.launcher.is_running(id) {
                     count += 1;
                 }
@@ -1259,7 +1299,7 @@ impl eframe::App for OscRelayApp {
             let mut count = 0;
             for id in selected_entry_ids(&self.destinations) {
                 let was_running = self.launcher.is_running(id);
-                self.apply_trigger_action(id, TriggerAction::Stop);
+                self.apply_trigger_action(id, TriggerAction::Stop, None);
                 if was_running && !self.launcher.is_running(id) {
                     count += 1;
                 }
@@ -1304,7 +1344,7 @@ impl eframe::App for OscRelayApp {
                         .map(|d| d.id)
                         .collect();
                     for id in ids {
-                        self.apply_trigger_action(id, TriggerAction::Start);
+                        self.apply_trigger_action(id, TriggerAction::Start, None);
                     }
                 }
                 PendingFolderAction::StopAll(name) => {
@@ -1315,7 +1355,7 @@ impl eframe::App for OscRelayApp {
                         .map(|d| d.id)
                         .collect();
                     for id in ids {
-                        self.apply_trigger_action(id, TriggerAction::Stop);
+                        self.apply_trigger_action(id, TriggerAction::Stop, None);
                     }
                 }
             }

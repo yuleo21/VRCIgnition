@@ -32,12 +32,30 @@ impl fmt::Display for DiscoveryStage {
 
 pub struct DiscoveryState {
     stage: Mutex<DiscoveryStage>,
+    repaint_ctx: Mutex<Option<eframe::egui::Context>>,
 }
 
 impl DiscoveryState {
     pub fn new() -> Self {
         Self {
             stage: Mutex::new(DiscoveryStage::WaitingForQuery),
+            repaint_ctx: Mutex::new(None),
+        }
+    }
+
+    /// Gives stage changes a way to wake the UI, so the app does not
+    /// need to poll the stage on a timer.
+    pub fn set_repaint_ctx(&self, ctx: eframe::egui::Context) {
+        if let Ok(mut guard) = self.repaint_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    fn request_repaint(&self) {
+        if let Ok(guard) = self.repaint_ctx.lock() {
+            if let Some(ctx) = &*guard {
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -49,16 +67,34 @@ impl DiscoveryState {
     }
 
     pub fn set_tree_fetched(&self) {
-        if let Ok(mut guard) = self.stage.lock() {
+        let changed = if let Ok(mut guard) = self.stage.lock() {
             if *guard == DiscoveryStage::WaitingForQuery {
                 *guard = DiscoveryStage::TreeFetched;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if changed {
+            self.request_repaint();
         }
     }
 
     pub fn set_receiving(&self) {
-        if let Ok(mut guard) = self.stage.lock() {
-            *guard = DiscoveryStage::Receiving;
+        let changed = if let Ok(mut guard) = self.stage.lock() {
+            if *guard != DiscoveryStage::Receiving {
+                *guard = DiscoveryStage::Receiving;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.request_repaint();
         }
     }
 }

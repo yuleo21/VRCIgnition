@@ -83,11 +83,12 @@ struct RunningRelay {
     is_active: Arc<AtomicBool>,
     discovery: Option<SharedDiscoveryState>,
     oscquery: Option<OscQueryService>,
-    _handle: std::thread::JoinHandle<()>,
+    handle: std::thread::JoinHandle<()>,
 }
 
 pub struct RelayController {
     targets_tx: watch::Sender<Vec<RelayTarget>>,
+    targets_generation: Arc<AtomicU64>,
     stats: RelayStats,
     logger: Logger,
     repaint_ctx: Option<egui::Context>,
@@ -99,6 +100,7 @@ impl RelayController {
         let (targets_tx, _) = watch::channel(Vec::new());
         Self {
             targets_tx,
+            targets_generation: Arc::new(AtomicU64::new(0)),
             stats: RelayStats::default(),
             logger,
             repaint_ctx,
@@ -111,7 +113,43 @@ impl RelayController {
     }
 
     pub fn update_targets(&self, targets: Vec<RelayTarget>) {
-        let _ = self.targets_tx.send(targets);
+        let generation = self.targets_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Literal addresses are already resolved; send what we have
+        // now so the relay never waits on name resolution.
+        let _ = self.targets_tx.send(targets.clone());
+        if !targets
+            .iter()
+            .any(|t| t.resolved_ip.is_none() && !t.host.is_empty())
+        {
+            return;
+        }
+        // Host names are resolved on a short-lived thread, off both the
+        // UI thread and the packet path. The generation guard keeps a
+        // slow result from overwriting a newer target list.
+        let tx = self.targets_tx.clone();
+        let generation_counter = Arc::clone(&self.targets_generation);
+        let logger = self.logger.clone();
+        let spawned = std::thread::Builder::new()
+            .name("osc-target-resolver".to_string())
+            .spawn(move || {
+                let mut resolved = targets;
+                resolve_target_ips(&mut resolved, &logger);
+                if generation_counter.load(Ordering::SeqCst) == generation {
+                    let _ = tx.send(resolved);
+                }
+            });
+        if let Err(err) = spawned {
+            self.logger
+                .push(format!("Failed to spawn target resolver thread: {err}"));
+        }
+    }
+
+    /// Re-sends the current targets so host names are resolved again.
+    /// Called on relay start, which is the recovery point when an
+    /// earlier resolution failed (for example DNS was down).
+    fn refresh_targets(&self) {
+        let current = self.targets_tx.borrow().clone();
+        self.update_targets(current);
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -177,6 +215,7 @@ impl RelayController {
             }
         };
 
+        self.refresh_targets();
         match self.spawn_relay(recv_socket, listen_port, RelayMode::Fixed, None, None, None) {
             Ok(()) => {
                 self.logger
@@ -201,11 +240,15 @@ impl RelayController {
             .port();
 
         let discovery: SharedDiscoveryState = Arc::new(DiscoveryState::new());
+        if let Some(ctx) = &self.repaint_ctx {
+            discovery.set_repaint_ctx(ctx.clone());
+        }
         let oscquery =
             OscQueryService::start(ephemeral_port, Arc::clone(&discovery), self.logger.clone())?;
         let http_port = oscquery.http_port();
         let advertised_ip = advertised_ipv4();
 
+        self.refresh_targets();
         self.spawn_relay(
             recv_socket,
             ephemeral_port,
@@ -216,8 +259,7 @@ impl RelayController {
         )?;
 
         self.logger.push(format!(
-            "Relay started (OSCQuery fallback, UDP port {ephemeral_port}, HTTP port {})",
-            http_port
+            "Relay started (OSCQuery fallback, UDP port {ephemeral_port}, HTTP port {http_port}, advertised address {advertised_ip})"
         ));
         Ok(ephemeral_port)
     }
@@ -308,7 +350,7 @@ impl RelayController {
             is_active,
             discovery,
             oscquery,
-            _handle: handle,
+            handle,
         });
 
         Ok(())
@@ -333,6 +375,23 @@ impl RelayController {
             }
             // Dropping the service unregisters mDNS (goodbye) and stops HTTP.
             drop(running.oscquery.take());
+            // Wait briefly for the worker to actually exit and release
+            // the listen socket, so an immediate restart (Retry fixed
+            // port) does not bind against the old worker. The worker
+            // only ever waits on the stop signal and the socket, so it
+            // exits at once; the deadline is a safety net, after which
+            // the handle is detached as before.
+            let handle = running.handle;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                self.logger
+                    .push("Relay thread did not stop within 1 second; continuing anyway");
+            }
         }
     }
 }
@@ -366,6 +425,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolve_fills_localhost_and_keeps_literals() {
+        let logger = Logger::new();
+        let mut targets = vec![
+            RelayTarget::new("host".to_string(), "localhost".to_string(), 9000, true),
+            RelayTarget::new("literal".to_string(), "192.0.2.1".to_string(), 9000, true),
+        ];
+        assert!(targets[0].resolved_ip.is_none());
+        resolve_target_ips(&mut targets, &logger);
+        let addr = targets[0].resolved_ip.expect("localhost must resolve");
+        assert!(addr.ip().is_loopback());
+        assert_eq!(addr.port(), 9000);
+        assert_eq!(
+            targets[1].resolved_ip,
+            Some(SocketAddr::from(([192, 0, 2, 1], 9000)))
+        );
+    }
+
+    #[test]
+    fn resolve_failure_keeps_none() {
+        let logger = Logger::new();
+        // A label over 63 characters is not a valid DNS name (RFC
+        // 1035), so resolution fails locally on any resolver —
+        // including wildcard resolvers that answer every well-formed
+        // name.
+        let bad_host = format!("{}.example.com", "a".repeat(64));
+        let mut targets = vec![RelayTarget::new("bad".to_string(), bad_host, 9000, true)];
+        resolve_target_ips(&mut targets, &logger);
+        assert!(targets[0].resolved_ip.is_none());
+    }
+
+    #[test]
     fn local_host_detection() {
         let lan = std::net::Ipv4Addr::new(192, 168, 1, 10);
         assert!(is_local_host("127.0.0.1", lan));
@@ -376,6 +466,39 @@ mod tests {
         assert!(is_local_host("192.168.1.10", lan));
         assert!(!is_local_host("192.168.1.20", lan));
         assert!(!is_local_host("example.com", lan));
+    }
+}
+
+/// Fills in `resolved_ip` for targets named by host name, using std
+/// resolution. Literal addresses were already parsed by
+/// `RelayTarget::new` and are left alone. Failures are logged and the
+/// target keeps `resolved_ip: None`; the relay loop skips such targets
+/// until a later target rebuild resolves them.
+fn resolve_target_ips(targets: &mut [RelayTarget], logger: &Logger) {
+    use std::net::ToSocketAddrs;
+
+    for target in targets.iter_mut() {
+        if target.resolved_ip.is_some() || target.host.is_empty() || target.port == 0 {
+            continue;
+        }
+        match (target.host.as_str(), target.port).to_socket_addrs() {
+            Ok(mut addrs) => {
+                if let Some(addr) = addrs.next() {
+                    target.resolved_ip = Some(addr);
+                } else {
+                    logger.push(format!(
+                        "[{}] Failed to resolve ({}:{}): no addresses returned",
+                        target.name, target.host, target.port
+                    ));
+                }
+            }
+            Err(err) => {
+                logger.push(format!(
+                    "[{}] Failed to resolve ({}:{}): {err}",
+                    target.name, target.host, target.port
+                ));
+            }
+        }
     }
 }
 
@@ -469,29 +592,12 @@ async fn relay_loop(
                                 }
                             }
 
-                            // Host names are resolved once and cached on the
-                            // target; the address is dropped (and resolved
-                            // again on the next packet) only after a send
-                            // error, throttled below.
+                            // Host names are resolved by the controller
+                            // when targets are built, never on the packet
+                            // path. A target with no cached address yet
+                            // (resolution pending or failed) is skipped.
                             if target.resolved_ip.is_none() {
-                                match tokio::net::lookup_host((target.host.as_str(), target.port))
-                                    .await
-                                {
-                                    Ok(mut addrs) => {
-                                        if let Some(addr) = addrs.next() {
-                                            target.resolved_ip = Some(addr);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        if err_log_due(&mut last_err_log, target) {
-                                            logger.push(format!(
-                                                "[{}] Failed to resolve ({}:{}): {err}",
-                                                target.name, target.host, target.port
-                                            ));
-                                        }
-                                        continue;
-                                    }
-                                }
+                                continue;
                             }
 
                             let send_res = match target.resolved_ip {
@@ -514,8 +620,12 @@ async fn relay_loop(
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(err) => {
+                                    // The cached address is kept: dropping
+                                    // it here would need a re-resolution,
+                                    // which only happens when the controller
+                                    // rebuilds targets (config change or
+                                    // relay start).
                                     if err_log_due(&mut last_err_log, target) {
-                                        target.resolved_ip = None;
                                         logger.push(format!(
                                             "[{}] Send failed ({}:{}): {err}",
                                             target.name, target.host, target.port

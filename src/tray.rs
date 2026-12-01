@@ -1,7 +1,10 @@
 //! Notification-area (tray) icon, hand-rolled on windows-sys.
 //!
-//! A dedicated thread owns a hidden message-only window and blocks in
-//! GetMessageW. It never polls. Show/Exit are sent straight to the egui
+//! A dedicated thread owns a hidden top-level window (never shown) and
+//! blocks in GetMessageW. It never polls. A top-level window is used
+//! instead of a message-only window so the window can become the
+//! foreground window, which the tray menu needs for reliable dismissal.
+//! Show/Exit are sent straight to the egui
 //! context from the tray thread: egui viewport commands are thread-safe,
 //! and the app's close handler consults the shared `allow_exit` flag so
 //! a tray Exit is not mistaken for a window close (which would hide the
@@ -129,7 +132,9 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     // A repeated registration (class already exists) is fine.
     unsafe { RegisterClassExW(&class) };
 
-    // HWND_MESSAGE (-3) as the parent makes this a message-only window.
+    // No parent: a hidden top-level window that is never shown. It
+    // stays out of the taskbar and Alt-Tab, but unlike a message-only
+    // window it can be the foreground window for the tray menu.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -140,7 +145,7 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
             0,
             0,
             0,
-            -3_isize as HWND,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
             std::ptr::null(),
@@ -201,8 +206,8 @@ fn tray_wnd_proc(
 ) -> isize {
     use eframe::egui::ViewportCommand;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, DestroyWindow, GetWindowLongPtrW, PostQuitMessage, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+        DefWindowProcW, DestroyWindow, GetWindowLongPtrW, PostQuitMessage, SetWindowLongPtrW,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_RBUTTONUP,
     };
 
     let shared_ptr =
@@ -233,12 +238,28 @@ fn tray_wnd_proc(
         }
         m if m == MSG_TRAY_SHUTDOWN => {
             remove_tray_icon(hwnd);
-            unsafe { DestroyWindow(hwnd) };
+            // Stop handing out the shared pointer before the window
+            // goes away: destroying the window can still run this proc
+            // (and a menu modal loop can re-enter it), and those calls
+            // must see no shared state. The Box itself is dropped by
+            // the thread after its message loop ends.
+            unsafe {
+                SetWindowLongPtrW(hwnd, -21 /* GWLP_USERDATA */, 0);
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             0
+        }
+        WM_NCDESTROY => {
+            // Last message for this window: clear the pointer, then
+            // let the default handling run.
+            unsafe {
+                SetWindowLongPtrW(hwnd, -21 /* GWLP_USERDATA */, 0);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
@@ -400,8 +421,12 @@ fn create_app_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
             pixels.as_ptr().cast(),
         )
     };
+    if color.is_null() {
+        return std::ptr::null_mut();
+    }
     let mask_bitmap = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, mask.as_ptr().cast()) };
-    if color.is_null() || mask_bitmap.is_null() {
+    if mask_bitmap.is_null() {
+        unsafe { DeleteObject(color) };
         return std::ptr::null_mut();
     }
     let mut info: ICONINFO = unsafe { std::mem::zeroed() };

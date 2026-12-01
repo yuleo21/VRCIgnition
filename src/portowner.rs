@@ -1,4 +1,4 @@
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessRefreshKind, System};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortOwner {
@@ -11,12 +11,16 @@ pub fn udp_port_owner(port: u16) -> Option<PortOwner> {
     if pid == 0 {
         return None;
     }
+    // Only the one process is needed, so refresh just that PID instead
+    // of scanning the whole process table.
+    let pid = Pid::from_u32(pid);
     let mut sys = System::new();
-    sys.refresh_processes();
-    let process_name = sys
-        .process(Pid::from_u32(pid))
-        .map(|p| p.name().to_string())?;
-    Some(PortOwner { pid, process_name })
+    sys.refresh_process_specifics(pid, ProcessRefreshKind::new());
+    let process_name = sys.process(pid).map(|p| p.name().to_string())?;
+    Some(PortOwner {
+        pid: pid.as_u32(),
+        process_name,
+    })
 }
 
 #[cfg(windows)]
