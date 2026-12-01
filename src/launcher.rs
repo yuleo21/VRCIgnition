@@ -1,13 +1,192 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::{Child, Command};
 
 use crate::config::DestinationConfig;
 use crate::logger::Logger;
 
+/// True for files that can be spawned directly. Anything else is opened
+/// through the shell association on Windows.
+// Only called on Windows; kept for the unit tests on other platforms.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_direct_executable(path: &str) -> bool {
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com")
+}
+
+/// Quotes one argument for a Windows command-line parameter string.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg.contains(|c| c == ' ' || c == '\t' || c == '"' || c == '\'')
+    {
+        return arg.to_string();
+    }
+    // Standard quoting: backslashes are doubled only before a quote or at
+    // the end, embedded quotes are escaped with a backslash.
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0_usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Joins arguments into one parameter string for ShellExecuteExW.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn join_params(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+enum ProcessBackend {
+    Child(Child),
+    #[cfg(windows)]
+    Shell(ShellProcess),
+}
+
+#[cfg(windows)]
+struct ShellProcess {
+    // HANDLE stored as usize so the value can move between calls.
+    handle: usize,
+    pid: u32,
+}
+
 struct ManagedProcess {
     name: String,
     exe_path: String,
-    child: Child,
+    backend: ProcessBackend,
+}
+
+impl ManagedProcess {
+    fn pid(&self) -> u32 {
+        match &self.backend {
+            ProcessBackend::Child(child) => child.id(),
+            #[cfg(windows)]
+            ProcessBackend::Shell(shell) => shell.pid,
+        }
+    }
+
+    /// Some(status text) once the process has exited, None while running.
+    fn poll_exit(&mut self) -> Option<Result<String, String>> {
+        match &mut self.backend {
+            ProcessBackend::Child(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(Ok(status.to_string())),
+                Ok(None) => None,
+                Err(err) => Some(Err(format!("Failed to check process status: {err}"))),
+            },
+            #[cfg(windows)]
+            ProcessBackend::Shell(shell) => shell.poll_exit(),
+        }
+    }
+
+    /// Status text when the process already exited on its own.
+    fn exited_status(&mut self) -> Option<String> {
+        match self.poll_exit() {
+            Some(Ok(status)) => Some(status),
+            _ => None,
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), String> {
+        match &mut self.backend {
+            ProcessBackend::Child(child) => {
+                child.kill().map_err(|err| err.to_string())?;
+                let _ = child.wait();
+                Ok(())
+            }
+            #[cfg(windows)]
+            ProcessBackend::Shell(shell) => shell.kill(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ShellProcess {
+    fn handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle as windows_sys::Win32::Foundation::HANDLE
+    }
+
+    fn poll_exit(&mut self) -> Option<Result<String, String>> {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        let waited = unsafe { WaitForSingleObject(self.handle(), 0) };
+        if waited == WAIT_FAILED {
+            return Some(Err("Failed to check process status".to_string()));
+        }
+        if waited != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(self.handle(), &mut code) };
+        unsafe { CloseHandle(self.handle()) };
+        self.handle = 0;
+        if ok == 0 {
+            Some(Ok("exited".to_string()))
+        } else {
+            Some(Ok(format!("exit code {code}")))
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+        if self.handle == 0 {
+            return Ok(());
+        }
+        let result = unsafe { TerminateProcess(self.handle(), 1) };
+        if result == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { CloseHandle(self.handle()) };
+            self.handle = 0;
+            return Err(err.to_string());
+        }
+        unsafe {
+            WaitForSingleObject(self.handle(), 5000);
+            CloseHandle(self.handle());
+        }
+        self.handle = 0;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ShellProcess {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+
+        if self.handle != 0 {
+            unsafe { CloseHandle(self.handle()) };
+            self.handle = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -27,17 +206,12 @@ impl Launcher {
     pub fn poll_exits(&mut self, logger: &Logger) {
         let mut finished = Vec::new();
         for (&id, proc) in &mut self.processes {
-            match proc.child.try_wait() {
-                Ok(Some(status)) => {
-                    finished.push((id, format!("[{}] Exited ({status})", proc.name)));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    finished.push((
-                        id,
-                        format!("[{}] Failed to check process status: {err}", proc.name),
-                    ));
-                }
+            if let Some(result) = proc.poll_exit() {
+                let msg = match result {
+                    Ok(status) => format!("[{}] Exited ({status})", proc.name),
+                    Err(err) => format!("[{}] {err}", proc.name),
+                };
+                finished.push((id, msg));
             }
         }
         for (id, msg) in finished {
@@ -55,34 +229,54 @@ impl Launcher {
         let exe = cfg.exe_path.trim();
         if exe.is_empty() {
             logger.push(format!(
-                "[{}] Failed to start: exe path is empty",
+                "[{}] Failed to start: file path is empty",
                 cfg.name
             ));
             return;
         }
 
         let args = build_args(&cfg.args_template, cfg.host.trim(), cfg.port, listen_port);
+        let working_dir = cfg
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|wd| !wd.is_empty());
+
+        #[cfg(windows)]
+        if !is_direct_executable(exe) {
+            match shell_start(exe, &args, working_dir) {
+                Ok(shell) => {
+                    let proc = ManagedProcess {
+                        name: cfg.name.clone(),
+                        exe_path: exe.to_string(),
+                        backend: ProcessBackend::Shell(shell),
+                    };
+                    let pid = proc.pid();
+                    self.processes.insert(id, proc);
+                    logger.push(format!("[{}] Started (PID: {pid}, {exe})", cfg.name));
+                }
+                Err(err) => {
+                    logger.push(format!("[{}] Failed to start ({exe}): {err}", cfg.name));
+                }
+            }
+            return;
+        }
+
         let mut cmd = Command::new(exe);
         cmd.args(&args);
-
-        if let Some(ref wd) = cfg.working_dir {
-            let trimmed = wd.trim();
-            if !trimmed.is_empty() {
-                cmd.current_dir(trimmed);
-            }
+        if let Some(wd) = working_dir {
+            cmd.current_dir(wd);
         }
 
         match cmd.spawn() {
             Ok(child) => {
-                let pid = child.id();
-                self.processes.insert(
-                    id,
-                    ManagedProcess {
-                        name: cfg.name.clone(),
-                        exe_path: exe.to_string(),
-                        child,
-                    },
-                );
+                let proc = ManagedProcess {
+                    name: cfg.name.clone(),
+                    exe_path: exe.to_string(),
+                    backend: ProcessBackend::Child(child),
+                };
+                let pid = proc.pid();
+                self.processes.insert(id, proc);
                 logger.push(format!("[{}] Started (PID: {pid}, {exe})", cfg.name));
             }
             Err(err) => {
@@ -96,14 +290,13 @@ impl Launcher {
             return;
         };
 
-        if let Ok(Some(status)) = proc.child.try_wait() {
+        if let Some(status) = proc.exited_status() {
             logger.push(format!("[{name}] Already exited ({status})"));
             return;
         }
 
-        match proc.child.kill() {
+        match proc.kill() {
             Ok(()) => {
-                let _ = proc.child.wait();
                 logger.push(format!("[{name}] Stopped ({})", proc.exe_path));
             }
             Err(err) => {
@@ -114,6 +307,73 @@ impl Launcher {
             }
         }
     }
+}
+
+/// Opens a file through its shell association and returns the process.
+#[cfg(windows)]
+fn shell_start(
+    file: &str,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> Result<ShellProcess, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let verb = wide("open");
+    let file_w = wide(file);
+    let params = join_params(args);
+    let params_w = wide(&params);
+    let dir_w = working_dir.map(wide);
+
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file_w.as_ptr();
+    info.lpParameters = if params.is_empty() {
+        std::ptr::null()
+    } else {
+        params_w.as_ptr()
+    };
+    info.lpDirectory = dir_w
+        .as_ref()
+        .map(|d| d.as_ptr())
+        .unwrap_or(std::ptr::null());
+    info.nShow = 1; // SW_SHOWNORMAL
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "ShellExecuteEx failed: {}",
+            std::io::Error::from_raw_os_error(code as i32)
+        ));
+    }
+    if info.hProcess.is_null() {
+        return Err("the shell did not return a process handle".to_string());
+    }
+    let pid = unsafe { GetProcessId(info.hProcess) };
+    if pid == 0 {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe { CloseHandle(info.hProcess) };
+        return Err("failed to get the started process id".to_string());
+    }
+    Ok(ShellProcess {
+        handle: info.hProcess as usize,
+        pid,
+    })
 }
 
 const SRC_IP: &str = "127.0.0.1";
@@ -196,4 +456,45 @@ fn split_args(template: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_classification() {
+        assert!(is_direct_executable(r"C:\tools\app.exe"));
+        assert!(is_direct_executable(r"C:\tools\app.EXE"));
+        assert!(is_direct_executable(r"C:\tools\app.com"));
+        assert!(is_direct_executable(r"C:\tools\app.Com"));
+        assert!(!is_direct_executable(r"C:\tools\script.py"));
+        assert!(!is_direct_executable(r"C:\tools\script.bat"));
+        assert!(!is_direct_executable(r"C:\tools\script.ps1"));
+        assert!(!is_direct_executable(r"C:\tools\noextension"));
+        assert!(!is_direct_executable(""));
+    }
+
+    #[test]
+    fn quoting_plain_args_stay_unquoted() {
+        assert_eq!(quote_arg("abc"), "abc");
+        assert_eq!(quote_arg(r"C:\path\file"), r"C:\path\file");
+        assert_eq!(join_params(&["/ReceivePort:9001".to_string()]), "/ReceivePort:9001");
+    }
+
+    #[test]
+    fn quoting_args_with_spaces_or_empty() {
+        assert_eq!(quote_arg("a b"), "\"a b\"");
+        assert_eq!(quote_arg(""), "\"\"");
+        assert_eq!(
+            join_params(&["a b".to_string(), "c".to_string()]),
+            "\"a b\" c"
+        );
+    }
+
+    #[test]
+    fn quoting_embedded_quotes_and_trailing_backslash() {
+        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
+    }
 }

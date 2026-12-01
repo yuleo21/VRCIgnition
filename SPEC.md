@@ -1,7 +1,7 @@
-# VRC Tool Switcher Specification v3
+# VRC Tool Switcher Specification v4
 
-Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6, 2026-12-01).
-Implementation led by agy; Muse handles specification, design, and verification.
+Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6; v4 adds per-event trigger actions, per-app OSC opt-in, and shell-association launching, 2026-12-01).
+Implementation led by agy; Muse handles specification, design, and verification. The v4 changes were implemented by Muse directly because agy's quota was exhausted.
 
 ## Naming (derived from naming conventions, finalized on 2026-12-01 after AI verification)
 
@@ -27,14 +27,16 @@ Concrete lightweight targets:
 ### 2.1 Launcher (Core)
 
 - Assign a button per registered app to toggle start and stop
-- Registered fields: display name, exe path, launch argument template, working directory (optional)
-- Supports registering an exe via drag and drop
-- On launch failure, log a message identifying which app and exe failed
+- Registered fields: display name, file path, launch argument template, working directory (optional)
+- Supports registering a file via drag and drop; registration is not limited to .exe files
+- Files with an .exe or .com extension are spawned directly. Any other file (for example .py or .bat) is opened through its Windows default association (ShellExecuteEx, verb "open") and the returned process is tracked the same way: its exit is polled and it can be stopped. On non-Windows platforms the direct spawn is used for every file
+- On launch failure, log a message identifying which app and file failed
 - Only stop processes started by this launcher; do not terminate instances of the same app started manually by the user
 
 ### 2.2 OSC Routing (OscRaw Equivalent)
 
 - Forward UDP packets received on the listen port (default 9001, configurable) as-is to all enabled destinations without parsing them as OSC
+- OSC is optional per app. Each registered app has a "Use OSC" flag (`use_osc`). Only apps with the flag on and enabled are relay destinations; apps with the flag off are launcher-only and never receive relayed packets. Config files written before this flag existed are read as on; newly created entries start with it off
 - Associate destinations with registered apps (host + port, default 127.0.0.1). Each destination can be enabled/disabled with immediate effect without restarting
 - If the listen port is already held by another app, show a clear error message when starting
 - Reverse direction (app -> VRChat) is not relayed, as apps can send directly to VRChat's listen port (default 9000). Whether OscRaw relays the reverse direction is unconfirmed (kept in open questions)
@@ -67,12 +69,14 @@ Implementation notes (Rust / Windows):
 - PICO detection reads appended log file data and matches strings
 - Process and TCP monitoring default to 2-second polling as in the article. PICO log tailing is effectively event-driven
 
-Per registered app, allow toggling "start on connect" (on/off) and "stop on disconnect" (on/off). As in 2.1, only apps launched by this tool are stopped.
+Per registered app, each HMD event (connect, disconnect) has an action: None, Start, or Stop. This allows any combination, including start on disconnect and stop on connect. Starting an already-running app and stopping an app that is not running are no-ops. As in 2.1, only apps launched by this tool are stopped.
+
+Config migration: older config files stored four booleans (start on HMD connect, stop on HMD disconnect, start on SteamVR start, stop on SteamVR exit). On load, a true boolean becomes the matching action when that action is still None. The booleans are never written back, so an action the user later sets to None stays None.
 
 ### 2.5 SteamVR Start/Exit (Phase 3)
 
 - Detect appearance and exit of process vrcompositor (and vrserver if needed)
-- Per registered app, allow toggling "start on SteamVR start" (on/off) and "stop on SteamVR exit" (on/off)
+- Per registered app, each SteamVR event (start, exit) has an action: None, Start, or Stop, same as the HMD events in 2.4. This allows stopping an app when SteamVR starts and starting an app when SteamVR exits
 - HMD connection detection via Steam Link (2.4) and SteamVR detection overlap since both watch vrcompositor. Do not launch an already-running app twice
 
 ### 2.6 OSCQuery Fallback (on listen-port conflict)
@@ -90,9 +94,9 @@ Per registered app, allow toggling "start on connect" (on/off) and "stop on disc
 
 ## 3. GUI and Settings
 
-- GUI uses egui. Shows the registered apps list (button, name, enabled checkbox, OSC destination, auto-start settings), listen port input, relay start/stop, RX/TX packet counts, and log view
+- GUI uses egui. Shows the registered apps list (button, name, enabled checkbox, Use OSC checkbox, OSC destination, per-event trigger actions as None/Start/Stop dropdowns), listen port input, relay start/stop, RX/TX packet counts, and log view. When Use OSC is off for an app, its enabled checkbox, host, and port controls are disabled
 - Settings are saved to a JSON file in the same folder as the exe. Loaded on startup and saved on change. If the config file is corrupted, start with default settings and report it (do not fail to start)
-- Config fields: listen port, watch interval, auto OSCQuery fallback (on/off, default off), array of registered apps (name, exe path, args template, working directory, OSC destination host/port/enabled, start on HMD connect, stop on HMD disconnect, start on SteamVR start, stop on SteamVR exit)
+- Config fields: listen port, watch interval, auto OSCQuery fallback (on/off, default off), array of registered apps (name, file path, args template, working directory, use OSC on/off, OSC destination host/port/enabled, action on HMD connect, action on HMD disconnect, action on SteamVR start, action on SteamVR stop; each action is None, Start, or Stop)
 
 ## 4. Implementation Order
 
@@ -100,6 +104,7 @@ Per registered app, allow toggling "start on connect" (on/off) and "stop on disc
 2. Phase 2: HMD connection detection and auto start/stop (2.4)
 3. Phase 3: SteamVR start/exit detection and auto start/stop (2.5)
 4. OSCQuery fallback on listen-port conflict (2.6)
+5. Per-event trigger actions, per-app OSC opt-in, shell-association launching (v4)
 
 ## 5. Items to Check
 

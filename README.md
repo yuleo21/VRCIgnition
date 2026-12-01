@@ -11,6 +11,10 @@ See [SPEC.md](SPEC.md) for the specification.
 
 If the OSC listen port is already in use, the app names the process holding it and can fall back to OSCQuery reception on an ephemeral port after confirmation. Automatic fallback is an opt-in setting and is off by default.
 
+OSC is optional per app: turn off "Use OSC" for apps that only need launching, and they are excluded from OSC relaying. Each HMD and SteamVR event (connect, disconnect, start, stop) has its own action per app: None, Start, or Stop.
+
+Registered files do not have to be executables. Files such as .py scripts are opened through their Windows default association and tracked like directly started programs.
+
 ## Build
 
 ```

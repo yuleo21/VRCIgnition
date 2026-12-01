@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use crate::config::{self, AppConfig, DestinationConfig};
+use crate::config::{self, AppConfig, DestinationConfig, TriggerAction};
 use crate::launcher::Launcher;
 use crate::logger::Logger;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
@@ -86,6 +86,7 @@ impl OscRelayApp {
         let relay = RelayController::new(logger.clone(), Some(cc.egui_ctx.clone()));
         let targets: Vec<RelayTarget> = destinations
             .iter()
+            .filter(|d| d.config.use_osc && d.config.enabled)
             .map(DestinationEntry::to_relay_target)
             .collect();
         relay.update_targets(targets);
@@ -142,6 +143,7 @@ impl OscRelayApp {
         let targets = self
             .destinations
             .iter()
+            .filter(|d| d.config.use_osc && d.config.enabled)
             .map(DestinationEntry::to_relay_target)
             .collect();
         self.relay.update_targets(targets);
@@ -160,7 +162,7 @@ impl OscRelayApp {
     }
 
     fn destination_points_at_listen_port(&self, cfg: &DestinationConfig) -> bool {
-        if cfg.port != self.listen_port {
+        if !cfg.use_osc || cfg.port != self.listen_port {
             return false;
         }
         let host = cfg.host.trim();
@@ -253,7 +255,7 @@ impl OscRelayApp {
                         entry.config.name = stem;
                     }
                     self.logger.push(format!(
-                        "[{}] Registered exe: {path_str}",
+                        "[{}] Registered file: {path_str}",
                         entry.config.name
                     ));
                     changed = true;
@@ -274,7 +276,7 @@ impl OscRelayApp {
             let id = self.alloc_id();
             self.destinations.push(DestinationEntry::from_config(id, cfg));
             self.logger
-                .push(format!("[{stem}] Added exe as destination: {path_str}"));
+                .push(format!("[{stem}] Added file as destination: {path_str}"));
             changed = true;
         }
 
@@ -284,27 +286,49 @@ impl OscRelayApp {
         }
     }
 
-    fn handle_trigger_transition(
-        &mut self,
-        was_active: bool,
-        is_active: bool,
-        should_start: impl Fn(&DestinationConfig) -> bool,
-        should_stop: impl Fn(&DestinationConfig) -> bool,
-    ) {
-        if !was_active && is_active {
-            for entry in &self.destinations {
-                if should_start(&entry.config) && !self.launcher.is_running(entry.id) {
+    fn apply_trigger_action(&mut self, entry_id: u64, action: TriggerAction) {
+        let Some(entry) = self.destinations.iter().find(|d| d.id == entry_id) else {
+            return;
+        };
+        match action {
+            TriggerAction::None => {}
+            TriggerAction::Start => {
+                if !self.launcher.is_running(entry.id) {
                     self.launcher
                         .start(entry.id, &entry.config, self.listen_port, &self.logger);
                 }
             }
-        } else if was_active && !is_active {
-            for entry in &self.destinations {
-                if should_stop(&entry.config) && self.launcher.is_running(entry.id) {
+            TriggerAction::Stop => {
+                if self.launcher.is_running(entry.id) {
                     self.launcher
                         .stop(entry.id, &entry.config.name, &self.logger);
                 }
             }
+        }
+    }
+
+    fn handle_trigger_transition(
+        &mut self,
+        was_active: bool,
+        is_active: bool,
+        on_rise: impl Fn(&DestinationConfig) -> TriggerAction,
+        on_fall: impl Fn(&DestinationConfig) -> TriggerAction,
+    ) {
+        let action_of: &dyn Fn(&DestinationConfig) -> TriggerAction =
+            if !was_active && is_active {
+                &on_rise
+            } else if was_active && !is_active {
+                &on_fall
+            } else {
+                return;
+            };
+        let ids: Vec<u64> = self.destinations.iter().map(|d| d.id).collect();
+        for id in ids {
+            let Some(entry) = self.destinations.iter().find(|d| d.id == id) else {
+                continue;
+            };
+            let action = action_of(&entry.config);
+            self.apply_trigger_action(id, action);
         }
     }
 }
@@ -317,16 +341,16 @@ impl eframe::App for OscRelayApp {
         self.handle_trigger_transition(
             self.last_hmd_connected,
             hmd_status.hmd_connected,
-            |c| c.start_on_hmd_connect,
-            |c| c.stop_on_hmd_disconnect,
+            |c| c.on_hmd_connect,
+            |c| c.on_hmd_disconnect,
         );
         self.last_hmd_connected = hmd_status.hmd_connected;
 
         self.handle_trigger_transition(
             self.last_steamvr_running,
             hmd_status.steamvr_running,
-            |c| c.start_on_steamvr_start,
-            |c| c.stop_on_steamvr_stop,
+            |c| c.on_steamvr_start,
+            |c| c.on_steamvr_stop,
         );
         self.last_steamvr_running = hmd_status.steamvr_running;
 
@@ -528,10 +552,10 @@ impl eframe::App for OscRelayApp {
                 if is_hovering_files {
                     ui.colored_label(
                         egui::Color32::from_rgb(90, 170, 255),
-                        "Drop on a row to set exe / drop on empty area to add new",
+                        "Drop on a row to set the file / drop on empty area to add new",
                     );
                 } else {
-                    ui.label(egui::RichText::new("Drag & drop an exe to register").weak());
+                    ui.label(egui::RichText::new("Drag & drop a file to register").weak());
                 }
             });
             ui.separator();
@@ -544,7 +568,7 @@ impl eframe::App for OscRelayApp {
                             ui.add_space(12.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "No destinations. Click \"+ Add\" or drop an exe file.",
+                                    "No destinations. Click \"+ Add\" or drop a file.",
                                 )
                                 .weak(),
                             );
@@ -565,8 +589,12 @@ impl eframe::App for OscRelayApp {
 
                             let resp = frame.show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    let use_osc = entry.config.use_osc;
                                     if ui
-                                        .checkbox(&mut entry.config.enabled, "")
+                                        .add_enabled(
+                                            use_osc,
+                                            egui::Checkbox::new(&mut entry.config.enabled, ""),
+                                        )
                                         .on_hover_text("Enable/disable relay")
                                         .changed()
                                     {
@@ -584,19 +612,34 @@ impl eframe::App for OscRelayApp {
                                         config_dirty = true;
                                     }
 
-                                    ui.label("Host");
                                     if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut entry.config.host)
-                                                .desired_width(110.0),
+                                        .checkbox(&mut entry.config.use_osc, "Use OSC")
+                                        .on_hover_text(
+                                            "Include this app as an OSC relay destination",
                                         )
                                         .changed()
                                     {
                                         config_dirty = true;
                                     }
 
+                                    ui.add_enabled_ui(use_osc, |ui| {
+                                        ui.label("Host");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut entry.config.host,
+                                                )
+                                                .desired_width(110.0),
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                        }
+                                    });
+
                                     ui.label("Port");
-                                    let port_resp = ui.add(
+                                    let port_resp = ui.add_enabled(
+                                        use_osc,
                                         egui::TextEdit::singleline(&mut entry.port_text)
                                             .desired_width(56.0),
                                     );
@@ -635,12 +678,12 @@ impl eframe::App for OscRelayApp {
                                 });
 
                                 ui.horizontal(|ui| {
-                                    ui.label("exe");
+                                    ui.label("File");
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut entry.config.exe_path)
                                                 .desired_width(240.0)
-                                                .hint_text("exe path (drop supported)"),
+                                                .hint_text("file path (drop supported)"),
                                         )
                                         .changed()
                                     {
@@ -680,41 +723,37 @@ impl eframe::App for OscRelayApp {
                                     }
                                 });
 
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .checkbox(
-                                            &mut entry.config.start_on_hmd_connect,
-                                            "Start on HMD connect",
-                                        )
-                                        .changed()
-                                    {
+                                ui.horizontal_wrapped(|ui| {
+                                    if trigger_combo(
+                                        ui,
+                                        (entry.id, "hmd_connect"),
+                                        "HMD connect",
+                                        &mut entry.config.on_hmd_connect,
+                                    ) {
                                         config_dirty = true;
                                     }
-                                    if ui
-                                        .checkbox(
-                                            &mut entry.config.stop_on_hmd_disconnect,
-                                            "Stop on HMD disconnect",
-                                        )
-                                        .changed()
-                                    {
+                                    if trigger_combo(
+                                        ui,
+                                        (entry.id, "hmd_disconnect"),
+                                        "HMD disconnect",
+                                        &mut entry.config.on_hmd_disconnect,
+                                    ) {
                                         config_dirty = true;
                                     }
-                                    if ui
-                                        .checkbox(
-                                            &mut entry.config.start_on_steamvr_start,
-                                            "Start on SteamVR start",
-                                        )
-                                        .changed()
-                                    {
+                                    if trigger_combo(
+                                        ui,
+                                        (entry.id, "steamvr_start"),
+                                        "SteamVR start",
+                                        &mut entry.config.on_steamvr_start,
+                                    ) {
                                         config_dirty = true;
                                     }
-                                    if ui
-                                        .checkbox(
-                                            &mut entry.config.stop_on_steamvr_stop,
-                                            "Stop on SteamVR stop",
-                                        )
-                                        .changed()
-                                    {
+                                    if trigger_combo(
+                                        ui,
+                                        (entry.id, "steamvr_stop"),
+                                        "SteamVR stop",
+                                        &mut entry.config.on_steamvr_stop,
+                                    ) {
                                         config_dirty = true;
                                     }
                                 });
@@ -759,6 +798,34 @@ impl eframe::App for OscRelayApp {
             self.handle_dropped_files(dropped, pointer_pos, &rects);
         }
     }
+}
+
+fn trigger_combo(
+    ui: &mut egui::Ui,
+    id_salt: (u64, &'static str),
+    label: &str,
+    action: &mut TriggerAction,
+) -> bool {
+    ui.label(label);
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(action.label())
+        .width(64.0)
+        .show_ui(ui, |ui| {
+            for option in [
+                TriggerAction::None,
+                TriggerAction::Start,
+                TriggerAction::Stop,
+            ] {
+                if ui
+                    .selectable_value(action, option, option.label())
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+    changed
 }
 
 fn path_stem_name(path: &Path) -> String {
