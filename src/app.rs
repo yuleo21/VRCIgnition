@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ struct DestinationEntry {
     config: DestinationConfig,
     port_text: String,
     working_dir_text: String,
+    // Runtime state for bulk start/stop. Never saved to config.json.
+    selected: bool,
 }
 
 impl DestinationEntry {
@@ -25,6 +28,7 @@ impl DestinationEntry {
             config,
             port_text,
             working_dir_text,
+            selected: false,
         }
     }
 
@@ -55,6 +59,16 @@ pub struct OscRelayApp {
     auto_oscquery_fallback: bool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
+    folders: Vec<String>,
+    new_folder_text: String,
+    rename_texts: HashMap<String, String>,
+}
+
+enum PendingFolderAction {
+    Rename { old: String, new: String },
+    Delete(String),
+    StartAll(String),
+    StopAll(String),
 }
 
 impl OscRelayApp {
@@ -70,6 +84,7 @@ impl OscRelayApp {
         }
 
         let auto_oscquery_fallback = loaded.config.auto_oscquery_fallback;
+        let folders = loaded.config.folders.clone();
 
         let mut next_id = 1_u64;
         let destinations: Vec<DestinationEntry> = loaded
@@ -114,6 +129,9 @@ impl OscRelayApp {
             auto_oscquery_fallback,
             pending_conflict: None,
             fallback_ephemeral_port: None,
+            folders,
+            new_folder_text: String::new(),
+            rename_texts: HashMap::new(),
         }
     }
 
@@ -154,10 +172,47 @@ impl OscRelayApp {
             listen_port: self.listen_port,
             watch_interval_ms: self.watch_interval_ms,
             auto_oscquery_fallback: self.auto_oscquery_fallback,
+            folders: self.folders.clone(),
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
         };
         if let Err(err) = config::save_config(&self.config_path, &cfg) {
             self.logger.push(err);
+        }
+    }
+
+    /// Runs a folder operation through AppConfig so the GUI and the tested
+    /// helpers share one implementation. On success the folder list and the
+    /// destinations' folder fields are written back.
+    fn apply_folder_op(&mut self, op: impl FnOnce(&mut AppConfig) -> bool) -> bool {
+        let mut cfg = AppConfig {
+            listen_port: self.listen_port,
+            watch_interval_ms: self.watch_interval_ms,
+            auto_oscquery_fallback: self.auto_oscquery_fallback,
+            folders: std::mem::take(&mut self.folders),
+            destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
+        };
+        let ok = op(&mut cfg);
+        if ok {
+            self.folders = cfg.folders;
+            for (entry, updated) in self.destinations.iter_mut().zip(cfg.destinations) {
+                entry.config.folder = updated.folder;
+            }
+        } else {
+            self.folders = cfg.folders;
+        }
+        ok
+    }
+
+    /// The folder a destination is displayed under. A stored name that is
+    /// not in the folder list counts as ungrouped.
+    fn effective_folder(&self, cfg: &DestinationConfig) -> Option<&str> {
+        if cfg.folder.is_empty() {
+            None
+        } else {
+            self.folders
+                .iter()
+                .find(|f| *f == &cfg.folder)
+                .map(String::as_str)
         }
     }
 
@@ -283,6 +338,47 @@ impl OscRelayApp {
         if changed {
             self.sync_relay_targets();
             self.save_current_config();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_destination_entries(
+        &mut self,
+        ui: &mut egui::Ui,
+        idxs: &[usize],
+        hovered_row_id: Option<u64>,
+        config_dirty: &mut bool,
+        start_idx: &mut Option<usize>,
+        stop_idx: &mut Option<usize>,
+        remove_idx: &mut Option<usize>,
+        current_row_rects: &mut Vec<(u64, egui::Rect)>,
+    ) {
+        for &idx in idxs {
+            let entry_id = self.destinations[idx].id;
+            let is_proc_running = self.launcher.is_running(entry_id);
+            let is_drop_hovered = hovered_row_id == Some(entry_id);
+            let entry = &mut self.destinations[idx];
+            let (actions, rect) = show_destination(
+                ui,
+                entry,
+                &self.folders,
+                is_proc_running,
+                is_drop_hovered,
+            );
+            if actions.changed {
+                *config_dirty = true;
+            }
+            if actions.start {
+                *start_idx = Some(idx);
+            }
+            if actions.stop {
+                *stop_idx = Some(idx);
+            }
+            if actions.remove {
+                *remove_idx = Some(idx);
+            }
+            current_row_rects.push((entry_id, rect));
+            ui.add_space(4.0);
         }
     }
 
@@ -538,6 +634,11 @@ impl eframe::App for OscRelayApp {
         let mut remove_idx: Option<usize> = None;
         let mut start_idx: Option<usize> = None;
         let mut stop_idx: Option<usize> = None;
+        let mut folder_actions: Vec<PendingFolderAction> = Vec::new();
+        let mut start_selected = false;
+        let mut stop_selected = false;
+        let mut select_all = false;
+        let mut clear_selection = false;
         let mut current_row_rects = Vec::with_capacity(self.destinations.len());
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -558,6 +659,39 @@ impl eframe::App for OscRelayApp {
                     ui.label(egui::RichText::new("Drag & drop a file to register").weak());
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Folder");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_folder_text)
+                        .desired_width(120.0)
+                        .hint_text("Folder name"),
+                );
+                if ui.button("Add folder").clicked() {
+                    let name = self.new_folder_text.trim().to_string();
+                    if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
+                        self.new_folder_text.clear();
+                        config_dirty = true;
+                    } else {
+                        self.logger
+                            .push("Folder not added: name is empty or already exists");
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Start selected").clicked() {
+                    start_selected = true;
+                }
+                if ui.button("Stop selected").clicked() {
+                    stop_selected = true;
+                }
+                ui.separator();
+                if ui.button("Select all").clicked() {
+                    select_all = true;
+                }
+                if ui.button("Clear selection").clicked() {
+                    clear_selection = true;
+                }
+            });
             ui.separator();
 
             ui.push_id("dest_scroll", |ui| {
@@ -575,191 +709,136 @@ impl eframe::App for OscRelayApp {
                             return;
                         }
 
-                        for (idx, entry) in self.destinations.iter_mut().enumerate() {
-                            let is_proc_running = self.launcher.is_running(entry.id);
-                            let is_drop_hovered = hovered_row_id == Some(entry.id);
-
-                            let mut frame = egui::Frame::group(ui.style());
-                            if is_drop_hovered {
-                                frame = frame.stroke(egui::Stroke::new(
-                                    2.0_f32,
-                                    egui::Color32::from_rgb(90, 170, 255),
-                                ));
+                        // Sections in display order: each folder in
+                        // config order, then ungrouped destinations.
+                        // With no folders, one flat section keeps the
+                        // previous layout.
+                        let mut sections: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+                        if self.folders.is_empty() {
+                            sections.push((None, (0..self.destinations.len()).collect()));
+                        } else {
+                            for folder in &self.folders {
+                                let idxs: Vec<usize> = self
+                                    .destinations
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, d)| {
+                                        self.effective_folder(&d.config)
+                                            == Some(folder.as_str())
+                                    })
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                sections.push((Some(folder.clone()), idxs));
                             }
+                            let ungrouped: Vec<usize> = self
+                                .destinations
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, d)| self.effective_folder(&d.config).is_none())
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !ungrouped.is_empty() {
+                                sections.push((None, ungrouped));
+                            }
+                        }
 
-                            let resp = frame.show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let use_osc = entry.config.use_osc;
-                                    if ui
-                                        .add_enabled(
-                                            use_osc,
-                                            egui::Checkbox::new(&mut entry.config.enabled, ""),
-                                        )
-                                        .on_hover_text("Enable/disable relay")
-                                        .changed()
-                                    {
-                                        config_dirty = true;
-                                    }
-
-                                    ui.label("Name");
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut entry.config.name)
-                                                .desired_width(120.0),
-                                        )
-                                        .changed()
-                                    {
-                                        config_dirty = true;
-                                    }
-
-                                    if ui
-                                        .checkbox(&mut entry.config.use_osc, "Use OSC")
-                                        .on_hover_text(
-                                            "Include this app as an OSC relay destination",
-                                        )
-                                        .changed()
-                                    {
-                                        config_dirty = true;
-                                    }
-
-                                    ui.add_enabled_ui(use_osc, |ui| {
-                                        ui.label("Host");
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut entry.config.host,
-                                                )
-                                                .desired_width(110.0),
-                                            )
-                                            .changed()
-                                        {
-                                            config_dirty = true;
-                                        }
-                                    });
-
-                                    ui.label("Port");
-                                    let port_resp = ui.add_enabled(
-                                        use_osc,
-                                        egui::TextEdit::singleline(&mut entry.port_text)
-                                            .desired_width(56.0),
-                                    );
-                                    if port_resp.changed() {
-                                        if let Ok(p) = entry.port_text.trim().parse::<u16>() {
-                                            if p > 0 {
-                                                entry.config.port = p;
-                                                config_dirty = true;
-                                            }
-                                        }
-                                    }
-                                    if port_resp.lost_focus() {
-                                        entry.port_text = entry.config.port.to_string();
-                                    }
-
-                                    ui.separator();
-
-                                    if is_proc_running {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(80, 200, 120),
-                                            "Running",
+                        for (section_folder, idxs) in &sections {
+                            match section_folder {
+                                Some(name) => {
+                                    egui::CollapsingHeader::new(name.clone())
+                                        .id_salt(("folder_section", name.clone()))
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Rename to");
+                                                let text = self
+                                                    .rename_texts
+                                                    .entry(name.clone())
+                                                    .or_insert_with(|| name.clone());
+                                                ui.add(
+                                                    egui::TextEdit::singleline(text)
+                                                        .desired_width(120.0),
+                                                );
+                                                if ui.button("Rename").clicked() {
+                                                    let new_name = self
+                                                        .rename_texts
+                                                        .get(name)
+                                                        .cloned()
+                                                        .unwrap_or_default();
+                                                    folder_actions.push(
+                                                        PendingFolderAction::Rename {
+                                                            old: name.clone(),
+                                                            new: new_name,
+                                                        },
+                                                    );
+                                                }
+                                                if ui.button("Delete folder").clicked() {
+                                                    folder_actions.push(
+                                                        PendingFolderAction::Delete(
+                                                            name.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                                ui.separator();
+                                                if ui.button("Start all").clicked() {
+                                                    folder_actions.push(
+                                                        PendingFolderAction::StartAll(
+                                                            name.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                                if ui.button("Stop all").clicked() {
+                                                    folder_actions.push(
+                                                        PendingFolderAction::StopAll(
+                                                            name.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            });
+                                            ui.separator();
+                                            self.show_destination_entries(
+                                                ui,
+                                                idxs,
+                                                hovered_row_id,
+                                                &mut config_dirty,
+                                                &mut start_idx,
+                                                &mut stop_idx,
+                                                &mut remove_idx,
+                                                &mut current_row_rects,
+                                            );
+                                        });
+                                }
+                                None => {
+                                    if self.folders.is_empty() {
+                                        self.show_destination_entries(
+                                            ui,
+                                            idxs,
+                                            hovered_row_id,
+                                            &mut config_dirty,
+                                            &mut start_idx,
+                                            &mut stop_idx,
+                                            &mut remove_idx,
+                                            &mut current_row_rects,
                                         );
-                                        if ui.button("Stop").clicked() {
-                                            stop_idx = Some(idx);
-                                        }
                                     } else {
-                                        ui.colored_label(egui::Color32::GRAY, "Stopped");
-                                        if ui.button("Start").clicked() {
-                                            start_idx = Some(idx);
-                                        }
+                                        egui::CollapsingHeader::new("Ungrouped")
+                                            .id_salt("ungrouped_section")
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                self.show_destination_entries(
+                                                    ui,
+                                                    idxs,
+                                                    hovered_row_id,
+                                                    &mut config_dirty,
+                                                    &mut start_idx,
+                                                    &mut stop_idx,
+                                                    &mut remove_idx,
+                                                    &mut current_row_rects,
+                                                );
+                                            });
                                     }
-
-                                    if ui.button("Remove").clicked() {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-
-                                ui.horizontal(|ui| {
-                                    ui.label("File");
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut entry.config.exe_path)
-                                                .desired_width(240.0)
-                                                .hint_text("file path (drop supported)"),
-                                        )
-                                        .changed()
-                                    {
-                                        config_dirty = true;
-                                    }
-
-                                    ui.label("Args");
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(
-                                                &mut entry.config.args_template,
-                                            )
-                                            .desired_width(170.0)
-                                            .hint_text("{host} {port} {RcvIp} {RcvPort} {SrcIp} {SrcPort}"),
-                                        )
-                                        .changed()
-                                    {
-                                        config_dirty = true;
-                                    }
-
-                                    ui.label("Working Dir");
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut entry.working_dir_text)
-                                                .desired_width(150.0)
-                                                .hint_text("Optional"),
-                                        )
-                                        .changed()
-                                    {
-                                        let trimmed = entry.working_dir_text.trim();
-                                        entry.config.working_dir = if trimmed.is_empty() {
-                                            None
-                                        } else {
-                                            Some(trimmed.to_string())
-                                        };
-                                        config_dirty = true;
-                                    }
-                                });
-
-                                ui.horizontal_wrapped(|ui| {
-                                    if trigger_combo(
-                                        ui,
-                                        (entry.id, "hmd_connect"),
-                                        "HMD connect",
-                                        &mut entry.config.on_hmd_connect,
-                                    ) {
-                                        config_dirty = true;
-                                    }
-                                    if trigger_combo(
-                                        ui,
-                                        (entry.id, "hmd_disconnect"),
-                                        "HMD disconnect",
-                                        &mut entry.config.on_hmd_disconnect,
-                                    ) {
-                                        config_dirty = true;
-                                    }
-                                    if trigger_combo(
-                                        ui,
-                                        (entry.id, "steamvr_start"),
-                                        "SteamVR start",
-                                        &mut entry.config.on_steamvr_start,
-                                    ) {
-                                        config_dirty = true;
-                                    }
-                                    if trigger_combo(
-                                        ui,
-                                        (entry.id, "steamvr_stop"),
-                                        "SteamVR stop",
-                                        &mut entry.config.on_steamvr_stop,
-                                    ) {
-                                        config_dirty = true;
-                                    }
-                                });
-                            });
-
-                            current_row_rects.push((entry.id, resp.response.rect));
+                                }
+                            }
                             ui.add_space(4.0);
                         }
                     });
@@ -787,6 +866,81 @@ impl eframe::App for OscRelayApp {
             config_dirty = true;
         }
 
+        if select_all {
+            for entry in &mut self.destinations {
+                entry.selected = true;
+            }
+        }
+        if clear_selection {
+            for entry in &mut self.destinations {
+                entry.selected = false;
+            }
+        }
+        if start_selected {
+            let mut count = 0;
+            for id in selected_entry_ids(&self.destinations) {
+                if !self.launcher.is_running(id) {
+                    count += 1;
+                }
+                self.apply_trigger_action(id, TriggerAction::Start);
+            }
+            self.logger.push(format!("Started {count} selected app(s)"));
+        }
+        if stop_selected {
+            let mut count = 0;
+            for id in selected_entry_ids(&self.destinations) {
+                if self.launcher.is_running(id) {
+                    count += 1;
+                }
+                self.apply_trigger_action(id, TriggerAction::Stop);
+            }
+            self.logger.push(format!("Stopped {count} selected app(s)"));
+        }
+
+        for action in folder_actions {
+            match action {
+                PendingFolderAction::Rename { old, new } => {
+                    if self.apply_folder_op(|cfg| cfg.rename_folder(&old, &new)) {
+                        self.rename_texts.remove(&old);
+                        self.rename_texts.insert(new.clone(), new);
+                        config_dirty = true;
+                    } else {
+                        self.logger.push(format!(
+                            "Folder rename rejected: \"{new}\" is empty or already used"
+                        ));
+                    }
+                }
+                PendingFolderAction::Delete(name) => {
+                    if self.apply_folder_op(|cfg| cfg.remove_folder(&name)) {
+                        self.rename_texts.remove(&name);
+                        config_dirty = true;
+                    }
+                }
+                PendingFolderAction::StartAll(name) => {
+                    let ids: Vec<u64> = self
+                        .destinations
+                        .iter()
+                        .filter(|d| d.config.folder == name)
+                        .map(|d| d.id)
+                        .collect();
+                    for id in ids {
+                        self.apply_trigger_action(id, TriggerAction::Start);
+                    }
+                }
+                PendingFolderAction::StopAll(name) => {
+                    let ids: Vec<u64> = self
+                        .destinations
+                        .iter()
+                        .filter(|d| d.config.folder == name)
+                        .map(|d| d.id)
+                        .collect();
+                    for id in ids {
+                        self.apply_trigger_action(id, TriggerAction::Stop);
+                    }
+                }
+            }
+        }
+
         if config_dirty {
             self.sync_relay_targets();
             self.save_current_config();
@@ -800,17 +954,269 @@ impl eframe::App for OscRelayApp {
     }
 }
 
-fn trigger_combo(
+#[derive(Default)]
+struct DestinationUiActions {
+    changed: bool,
+    start: bool,
+    stop: bool,
+    remove: bool,
+}
+
+/// Renders one destination row. Changes and button presses are reported
+/// through the returned actions so the caller can act after the UI pass.
+fn show_destination(
+    ui: &mut egui::Ui,
+    entry: &mut DestinationEntry,
+    folders: &[String],
+    is_proc_running: bool,
+    is_drop_hovered: bool,
+) -> (DestinationUiActions, egui::Rect) {
+    let mut actions = DestinationUiActions::default();
+
+    let mut frame = egui::Frame::group(ui.style());
+    if is_drop_hovered {
+        frame = frame.stroke(egui::Stroke::new(
+            2.0_f32,
+            egui::Color32::from_rgb(90, 170, 255),
+        ));
+    }
+
+    let resp = frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let use_osc = entry.config.use_osc;
+            ui.checkbox(&mut entry.selected, "")
+                .on_hover_text("Select for bulk start/stop");
+
+            ui.label("Name");
+            if ui
+                .add(egui::TextEdit::singleline(&mut entry.config.name).desired_width(120.0))
+                .changed()
+            {
+                actions.changed = true;
+            }
+
+            if ui
+                .checkbox(&mut entry.config.use_osc, "Use OSC")
+                .on_hover_text("Include this app as an OSC relay destination")
+                .changed()
+            {
+                actions.changed = true;
+            }
+
+            if use_osc {
+                if ui
+                    .checkbox(&mut entry.config.enabled, "Relay")
+                    .on_hover_text("Enable/disable this app as a relay destination")
+                    .changed()
+                {
+                    actions.changed = true;
+                }
+            }
+
+            ui.add_enabled_ui(use_osc, |ui| {
+                ui.label("Host");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut entry.config.host)
+                            .desired_width(110.0),
+                    )
+                    .changed()
+                {
+                    actions.changed = true;
+                }
+            });
+
+            ui.label("Port");
+            let port_resp = ui.add_enabled(
+                use_osc,
+                egui::TextEdit::singleline(&mut entry.port_text).desired_width(56.0),
+            );
+            if port_resp.changed() {
+                if let Ok(p) = entry.port_text.trim().parse::<u16>() {
+                    if p > 0 {
+                        entry.config.port = p;
+                        actions.changed = true;
+                    }
+                }
+            }
+            if port_resp.lost_focus() {
+                entry.port_text = entry.config.port.to_string();
+            }
+
+            ui.separator();
+
+            if is_proc_running {
+                ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                if ui.button("Stop").clicked() {
+                    actions.stop = true;
+                }
+            } else {
+                ui.colored_label(egui::Color32::GRAY, "Stopped");
+                if ui.button("Start").clicked() {
+                    actions.start = true;
+                }
+            }
+
+            if ui.button("Remove").clicked() {
+                actions.remove = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("File");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut entry.config.exe_path)
+                        .desired_width(240.0)
+                        .hint_text("file path (drop supported)"),
+                )
+                .changed()
+            {
+                actions.changed = true;
+            }
+
+            ui.label("Args");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut entry.config.args_template)
+                        .desired_width(170.0)
+                        .hint_text("{host} {port} {RcvIp} {RcvPort} {SrcIp} {SrcPort}"),
+                )
+                .changed()
+            {
+                actions.changed = true;
+            }
+
+            ui.label("Working Dir");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut entry.working_dir_text)
+                        .desired_width(150.0)
+                        .hint_text("Optional"),
+                )
+                .changed()
+            {
+                let trimmed = entry.working_dir_text.trim();
+                entry.config.working_dir = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                actions.changed = true;
+            }
+        });
+
+        let summary = automation_summary(&entry.config);
+        let header = if summary.is_empty() {
+            "Automation".to_string()
+        } else {
+            format!("Automation: {summary}")
+        };
+        let mut automation_changed = false;
+        egui::CollapsingHeader::new(header)
+            .id_salt((entry.id, "automation"))
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new((entry.id, "automation_grid"))
+                    .num_columns(3)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("");
+                        ui.label("On connect / start");
+                        ui.label("On disconnect / stop");
+                        ui.end_row();
+
+                        ui.label("HMD");
+                        if trigger_combo_cell(
+                            ui,
+                            (entry.id, "hmd_connect"),
+                            &mut entry.config.on_hmd_connect,
+                        ) {
+                            automation_changed = true;
+                        }
+                        if trigger_combo_cell(
+                            ui,
+                            (entry.id, "hmd_disconnect"),
+                            &mut entry.config.on_hmd_disconnect,
+                        ) {
+                            automation_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("SteamVR");
+                        if trigger_combo_cell(
+                            ui,
+                            (entry.id, "steamvr_start"),
+                            &mut entry.config.on_steamvr_start,
+                        ) {
+                            automation_changed = true;
+                        }
+                        if trigger_combo_cell(
+                            ui,
+                            (entry.id, "steamvr_stop"),
+                            &mut entry.config.on_steamvr_stop,
+                        ) {
+                            automation_changed = true;
+                        }
+                        ui.end_row();
+                    });
+            });
+        if automation_changed {
+            actions.changed = true;
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Folder");
+            let mut selected =
+                if !entry.config.folder.is_empty() && folders.iter().any(|f| f == &entry.config.folder) {
+                    entry.config.folder.clone()
+                } else {
+                    String::new()
+                };
+            let selected_text = if selected.is_empty() {
+                "Ungrouped".to_string()
+            } else {
+                selected.clone()
+            };
+            let mut picked = false;
+            egui::ComboBox::from_id_salt((entry.id, "folder"))
+                .selected_text(selected_text)
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut selected, String::new(), "Ungrouped")
+                        .changed()
+                    {
+                        picked = true;
+                    }
+                    for folder in folders {
+                        if ui
+                            .selectable_value(&mut selected, folder.clone(), folder.as_str())
+                            .changed()
+                        {
+                            picked = true;
+                        }
+                    }
+                });
+            if picked {
+                entry.config.folder = selected;
+                actions.changed = true;
+            }
+        });
+    });
+
+    (actions, resp.response.rect)
+}
+
+fn trigger_combo_cell(
     ui: &mut egui::Ui,
     id_salt: (u64, &'static str),
-    label: &str,
     action: &mut TriggerAction,
 ) -> bool {
-    ui.label(label);
     let mut changed = false;
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(action.label())
-        .width(64.0)
+        .width(72.0)
         .show_ui(ui, |ui| {
             for option in [
                 TriggerAction::None,
@@ -826,6 +1232,66 @@ fn trigger_combo(
             }
         });
     changed
+}
+
+/// Compact summary of the non-None trigger actions, shown in the
+/// Automation header while the subsection is collapsed.
+fn automation_summary(cfg: &DestinationConfig) -> String {
+    let mut parts = Vec::new();
+    for (label, action) in [
+        ("HMD connect", cfg.on_hmd_connect),
+        ("HMD disconnect", cfg.on_hmd_disconnect),
+        ("SteamVR start", cfg.on_steamvr_start),
+        ("SteamVR stop", cfg.on_steamvr_stop),
+    ] {
+        if action != TriggerAction::None {
+            parts.push(format!("{label} {}", action.label()));
+        }
+    }
+    parts.join(", ")
+}
+
+fn selected_entry_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
+    destinations
+        .iter()
+        .filter(|d| d.selected)
+        .map(|d| d.id)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_entry_ids_returns_only_selected_in_order() {
+        let mut entries: Vec<DestinationEntry> = (1..=4)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        entries[1].selected = true;
+        entries[3].selected = true;
+        assert_eq!(selected_entry_ids(&entries), vec![2, 4]);
+    }
+
+    #[test]
+    fn selected_entry_ids_empty_when_nothing_selected() {
+        let entries: Vec<DestinationEntry> = (1..=2)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        assert!(selected_entry_ids(&entries).is_empty());
+    }
+
+    #[test]
+    fn automation_summary_lists_only_set_actions() {
+        let mut cfg = DestinationConfig::default();
+        assert_eq!(automation_summary(&cfg), "");
+        cfg.on_hmd_connect = TriggerAction::Start;
+        cfg.on_steamvr_stop = TriggerAction::Start;
+        assert_eq!(
+            automation_summary(&cfg),
+            "HMD connect Start, SteamVR stop Start"
+        );
+    }
 }
 
 fn path_stem_name(path: &Path) -> String {

@@ -1,7 +1,7 @@
-# VRC Tool Switcher Specification v4
+# VRC Tool Switcher Specification v5
 
-Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6; v4 adds per-event trigger actions, per-app OSC opt-in, and shell-association launching, 2026-12-01).
-Implementation led by agy; Muse handles specification, design, and verification. The v4 changes were implemented by Muse directly because agy's quota was exhausted.
+Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6; v4 adds per-event trigger actions, per-app OSC opt-in, and shell-association launching; v5 adds folders for grouping registered apps in section 2.7, 2026-12-01).
+Implementation led by agy; Muse handles specification, design, and verification. The v4 and v5 changes were implemented by Muse directly because agy's quota was exhausted.
 
 ## Naming (derived from naming conventions, finalized on 2026-12-01 after AI verification)
 
@@ -27,6 +27,7 @@ Concrete lightweight targets:
 ### 2.1 Launcher (Core)
 
 - Assign a button per registered app to toggle start and stop
+- Bulk start/stop: each app row starts with a selection checkbox (runtime state only, never saved). The destinations header has "Select all", "Clear selection", "Start selected", and "Stop selected" buttons. Start/Stop selected act on the checked apps across all folders with the same rules as trigger actions (start only apps that are not running, stop only apps this launcher started), and log how many apps were started or stopped
 - Registered fields: display name, file path, launch argument template, working directory (optional)
 - Supports registering a file via drag and drop; registration is not limited to .exe files
 - Files with an .exe or .com extension are spawned directly. Any other file (for example .py or .bat) is opened through its Windows default association (ShellExecuteEx, verb "open") and the returned process is tracked the same way: its exit is polled and it can be stopped. On non-Windows platforms the direct spawn is used for every file
@@ -92,11 +93,20 @@ Config migration: older config files stored four booleans (start on HMD connect,
 - No automatic switch-back: if the fixed port frees up mid-session, the relay stays in fallback mode. A manual "Retry fixed port" button stops the fallback and tries the fixed port again.
 - Discovery status in the GUI (fallback mode): "Waiting for VRChat lookup", then "VRChat fetched the OSCQuery tree", then "Receiving packets", so a silent discovery failure (firewall, Public network profile, VPN) is visible instead of looking like a healthy relay.
 
+### 2.7 Folders (Grouping)
+
+- Registered apps can be grouped into folders. Folders are purely organizational: they do not affect relay target selection, trigger actions, or the OSCQuery fallback
+- The config stores an ordered list of folder names (`folders`) and a per-app `folder` field (empty means ungrouped). Config files written before this feature load with no folders and all apps ungrouped. An app whose folder name is not in the list (for example after a manual config edit) is shown as ungrouped
+- In the GUI, each folder is a collapsible section in config order, followed by an "Ungrouped" section when ungrouped apps exist. When no folders exist, the list stays flat as before. Within a section, apps keep their config order
+- Each app has a folder dropdown ("Ungrouped" plus every folder). Folders are created with an "Add folder" field and button; empty and duplicate names are rejected with a log message
+- Each folder section has Rename (an editable name field; renaming updates every app that used the old name; empty and duplicate targets are rejected) and Delete (removes the folder and makes its apps ungrouped; the apps themselves are not deleted)
+- Each folder section has "Start all" and "Stop all" buttons acting on every app in that folder, with the same rules as trigger actions (start only apps that are not running, stop only apps this launcher started)
+
 ## 3. GUI and Settings
 
-- GUI uses egui. Shows the registered apps list (button, name, enabled checkbox, Use OSC checkbox, OSC destination, per-event trigger actions as None/Start/Stop dropdowns), listen port input, relay start/stop, RX/TX packet counts, and log view. When Use OSC is off for an app, its enabled checkbox, host, and port controls are disabled
+- GUI uses egui. Shows the registered apps list grouped by folder (collapsible sections, flat when no folders exist; selection checkbox, button, name, "Relay" checkbox, Use OSC checkbox, OSC destination, folder dropdown), Select all / Clear selection / Start selected / Stop selected buttons in the destinations header, folder add/rename/delete controls and per-folder Start all / Stop all buttons, listen port input, relay start/stop, RX/TX packet counts, and log view. The four per-event trigger actions (None/Start/Stop dropdowns) sit in a collapsible "Automation" subsection per app, laid out as a 2x2 grid (rows HMD and SteamVR, columns "On connect / start" and "On disconnect / stop"); the subsection is collapsed by default and its header shows a summary of the set actions, for example "Automation: HMD connect Start, SteamVR stop Start". HMD and SteamVR status share the single status row in the top panel The "Relay" checkbox at the start of an app row is shown only when Use OSC is on for that app; when Use OSC is off, its host and port controls are disabled
 - Settings are saved to a JSON file in the same folder as the exe. Loaded on startup and saved on change. If the config file is corrupted, start with default settings and report it (do not fail to start)
-- Config fields: listen port, watch interval, auto OSCQuery fallback (on/off, default off), array of registered apps (name, file path, args template, working directory, use OSC on/off, OSC destination host/port/enabled, action on HMD connect, action on HMD disconnect, action on SteamVR start, action on SteamVR stop; each action is None, Start, or Stop)
+- Config fields: listen port, watch interval, auto OSCQuery fallback (on/off, default off), array of folder names (in display order), array of registered apps (name, file path, args template, working directory, folder name or empty for ungrouped, use OSC on/off, OSC destination host/port/enabled, action on HMD connect, action on HMD disconnect, action on SteamVR start, action on SteamVR stop; each action is None, Start, or Stop)
 
 ## 4. Implementation Order
 
@@ -105,6 +115,7 @@ Config migration: older config files stored four booleans (start on HMD connect,
 3. Phase 3: SteamVR start/exit detection and auto start/stop (2.5)
 4. OSCQuery fallback on listen-port conflict (2.6)
 5. Per-event trigger actions, per-app OSC opt-in, shell-association launching (v4)
+6. Folders for grouping registered apps (v5)
 
 ## 5. Items to Check
 

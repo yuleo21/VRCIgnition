@@ -54,6 +54,10 @@ pub struct DestinationConfig {
     pub port: u16,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    // Name of the folder this destination belongs to. Empty means ungrouped.
+    // A name that is not in AppConfig::folders is treated as ungrouped.
+    #[serde(default)]
+    pub folder: String,
     #[serde(default)]
     pub exe_path: String,
     #[serde(default)]
@@ -109,6 +113,7 @@ impl Default for DestinationConfig {
             host: "127.0.0.1".to_string(),
             port: 9001,
             enabled: true,
+            folder: String::new(),
             exe_path: String::new(),
             args_template: String::new(),
             working_dir: None,
@@ -132,7 +137,59 @@ pub struct AppConfig {
     pub listen_port: u16,
     pub watch_interval_ms: u64,
     pub auto_oscquery_fallback: bool,
+    pub folders: Vec<String>,
     pub destinations: Vec<DestinationConfig>,
+}
+
+impl AppConfig {
+    /// Adds a folder. Returns false when the trimmed name is empty or
+    /// a folder with that name already exists.
+    pub fn add_folder(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.folders.iter().any(|f| f == name) {
+            return false;
+        }
+        self.folders.push(name.to_string());
+        true
+    }
+
+    /// Renames a folder and updates every destination that uses it.
+    /// Returns false when the folder does not exist, or the trimmed new
+    /// name is empty or already used by another folder.
+    pub fn rename_folder(&mut self, old: &str, new: &str) -> bool {
+        let new = new.trim();
+        if new.is_empty() || new == old {
+            return false;
+        }
+        if self.folders.iter().any(|f| f == new) {
+            return false;
+        }
+        let Some(slot) = self.folders.iter_mut().find(|f| *f == old) else {
+            return false;
+        };
+        *slot = new.to_string();
+        for destination in &mut self.destinations {
+            if destination.folder == old {
+                destination.folder = new.to_string();
+            }
+        }
+        true
+    }
+
+    /// Removes a folder. Its destinations are kept and become ungrouped.
+    /// Returns false when the folder does not exist.
+    pub fn remove_folder(&mut self, name: &str) -> bool {
+        let Some(pos) = self.folders.iter().position(|f| f == name) else {
+            return false;
+        };
+        self.folders.remove(pos);
+        for destination in &mut self.destinations {
+            if destination.folder == name {
+                destination.folder.clear();
+            }
+        }
+        true
+    }
 }
 
 impl Default for AppConfig {
@@ -141,6 +198,7 @@ impl Default for AppConfig {
             listen_port: DEFAULT_LISTEN_PORT,
             watch_interval_ms: DEFAULT_WATCH_INTERVAL_MS,
             auto_oscquery_fallback: false,
+            folders: Vec::new(),
             destinations: Vec::new(),
         }
     }
@@ -290,6 +348,113 @@ mod tests {
     #[test]
     fn new_destination_defaults_to_no_osc() {
         assert!(!DestinationConfig::default().use_osc);
+    }
+
+    #[test]
+    fn old_config_without_folders_still_loads() {
+        let raw = r#"{"destinations": [{"name": "App", "exe_path": "C:\\app.exe"}]}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert!(config.folders.is_empty());
+        assert_eq!(config.destinations[0].folder, "");
+    }
+
+    #[test]
+    fn add_folder_rejects_empty_and_duplicates() {
+        let mut config = AppConfig::default();
+        assert!(config.add_folder("Main"));
+        assert!(!config.add_folder("Main"));
+        assert!(!config.add_folder("  "));
+        assert!(!config.add_folder(""));
+        assert_eq!(config.folders, vec!["Main".to_string()]);
+    }
+
+    #[test]
+    fn rename_folder_updates_destinations() {
+        let mut config = AppConfig {
+            folders: vec!["Old".to_string(), "Other".to_string()],
+            destinations: vec![
+                DestinationConfig {
+                    name: "A".to_string(),
+                    folder: "Old".to_string(),
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "B".to_string(),
+                    folder: "Other".to_string(),
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "C".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(config.rename_folder("Old", "New"));
+        assert_eq!(
+            config.folders,
+            vec!["New".to_string(), "Other".to_string()]
+        );
+        assert_eq!(config.destinations[0].folder, "New");
+        assert_eq!(config.destinations[1].folder, "Other");
+        assert_eq!(config.destinations[2].folder, "");
+    }
+
+    #[test]
+    fn rename_folder_rejects_empty_duplicate_and_missing() {
+        let mut config = AppConfig {
+            folders: vec!["A".to_string(), "B".to_string()],
+            destinations: vec![DestinationConfig {
+                name: "App".to_string(),
+                folder: "A".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!config.rename_folder("A", ""));
+        assert!(!config.rename_folder("A", "  "));
+        assert!(!config.rename_folder("A", "B"));
+        assert!(!config.rename_folder("A", "A"));
+        assert!(!config.rename_folder("Missing", "C"));
+        assert_eq!(config.folders, vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(config.destinations[0].folder, "A");
+    }
+
+    #[test]
+    fn remove_folder_clears_assignments_and_keeps_destinations() {
+        let mut config = AppConfig {
+            folders: vec!["A".to_string(), "B".to_string()],
+            destinations: vec![
+                DestinationConfig {
+                    name: "One".to_string(),
+                    folder: "A".to_string(),
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "Two".to_string(),
+                    folder: "B".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(config.remove_folder("A"));
+        assert_eq!(config.folders, vec!["B".to_string()]);
+        assert_eq!(config.destinations.len(), 2);
+        assert_eq!(config.destinations[0].folder, "");
+        assert_eq!(config.destinations[1].folder, "B");
+        assert!(!config.remove_folder("A"));
+    }
+
+    #[test]
+    fn destination_with_unknown_folder_still_loads() {
+        let raw = r#"{
+            "folders": ["Known"],
+            "destinations": [{"name": "App", "folder": "Ghost"}]
+        }"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert_eq!(config.destinations[0].folder, "Ghost");
+        assert!(!config.folders.iter().any(|f| f == "Ghost"));
     }
 }
 
