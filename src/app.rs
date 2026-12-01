@@ -1,0 +1,559 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::config::{self, AppConfig, DestinationConfig};
+use crate::launcher::Launcher;
+use crate::logger::Logger;
+use crate::relay::{RelayController, RelayTarget};
+
+struct DestinationEntry {
+    id: u64,
+    config: DestinationConfig,
+    port_text: String,
+    working_dir_text: String,
+}
+
+impl DestinationEntry {
+    fn from_config(id: u64, config: DestinationConfig) -> Self {
+        let port_text = config.port.to_string();
+        let working_dir_text = config.working_dir.clone().unwrap_or_default();
+        Self {
+            id,
+            config,
+            port_text,
+            working_dir_text,
+        }
+    }
+
+    fn to_relay_target(&self) -> RelayTarget {
+        RelayTarget::new(
+            self.config.name.clone(),
+            self.config.host.clone(),
+            self.config.port,
+            self.config.enabled,
+        )
+    }
+}
+
+pub struct OscRelayApp {
+    config_path: PathBuf,
+    listen_port: u16,
+    listen_port_text: String,
+    destinations: Vec<DestinationEntry>,
+    next_id: u64,
+    relay: RelayController,
+    launcher: Launcher,
+    logger: Logger,
+    last_row_rects: Vec<(u64, egui::Rect)>,
+}
+
+impl OscRelayApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+
+        let logger = Logger::new();
+        logger.set_egui_ctx(cc.egui_ctx.clone());
+
+        let loaded = config::load_config();
+        if let Some(warning) = loaded.warning {
+            logger.push(warning);
+        }
+
+        let mut next_id = 1_u64;
+        let destinations: Vec<DestinationEntry> = loaded
+            .config
+            .destinations
+            .into_iter()
+            .map(|cfg| {
+                let id = next_id;
+                next_id += 1;
+                DestinationEntry::from_config(id, cfg)
+            })
+            .collect();
+
+        let relay = RelayController::new(logger.clone(), Some(cc.egui_ctx.clone()));
+        let targets: Vec<RelayTarget> = destinations
+            .iter()
+            .map(DestinationEntry::to_relay_target)
+            .collect();
+        relay.update_targets(targets);
+
+        Self {
+            config_path: loaded.path,
+            listen_port: loaded.config.listen_port,
+            listen_port_text: loaded.config.listen_port.to_string(),
+            destinations,
+            next_id,
+            relay,
+            launcher: Launcher::default(),
+            logger,
+            last_row_rects: Vec::new(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn next_available_port(&self) -> u16 {
+        let mut port = 9001_u16;
+        for _ in 0..1000 {
+            let used = port == self.listen_port
+                || self.destinations.iter().any(|d| d.config.port == port);
+            if !used {
+                return port;
+            }
+            port = port.saturating_add(1);
+            if port == 0 {
+                port = 9001;
+            }
+        }
+        9001
+    }
+
+    fn sync_relay_targets(&self) {
+        let targets = self
+            .destinations
+            .iter()
+            .map(DestinationEntry::to_relay_target)
+            .collect();
+        self.relay.update_targets(targets);
+    }
+
+    fn save_current_config(&self) {
+        let cfg = AppConfig {
+            listen_port: self.listen_port,
+            destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
+        };
+        if let Err(err) = config::save_config(&self.config_path, &cfg) {
+            self.logger.push(err);
+        }
+    }
+
+    fn add_destination(&mut self, mut cfg: DestinationConfig) {
+        if cfg.port == 0 {
+            cfg.port = self.next_available_port();
+        }
+        let id = self.alloc_id();
+        self.destinations.push(DestinationEntry::from_config(id, cfg));
+        self.sync_relay_targets();
+        self.save_current_config();
+    }
+
+    fn handle_dropped_files(
+        &mut self,
+        dropped_files: Vec<egui::DroppedFile>,
+        pointer_pos: Option<egui::Pos2>,
+        row_rects: &[(u64, egui::Rect)],
+    ) {
+        let mut changed = false;
+        let target_id = pointer_pos.and_then(|pos| {
+            row_rects
+                .iter()
+                .find(|(_, rect)| rect.contains(pos))
+                .map(|(id, _)| *id)
+        });
+
+        for file in dropped_files {
+            let Some(path) = file.path else {
+                continue;
+            };
+            let path_str = path.to_string_lossy().to_string();
+            let stem = path_stem_name(&path);
+
+            if let Some(id) = target_id {
+                if let Some(entry) = self.destinations.iter_mut().find(|d| d.id == id) {
+                    entry.config.exe_path = path_str.clone();
+                    if entry.config.name.trim().is_empty() || entry.config.name == "送信先" {
+                        entry.config.name = stem;
+                    }
+                    self.logger.push(format!(
+                        "[{}] exe を登録しました: {path_str}",
+                        entry.config.name
+                    ));
+                    changed = true;
+                    continue;
+                }
+            }
+
+            let cfg = DestinationConfig {
+                name: stem.clone(),
+                host: "127.0.0.1".to_string(),
+                port: self.next_available_port(),
+                enabled: true,
+                exe_path: path_str.clone(),
+                args_template: String::new(),
+                working_dir: None,
+            };
+            let id = self.alloc_id();
+            self.destinations.push(DestinationEntry::from_config(id, cfg));
+            self.logger
+                .push(format!("[{stem}] exe を送信先として追加しました: {path_str}"));
+            changed = true;
+        }
+
+        if changed {
+            self.sync_relay_targets();
+            self.save_current_config();
+        }
+    }
+}
+
+impl eframe::App for OscRelayApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.launcher.poll_exits(&self.logger);
+        let is_relay_running = self.relay.is_running();
+
+        if is_relay_running || self.launcher.has_running() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let pointer_pos = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.hover_pos())
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let hovered_row_id = if is_hovering_files {
+            pointer_pos.and_then(|pos| {
+                self.last_row_rects
+                    .iter()
+                    .find(|(_, rect)| rect.contains(pos))
+                    .map(|(id, _)| *id)
+            })
+        } else {
+            None
+        };
+
+        // 上部バー: 受信ポート・開始/停止・送受信カウンタ
+        egui::TopBottomPanel::top("top_controls").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("受信ポート:");
+                let port_resp = ui.add_enabled(
+                    !is_relay_running,
+                    egui::TextEdit::singleline(&mut self.listen_port_text).desired_width(64.0),
+                );
+                if port_resp.changed() {
+                    if let Ok(p) = self.listen_port_text.trim().parse::<u16>() {
+                        if p > 0 {
+                            self.listen_port = p;
+                            self.save_current_config();
+                        }
+                    }
+                }
+                if port_resp.lost_focus() {
+                    self.listen_port_text = self.listen_port.to_string();
+                }
+
+                if is_relay_running {
+                    if ui.button("中継停止").clicked() {
+                        self.relay.stop();
+                    }
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "稼働中");
+                } else {
+                    if ui.button("中継開始").clicked() {
+                        let _ = self.relay.start(self.listen_port);
+                    }
+                    ui.colored_label(egui::Color32::GRAY, "停止中");
+                }
+
+                ui.separator();
+                ui.label(format!("受信: {}", self.relay.stats().rx()));
+                ui.label(format!("送信: {}", self.relay.stats().tx()));
+            });
+            ui.add_space(4.0);
+        });
+
+        // 下部パネル: ログ表示エリア
+        egui::TopBottomPanel::bottom("log_panel")
+            .resizable(true)
+            .default_height(160.0)
+            .min_height(80.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.strong("ログ");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("クリア").clicked() {
+                            self.logger.clear();
+                        }
+                    });
+                });
+                ui.separator();
+
+                let lines = self.logger.snapshot();
+                ui.push_id("log_scroll", |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                ui.monospace(line);
+                            }
+                        });
+                });
+            });
+
+        // 中央パネル: 送信先一覧とランチャー操作
+        let mut config_dirty = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut start_idx: Option<usize> = None;
+        let mut stop_idx: Option<usize> = None;
+        let mut current_row_rects = Vec::with_capacity(self.destinations.len());
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("送信先");
+                if ui.button("+ 追加").clicked() {
+                    self.add_destination(DestinationConfig {
+                        port: self.next_available_port(),
+                        ..Default::default()
+                    });
+                }
+                if is_hovering_files {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(90, 170, 255),
+                        "行にドロップで exe 登録 / 余白にドロップで新規追加",
+                    );
+                } else {
+                    ui.label(egui::RichText::new("exe のドラッグ＆ドロップで登録できます").weak());
+                }
+            });
+            ui.separator();
+
+            ui.push_id("dest_scroll", |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.destinations.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "送信先がありません。「+ 追加」または exe をドロップしてください。",
+                                )
+                                .weak(),
+                            );
+                            return;
+                        }
+
+                        for (idx, entry) in self.destinations.iter_mut().enumerate() {
+                            let is_proc_running = self.launcher.is_running(entry.id);
+                            let is_drop_hovered = hovered_row_id == Some(entry.id);
+
+                            let mut frame = egui::Frame::group(ui.style());
+                            if is_drop_hovered {
+                                frame = frame.stroke(egui::Stroke::new(
+                                    2.0_f32,
+                                    egui::Color32::from_rgb(90, 170, 255),
+                                ));
+                            }
+
+                            let resp = frame.show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut entry.config.enabled, "")
+                                        .on_hover_text("中継の有効／無効")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+
+                                    ui.label("名前");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut entry.config.name)
+                                                .desired_width(120.0),
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+
+                                    ui.label("ホスト");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut entry.config.host)
+                                                .desired_width(110.0),
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+
+                                    ui.label("ポート");
+                                    let port_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut entry.port_text)
+                                            .desired_width(56.0),
+                                    );
+                                    if port_resp.changed() {
+                                        if let Ok(p) = entry.port_text.trim().parse::<u16>() {
+                                            if p > 0 {
+                                                entry.config.port = p;
+                                                config_dirty = true;
+                                            }
+                                        }
+                                    }
+                                    if port_resp.lost_focus() {
+                                        entry.port_text = entry.config.port.to_string();
+                                    }
+
+                                    ui.separator();
+
+                                    if is_proc_running {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(80, 200, 120),
+                                            "起動中",
+                                        );
+                                        if ui.button("停止").clicked() {
+                                            stop_idx = Some(idx);
+                                        }
+                                    } else {
+                                        ui.colored_label(egui::Color32::GRAY, "停止");
+                                        if ui.button("起動").clicked() {
+                                            start_idx = Some(idx);
+                                        }
+                                    }
+
+                                    if ui.button("削除").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label("exe");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut entry.config.exe_path)
+                                                .desired_width(240.0)
+                                                .hint_text("exe パス（ドロップ可）"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+
+                                    ui.label("引数");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut entry.config.args_template,
+                                            )
+                                            .desired_width(170.0)
+                                            .hint_text("{host} {port} {RcvIp} {RcvPort} {SrcIp} {SrcPort}"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+
+                                    ui.label("作業フォルダ");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut entry.working_dir_text)
+                                                .desired_width(150.0)
+                                                .hint_text("任意"),
+                                        )
+                                        .changed()
+                                    {
+                                        let trimmed = entry.working_dir_text.trim();
+                                        entry.config.working_dir = if trimmed.is_empty() {
+                                            None
+                                        } else {
+                                            Some(trimmed.to_string())
+                                        };
+                                        config_dirty = true;
+                                    }
+                                });
+                            });
+
+                            current_row_rects.push((entry.id, resp.response.rect));
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+        });
+
+        self.last_row_rects = current_row_rects;
+
+        if let Some(idx) = start_idx {
+            let entry = &self.destinations[idx];
+            self.launcher
+                .start(entry.id, &entry.config, self.listen_port, &self.logger);
+        }
+        if let Some(idx) = stop_idx {
+            let entry = &self.destinations[idx];
+            self.launcher
+                .stop(entry.id, &entry.config.name, &self.logger);
+        }
+        if let Some(idx) = remove_idx {
+            let entry = self.destinations.remove(idx);
+            if self.launcher.is_running(entry.id) {
+                self.launcher
+                    .stop(entry.id, &entry.config.name, &self.logger);
+            }
+            config_dirty = true;
+        }
+
+        if config_dirty {
+            self.sync_relay_targets();
+            self.save_current_config();
+        }
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            let rects = self.last_row_rects.clone();
+            self.handle_dropped_files(dropped, pointer_pos, &rects);
+        }
+    }
+}
+
+fn path_stem_name(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("アプリ")
+        .to_string()
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\YuGothR.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\msgothic.ttc",
+        r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+    ];
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "jp_font".to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push("jp_font".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("jp_font".to_owned());
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
+}
