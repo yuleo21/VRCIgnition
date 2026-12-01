@@ -11,6 +11,8 @@ See [SPEC.md](SPEC.md) for the specification.
 
 If the OSC listen port is already in use, the app logs the name of the process holding it and falls back to OSCQuery reception on an ephemeral port. This automatic fallback is on by default (the "Auto OSCQuery fallback" setting); turn it off and the app asks for confirmation before falling back instead.
 
+The relay can also start by itself on launch: turn on "Start relay automatically on launch". If the port is in use and the fallback would need confirmation, the auto-start is skipped instead of asking at startup.
+
 OSC is optional per app: turn off "Use OSC" for apps that only need launching, and they are excluded from OSC relaying. Each HMD and SteamVR event (connect, disconnect, start, stop) has its own action per app: None, Start, or Stop.
 
 Registered files do not have to be executables. Files such as .py scripts are opened through their Windows default association and tracked like directly started programs.
@@ -19,7 +21,9 @@ Use "Add App" to register a file from a file-open dialog; the new entry is named
 
 Registered apps can be grouped into folders, created with the "Create Folder" button. Each folder is a collapsible section with Rename, Delete, and Start all / Stop all; apps without a folder stay under "Ungrouped". To move an app, drag it by the grip handle (six dots) at the right end of its row onto a folder section, or use the folder dropdown in the row. Folders only organize the list and do not change OSC relaying or trigger actions.
 
-Apps can also be started or stopped in bulk by selection: tick the checkbox at the start of a row, then use Start selected / Stop selected in the list header (Select all and Clear selection sit next to them). Per-app HMD and SteamVR trigger actions live in the collapsible "Automation" subsection of each row, which shows the set actions in its header.
+Apps can also be started or stopped in bulk by selection: tick the checkbox at the start of a row, then use Start selected / Stop selected in the list header (Select all and Clear selection sit next to them). Per-app HMD and SteamVR trigger actions live in the collapsible "Automation" subsection of each row, which shows the set actions in its header. The same subsection has Up and Down buttons that change the app's position in the list.
+
+Deleting an app can be undone: after a delete, "Undo delete" appears next to "Add App" and restores the app where it was. Only the last deleted app can be restored.
 
 ## Build
 

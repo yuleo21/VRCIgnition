@@ -414,8 +414,11 @@ fn replace_placeholders(input: &str, replacements: &[(&str, &str)]) -> String {
 }
 
 /// Splits arguments the Windows way (CommandLineToArgvW): only double
-/// quotes group words, and single quotes are literal characters. Path
-/// backslashes are preserved.
+/// quotes group words, and single quotes are literal characters.
+/// Backslashes are literal except before a double quote: a run of
+/// backslashes before a quote yields half as many literal backslashes,
+/// and the quote is a literal character when the run is odd, or a
+/// grouping toggle when it is even.
 fn split_args(template: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -424,26 +427,44 @@ fn split_args(template: &str) -> Vec<String> {
 
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                in_quotes = false;
-            } else if c == '\\' && chars.peek() == Some(&'"') {
-                chars.next();
-                current.push('"');
-            } else {
+        match c {
+            '\\' => {
+                let mut count = 1_usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    for _ in 0..count / 2 {
+                        current.push('\\');
+                    }
+                    if count % 2 == 1 {
+                        current.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                } else {
+                    for _ in 0..count {
+                        current.push('\\');
+                    }
+                }
+                has_token = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token || !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            _ => {
                 current.push(c);
+                has_token = true;
             }
-        } else if c == '"' {
-            in_quotes = true;
-            has_token = true;
-        } else if c.is_whitespace() {
-            if has_token || !current.is_empty() {
-                args.push(std::mem::take(&mut current));
-                has_token = false;
-            }
-        } else {
-            current.push(c);
-            has_token = true;
         }
     }
 
@@ -509,6 +530,34 @@ mod tests {
             split_args(r"C:\tools\app.exe /flag"),
             vec![r"C:\tools\app.exe".to_string(), "/flag".to_string()]
         );
+    }
+
+    #[test]
+    fn split_args_backslash_before_quote_follows_windows_rules() {
+        // An odd run makes the quote a literal character.
+        assert_eq!(
+            split_args(r#""a\"b""#),
+            vec!["a\"b".to_string()]
+        );
+        // An even run yields half the backslashes and the quote groups.
+        assert_eq!(
+            split_args(r#""C:\dir\\" x"#),
+            vec!["C:\\dir\\".to_string(), "x".to_string()]
+        );
+        // Backslashes not before a quote are kept as they are.
+        assert_eq!(
+            split_args(r"C:\a\\b"),
+            vec![r"C:\a\\b".to_string()]
+        );
+    }
+
+    #[test]
+    fn split_args_roundtrips_quote_arg_output() {
+        // quote_arg escapes a trailing backslash as \\ before the closing
+        // quote; split_args must read that back as the original argument.
+        let original = r"C:\a b\";
+        let quoted = quote_arg(original);
+        assert_eq!(split_args(&quoted), vec![original.to_string()]);
     }
 
     #[test]

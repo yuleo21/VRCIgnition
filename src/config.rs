@@ -140,6 +140,10 @@ pub struct AppConfig {
     // as true; an explicitly saved false stays false.
     #[serde(default = "default_true")]
     pub auto_oscquery_fallback: bool,
+    // Off unless the user enables it. Config files without this field
+    // load as false.
+    #[serde(default)]
+    pub auto_start_relay: bool,
     pub folders: Vec<String>,
     pub destinations: Vec<DestinationConfig>,
 }
@@ -201,6 +205,7 @@ impl Default for AppConfig {
             listen_port: DEFAULT_LISTEN_PORT,
             watch_interval_ms: DEFAULT_WATCH_INTERVAL_MS,
             auto_oscquery_fallback: true,
+            auto_start_relay: false,
             folders: Vec::new(),
             destinations: Vec::new(),
         }
@@ -291,6 +296,21 @@ mod tests {
     #[test]
     fn fresh_config_defaults_to_auto_fallback_on() {
         assert!(AppConfig::default().auto_oscquery_fallback);
+    }
+
+    #[test]
+    fn old_config_without_auto_start_field_loads_as_off() {
+        let raw = r#"{"listen_port": 9001, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert!(!config.auto_start_relay);
+        assert!(!AppConfig::default().auto_start_relay);
+    }
+
+    #[test]
+    fn explicit_auto_start_on_is_preserved() {
+        let raw = r#"{"auto_start_relay": true, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert!(config.auto_start_relay);
     }
 
     #[test]

@@ -56,6 +56,7 @@ pub struct OscRelayApp {
     logger: Logger,
     last_row_rects: Vec<(u64, egui::Rect)>,
     auto_oscquery_fallback: bool,
+    auto_start_relay: bool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
     folders: Vec<String>,
@@ -66,6 +67,9 @@ pub struct OscRelayApp {
     // When set, the config is written once this time is reached. Every
     // change pushes the deadline out, so typing does not save per key.
     save_deadline: Option<Instant>,
+    // The most recently deleted app and its index, for "Undo delete".
+    // Runtime state only. Never saved to config.json.
+    deleted_snapshot: Option<(DestinationConfig, usize)>,
 }
 
 enum PendingFolderAction {
@@ -88,6 +92,7 @@ impl OscRelayApp {
         }
 
         let auto_oscquery_fallback = loaded.config.auto_oscquery_fallback;
+        let auto_start_relay = loaded.config.auto_start_relay;
         let folders = loaded.config.folders.clone();
 
         let mut next_id = 1_u64;
@@ -116,7 +121,7 @@ impl OscRelayApp {
             Some(cc.egui_ctx.clone()),
         );
 
-        Self {
+        let mut app = Self {
             config_path: loaded.path,
             listen_port: loaded.config.listen_port,
             listen_port_text: loaded.config.listen_port.to_string(),
@@ -131,6 +136,7 @@ impl OscRelayApp {
             logger,
             last_row_rects: Vec::new(),
             auto_oscquery_fallback,
+            auto_start_relay,
             pending_conflict: None,
             fallback_ephemeral_port: None,
             folders,
@@ -138,7 +144,13 @@ impl OscRelayApp {
             renaming_folder: None,
             rename_buffer: String::new(),
             save_deadline: None,
+            deleted_snapshot: None,
+        };
+
+        if app.auto_start_relay {
+            app.start_relay_on_launch();
         }
+        app
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -178,6 +190,7 @@ impl OscRelayApp {
             listen_port: self.listen_port,
             watch_interval_ms: self.watch_interval_ms,
             auto_oscquery_fallback: self.auto_oscquery_fallback,
+            auto_start_relay: self.auto_start_relay,
             folders: self.folders.clone(),
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
         };
@@ -206,6 +219,7 @@ impl OscRelayApp {
             listen_port: self.listen_port,
             watch_interval_ms: self.watch_interval_ms,
             auto_oscquery_fallback: self.auto_oscquery_fallback,
+            auto_start_relay: self.auto_start_relay,
             folders: std::mem::take(&mut self.folders),
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
         };
@@ -264,6 +278,37 @@ impl OscRelayApp {
             }
             StartOutcome::Failed => {
                 self.logger.push("Failed to start relay");
+            }
+        }
+    }
+
+    /// Relay start at app launch, used when auto_start_relay is on.
+    /// Unlike a manual start it never leaves a pending conflict prompt:
+    /// when the port is taken and the fallback would need confirmation,
+    /// the auto-start is skipped and the relay stays stopped.
+    fn start_relay_on_launch(&mut self) {
+        match self.relay.start(self.listen_port) {
+            StartOutcome::Started => {
+                self.logger.push("Relay auto-start: started on launch");
+            }
+            StartOutcome::PortInUse(conflict) => {
+                if conflict.owner_is_self {
+                    self.logger.push(
+                        "Relay auto-start skipped: listen port is held by another VRC Tool Switcher instance",
+                    );
+                } else if self.auto_oscquery_fallback {
+                    self.logger.push(
+                        "Relay auto-start: listen port is in use, continuing with OSCQuery fallback",
+                    );
+                    self.start_fallback_flow();
+                } else {
+                    self.logger.push(
+                        "Relay auto-start skipped: listen port is in use and OSCQuery fallback needs confirmation",
+                    );
+                }
+            }
+            StartOutcome::Failed => {
+                self.logger.push("Relay auto-start failed");
             }
         }
     }
@@ -380,12 +425,17 @@ impl OscRelayApp {
         start_idx: &mut Option<usize>,
         stop_idx: &mut Option<usize>,
         remove_idx: &mut Option<usize>,
+        move_up_idx: &mut Option<usize>,
+        move_down_idx: &mut Option<usize>,
         current_row_rects: &mut Vec<(u64, egui::Rect)>,
     ) {
         for &idx in idxs {
             let entry_id = self.destinations[idx].id;
             let is_proc_running = self.launcher.is_running(entry_id);
             let is_drop_hovered = hovered_row_id == Some(entry_id);
+            // Reorder acts on the whole list, not the visible section.
+            let can_move_up = idx > 0;
+            let can_move_down = idx + 1 < self.destinations.len();
             let entry = &mut self.destinations[idx];
             let (actions, rect) = show_destination(
                 ui,
@@ -393,6 +443,8 @@ impl OscRelayApp {
                 &self.folders,
                 is_proc_running,
                 is_drop_hovered,
+                can_move_up,
+                can_move_down,
             );
             if actions.changed {
                 *config_dirty = true;
@@ -405,6 +457,12 @@ impl OscRelayApp {
             }
             if actions.remove {
                 *remove_idx = Some(idx);
+            }
+            if actions.move_up {
+                *move_up_idx = Some(idx);
+            }
+            if actions.move_down {
+                *move_down_idx = Some(idx);
             }
             current_row_rects.push((entry_id, rect));
             ui.add_space(4.0);
@@ -603,6 +661,14 @@ impl eframe::App for OscRelayApp {
                 {
                     self.mark_config_dirty();
                 }
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.auto_start_relay, "Start relay automatically on launch")
+                    .on_hover_text("Start the relay when the app launches")
+                    .changed()
+                {
+                    self.mark_config_dirty();
+                }
             });
 
             if let Some(conflict) = self.pending_conflict.clone() {
@@ -674,6 +740,9 @@ impl eframe::App for OscRelayApp {
         let mut remove_idx: Option<usize> = None;
         let mut start_idx: Option<usize> = None;
         let mut stop_idx: Option<usize> = None;
+        let mut move_up_idx: Option<usize> = None;
+        let mut move_down_idx: Option<usize> = None;
+        let mut undo_delete = false;
         let mut folder_actions: Vec<PendingFolderAction> = Vec::new();
         let mut pending_drop: Option<(u64, Option<String>)> = None;
         let mut start_selected = false;
@@ -688,6 +757,15 @@ impl eframe::App for OscRelayApp {
                 ui.strong("Apps");
                 if ui.button("Add App").clicked() {
                     self.add_app_from_dialog();
+                }
+                if self.deleted_snapshot.is_some() {
+                    if ui
+                        .button("Undo delete")
+                        .on_hover_text("Restore the last deleted app")
+                        .clicked()
+                    {
+                        undo_delete = true;
+                    }
                 }
                 if is_hovering_files {
                     ui.colored_label(
@@ -850,6 +928,8 @@ impl eframe::App for OscRelayApp {
                                                 &mut start_idx,
                                                 &mut stop_idx,
                                                 &mut remove_idx,
+                                                &mut move_up_idx,
+                                                &mut move_down_idx,
                                                 &mut current_row_rects,
                                             );
                                         });
@@ -873,6 +953,8 @@ impl eframe::App for OscRelayApp {
                                             &mut start_idx,
                                             &mut stop_idx,
                                             &mut remove_idx,
+                                            &mut move_up_idx,
+                                            &mut move_down_idx,
                                             &mut current_row_rects,
                                         );
                                     } else {
@@ -888,6 +970,8 @@ impl eframe::App for OscRelayApp {
                                                     &mut start_idx,
                                                     &mut stop_idx,
                                                     &mut remove_idx,
+                                                    &mut move_up_idx,
+                                                    &mut move_down_idx,
                                                     &mut current_row_rects,
                                                 );
                                             });
@@ -927,7 +1011,34 @@ impl eframe::App for OscRelayApp {
                 self.launcher
                     .stop(entry.id, &entry.config.name, &self.logger);
             }
+            // Keep the deleted app so "Undo delete" can restore it. A
+            // second delete replaces the snapshot.
+            self.deleted_snapshot = Some((entry.config.clone(), idx));
             config_dirty = true;
+        }
+
+        if undo_delete {
+            if let Some((cfg, index)) = self.deleted_snapshot.take() {
+                let id = self.alloc_id();
+                let name = cfg.name.clone();
+                restore_deleted(&mut self.destinations, cfg, index, id);
+                self.logger.push(format!("[{name}] Restored deleted app"));
+                config_dirty = true;
+            }
+        }
+
+        // The index comes from this frame's render; a delete handled
+        // above may have shrunk the list since, so look the entry up
+        // instead of indexing directly.
+        if let Some(id) = move_up_idx.and_then(|idx| self.destinations.get(idx).map(|e| e.id)) {
+            if move_destination(&mut self.destinations, id, -1) {
+                config_dirty = true;
+            }
+        }
+        if let Some(id) = move_down_idx.and_then(|idx| self.destinations.get(idx).map(|e| e.id)) {
+            if move_destination(&mut self.destinations, id, 1) {
+                config_dirty = true;
+            }
         }
 
         if cancel_rename {
@@ -1057,16 +1168,21 @@ struct DestinationUiActions {
     start: bool,
     stop: bool,
     remove: bool,
+    move_up: bool,
+    move_down: bool,
 }
 
 /// Renders one destination row. Changes and button presses are reported
 /// through the returned actions so the caller can act after the UI pass.
+#[allow(clippy::too_many_arguments)]
 fn show_destination(
     ui: &mut egui::Ui,
     entry: &mut DestinationEntry,
     folders: &[String],
     is_proc_running: bool,
     is_drop_hovered: bool,
+    can_move_up: bool,
+    can_move_down: bool,
 ) -> (DestinationUiActions, egui::Rect) {
     let mut actions = DestinationUiActions::default();
 
@@ -1242,10 +1358,30 @@ fn show_destination(
             format!("Automation: {summary}")
         };
         let mut automation_changed = false;
+        let mut move_up = false;
+        let mut move_down = false;
         egui::CollapsingHeader::new(header)
             .id_salt((entry.id, "automation"))
             .default_open(false)
             .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Order");
+                    if ui
+                        .add_enabled(can_move_up, egui::Button::new("Up"))
+                        .on_hover_text("Move this app up in the list")
+                        .clicked()
+                    {
+                        move_up = true;
+                    }
+                    if ui
+                        .add_enabled(can_move_down, egui::Button::new("Down"))
+                        .on_hover_text("Move this app down in the list")
+                        .clicked()
+                    {
+                        move_down = true;
+                    }
+                });
+                ui.add_space(2.0);
                 egui::Grid::new((entry.id, "automation_grid"))
                     .num_columns(3)
                     .spacing([8.0, 4.0])
@@ -1293,6 +1429,8 @@ fn show_destination(
         if automation_changed {
             actions.changed = true;
         }
+        actions.move_up = move_up;
+        actions.move_down = move_down;
 
         ui.horizontal(|ui| {
             ui.label("Folder");
@@ -1431,6 +1569,38 @@ fn move_destination_to_folder(
     true
 }
 
+/// Swaps a destination with the neighbor `delta` positions away in the
+/// list. Returns false at the ends of the list or for an unknown id.
+fn move_destination(destinations: &mut [DestinationEntry], id: u64, delta: i32) -> bool {
+    let Some(idx) = destinations.iter().position(|d| d.id == id) else {
+        return false;
+    };
+    let target = idx as i64 + i64::from(delta);
+    if target < 0 || target as usize >= destinations.len() {
+        return false;
+    }
+    destinations.swap(idx, target as usize);
+    true
+}
+
+/// The index a deleted entry is restored at: its original position, or
+/// the end of the list when the list has shrunk since the delete.
+fn restore_index(original: usize, len: usize) -> usize {
+    original.min(len)
+}
+
+/// Re-inserts a deleted destination at its original index (clamped to
+/// the current list length) under a fresh id.
+fn restore_deleted(
+    destinations: &mut Vec<DestinationEntry>,
+    cfg: DestinationConfig,
+    index: usize,
+    id: u64,
+) {
+    let at = restore_index(index, destinations.len());
+    destinations.insert(at, DestinationEntry::from_config(id, cfg));
+}
+
 fn selected_entry_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
     destinations
         .iter()
@@ -1531,6 +1701,72 @@ mod tests {
             99,
             Some("Streaming")
         ));
+    }
+
+    #[test]
+    fn move_destination_swaps_with_neighbor() {
+        let mut entries: Vec<DestinationEntry> = (1..=3)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        let ids = |entries: &[DestinationEntry]| {
+            entries.iter().map(|e| e.id).collect::<Vec<u64>>()
+        };
+
+        assert!(move_destination(&mut entries, 2, -1));
+        assert_eq!(ids(&entries), vec![2, 1, 3]);
+
+        assert!(move_destination(&mut entries, 2, 1));
+        assert_eq!(ids(&entries), vec![1, 2, 3]);
+
+        assert!(move_destination(&mut entries, 2, 1));
+        assert_eq!(ids(&entries), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn move_destination_at_ends_is_noop() {
+        let mut entries: Vec<DestinationEntry> = (1..=3)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        assert!(!move_destination(&mut entries, 1, -1));
+        assert!(!move_destination(&mut entries, 3, 1));
+        assert!(!move_destination(&mut entries, 99, 1));
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn restore_index_clamps_to_list_length() {
+        assert_eq!(restore_index(0, 3), 0);
+        assert_eq!(restore_index(2, 3), 2);
+        assert_eq!(restore_index(3, 3), 3);
+        assert_eq!(restore_index(5, 3), 3);
+        assert_eq!(restore_index(1, 0), 0);
+    }
+
+    #[test]
+    fn restore_deleted_reinserts_at_original_index_with_settings() {
+        let mut entries: Vec<DestinationEntry> = (1..=3)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        let removed = entries.remove(1);
+        let mut cfg = removed.config.clone();
+        cfg.name = "Restored".to_string();
+        cfg.folder = "Streaming".to_string();
+
+        restore_deleted(&mut entries, cfg, 1, 42);
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 42, 3]);
+        assert_eq!(entries[1].config.name, "Restored");
+        assert_eq!(entries[1].config.folder, "Streaming");
+    }
+
+    #[test]
+    fn restore_deleted_appends_when_list_shrank() {
+        let mut entries: Vec<DestinationEntry> =
+            vec![DestinationEntry::from_config(1, DestinationConfig::default())];
+        restore_deleted(&mut entries, DestinationConfig::default(), 7, 42);
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 42]);
     }
 
     #[test]
