@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -63,6 +63,9 @@ pub struct OscRelayApp {
     // Runtime state for folder rename edit mode. Never saved to config.json.
     renaming_folder: Option<String>,
     rename_buffer: String,
+    // When set, the config is written once this time is reached. Every
+    // change pushes the deadline out, so typing does not save per key.
+    save_deadline: Option<Instant>,
 }
 
 enum PendingFolderAction {
@@ -134,6 +137,7 @@ impl OscRelayApp {
             new_folder_text: String::new(),
             renaming_folder: None,
             rename_buffer: String::new(),
+            save_deadline: None,
         }
     }
 
@@ -179,6 +183,18 @@ impl OscRelayApp {
         };
         if let Err(err) = config::save_config(&self.config_path, &cfg) {
             self.logger.push(err);
+        }
+    }
+
+    /// Schedules a config save 500 ms after the last change.
+    fn mark_config_dirty(&mut self) {
+        self.save_deadline = Some(Instant::now() + Duration::from_millis(500));
+    }
+
+    /// Writes the config now if a save is pending.
+    fn flush_config_save(&mut self) {
+        if self.save_deadline.take().is_some() {
+            self.save_current_config();
         }
     }
 
@@ -246,7 +262,9 @@ impl OscRelayApp {
                     self.pending_conflict = Some(conflict);
                 }
             }
-            StartOutcome::Failed => {}
+            StartOutcome::Failed => {
+                self.logger.push("Failed to start relay");
+            }
         }
     }
 
@@ -297,7 +315,7 @@ impl OscRelayApp {
         let id = self.alloc_id();
         self.destinations.push(DestinationEntry::from_config(id, cfg));
         self.sync_relay_targets();
-        self.save_current_config();
+        self.mark_config_dirty();
     }
 
     fn handle_dropped_files(
@@ -348,7 +366,7 @@ impl OscRelayApp {
 
         if changed {
             self.sync_relay_targets();
-            self.save_current_config();
+            self.mark_config_dirty();
         }
     }
 
@@ -443,6 +461,17 @@ impl OscRelayApp {
 impl eframe::App for OscRelayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.launcher.poll_exits(&self.logger);
+
+        // Debounced config save: write once changes settle, and schedule
+        // a frame so the write happens even when nothing else repaints.
+        if let Some(deadline) = self.save_deadline {
+            if Instant::now() >= deadline {
+                self.flush_config_save();
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+
         let hmd_status = self.watcher.status();
 
         self.handle_trigger_transition(
@@ -499,7 +528,7 @@ impl eframe::App for OscRelayApp {
                     if let Ok(p) = self.listen_port_text.trim().parse::<u16>() {
                         if p > 0 {
                             self.listen_port = p;
-                            self.save_current_config();
+                            self.mark_config_dirty();
                         }
                     }
                 }
@@ -572,7 +601,7 @@ impl eframe::App for OscRelayApp {
                     )
                     .changed()
                 {
-                    self.save_current_config();
+                    self.mark_config_dirty();
                 }
             });
 
@@ -918,20 +947,22 @@ impl eframe::App for OscRelayApp {
         if start_selected {
             let mut count = 0;
             for id in selected_entry_ids(&self.destinations) {
-                if !self.launcher.is_running(id) {
+                let was_running = self.launcher.is_running(id);
+                self.apply_trigger_action(id, TriggerAction::Start);
+                if !was_running && self.launcher.is_running(id) {
                     count += 1;
                 }
-                self.apply_trigger_action(id, TriggerAction::Start);
             }
             self.logger.push(format!("Started {count} selected app(s)"));
         }
         if stop_selected {
             let mut count = 0;
             for id in selected_entry_ids(&self.destinations) {
-                if self.launcher.is_running(id) {
+                let was_running = self.launcher.is_running(id);
+                self.apply_trigger_action(id, TriggerAction::Stop);
+                if was_running && !self.launcher.is_running(id) {
                     count += 1;
                 }
-                self.apply_trigger_action(id, TriggerAction::Stop);
             }
             self.logger.push(format!("Stopped {count} selected app(s)"));
         }
@@ -998,7 +1029,7 @@ impl eframe::App for OscRelayApp {
 
         if config_dirty {
             self.sync_relay_targets();
-            self.save_current_config();
+            self.mark_config_dirty();
         }
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -1006,6 +1037,17 @@ impl eframe::App for OscRelayApp {
             let rects = self.last_row_rects.clone();
             self.handle_dropped_files(dropped, pointer_pos, &rects);
         }
+
+        // If a change during this frame set the save deadline, make sure
+        // a frame happens when it comes due.
+        if let Some(deadline) = self.save_deadline {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Do not lose changes still waiting out the save debounce.
+        self.flush_config_save();
     }
 }
 

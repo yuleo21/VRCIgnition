@@ -125,8 +125,23 @@ fn watch_loop(
             prev = next;
         }
 
-        match stop_rx.recv_timeout(interval) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+        if wait_for_stop(&stop_rx, interval) {
+            break;
+        }
+    }
+}
+
+/// Waits out one poll interval in short slices, returning true as soon
+/// as a stop is requested (or the sender is gone).
+fn wait_for_stop(stop_rx: &mpsc::Receiver<()>, interval: Duration) -> bool {
+    let deadline = std::time::Instant::now() + interval;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match stop_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return true,
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
@@ -268,6 +283,10 @@ impl PicoLogTailer {
         self.offset = 0;
         self.pending.clear();
         self.connected = false;
+        // The next file seen counts as a first poll again, so a log file
+        // that reappears is tailed from its end instead of being read
+        // from the start (an old start_link would read as a new connect).
+        self.initialized = false;
     }
 
     fn poll(&mut self) -> bool {

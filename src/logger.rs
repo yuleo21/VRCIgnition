@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+#[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
@@ -59,7 +60,32 @@ impl Logger {
     }
 }
 
+#[cfg(windows)]
 fn current_timestamp() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+    let mut time = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut time) };
+    format!(
+        "{:02}:{:02}:{:02}",
+        time.wHour, time.wMinute, time.wSecond
+    )
+}
+
+#[cfg(not(windows))]
+fn current_timestamp() -> String {
+    // Fallback for development builds only; the app ships on Windows,
+    // where the local time above is used.
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

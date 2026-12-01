@@ -1,7 +1,7 @@
-# VRC Tool Switcher Specification v7
+# VRC Tool Switcher Specification v8
 
-Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6; v4 adds per-event trigger actions, per-app OSC opt-in, and shell-association launching; v5 adds folders for grouping registered apps in section 2.7; v6 makes the OSCQuery fallback automatic by default and cleans up the advertised OSCQuery name; v7 adds grip-handle drag-and-drop into folders, renames the folder button to "Create Folder", switches the entry wording to "Apps" with an "Add App" file dialog, makes folder rename an edit mode, and makes app boxes fill the window width, 2026-12-01).
-Implementation led by agy; Muse handles specification, design, and verification. The v4, v5, v6, and v7 changes were implemented by Muse directly because agy's quota was exhausted.
+Created: 2026-12-01 (v1 created the same day covering OscRaw-equivalent scope; v2 revised to match the full design; v3 adds the OSCQuery fallback in section 2.6; v4 adds per-event trigger actions, per-app OSC opt-in, and shell-association launching; v5 adds folders for grouping registered apps in section 2.7; v6 makes the OSCQuery fallback automatic by default and cleans up the advertised OSCQuery name; v7 adds grip-handle drag-and-drop into folders, renames the folder button to "Create Folder", switches the entry wording to "Apps" with an "Add App" file dialog, makes folder rename an edit mode, and makes app boxes fill the window width, 2026-12-01; v8 is a review-and-fix pass, 2026-12-02: relay host-name resolution is cached instead of done per packet, the relay runs on a current-thread tokio runtime, the OSCQuery HTTP server uses a blocking accept, config saves are debounced and atomic, log timestamps use local time, and argument splitting follows the Windows convention. Relay auto-start on launch was considered in v8 and not included).
+Implementation led by agy; Muse handles specification, design, and verification. The v4, v5, v6, v7, and v8 changes were implemented by Muse directly because agy's quota was exhausted.
 
 ## Naming (derived from naming conventions, finalized on 2026-12-01 after AI verification)
 
@@ -38,6 +38,8 @@ Concrete lightweight targets:
 ### 2.2 OSC Routing (OscRaw Equivalent)
 
 - Forward UDP packets received on the listen port (default 9001, configurable) as-is to all enabled destinations without parsing them as OSC
+- A destination host name is resolved once and the address is cached; it is resolved again only when the target list is rebuilt or after a send error (at most once per 5 seconds per destination). Send and resolve errors are logged per destination, throttled to one line per 5 seconds each, so one failing destination does not suppress the others' messages
+- The relay task runs on a current-thread tokio runtime on a dedicated thread. The relay does not start by itself on launch; the user presses "Start Relay" (auto-start is a possible future option, not implemented)
 - OSC is optional per app. Each registered app has a "Use OSC" flag (`use_osc`). Only apps with the flag on and enabled are relay destinations; apps with the flag off are launcher-only and never receive relayed packets. Config files written before this flag existed are read as on; newly created entries start with it off
 - Associate destinations with registered apps (host + port, default 127.0.0.1). Each destination can be enabled/disabled with immediate effect without restarting
 - If the listen port is already held by another app, show a clear error message when starting
@@ -51,6 +53,7 @@ Concrete lightweight targets:
   - {SrcPort}: OSC source port number
   - {SrcIp}: OSC source IP
 - Example: for //if apps, pass "/ReceivePort:{RcvPort}" as an argument
+- The template is split following the Windows convention (CommandLineToArgvW): only double quotes group words containing spaces, and single quotes are literal characters passed through as-is. Behavior change in v8: templates that used single quotes to group words (for example 'a b') now split into separate arguments with the quote characters included; use double quotes instead
 
 ### 2.4 HMD Connection Detection (Phase 2)
 
@@ -70,6 +73,7 @@ Implementation notes (Rust / Windows):
 - Virtual Desktop detection uses iphlpapi TCP table lookup (matching owning PID, local port, and Established state)
 - PICO detection reads appended log file data and matches strings
 - Process and TCP monitoring default to 2-second polling as in the article. PICO log tailing is effectively event-driven
+- The watcher thread waits out each interval in short slices so shutdown is prompt. When the PICO log directory or file disappears, the tailer resets fully; a log file that reappears is tailed from its end (as at startup), so an old start_link line is not read as a new connection
 
 Per registered app, each HMD event (connect, disconnect) has an action: None, Start, or Stop. This allows any combination, including start on disconnect and stop on connect. Starting an already-running app and stopping an app that is not running are no-ops. As in 2.1, only apps launched by this tool are stopped.
 
@@ -89,6 +93,7 @@ Config migration: older config files stored four booleans (start on HMD connect,
 - Single-instance guard: a Windows named mutex keeps a second instance of this app from starting at all. If the listen port turns out to be held by this same app, the fallback is never offered; the user is only notified.
 - In fallback mode the relay binds an ephemeral UDP port (port 0) and advertises it via OSCQuery: mDNS services `_osc._udp` and `_oscjson._tcp` with identical instance names, plus a small read-only HTTP server for the OSCQuery tree (`GET /`, `GET /?HOST_INFO`, `GET /avatar` with ACCESS 3). VRChat discovers the app and sends avatar OSC to the ephemeral port. The advertised instance name for both services is exactly "VRC Tool Switcher" (the same as the HOST_INFO NAME), so the name shown in VRChat's discovery notification reads cleanly. The single-instance guard prevents a second copy of this app; if the mDNS layer renames on a genuine conflict with another app, that is accepted and no extra disambiguation is added.
 - The layer is thin on purpose: mDNS plus HTTP only. The raw-byte relay path is unchanged; packets are never parsed as OSC.
+- The HTTP server thread blocks in accept (no polling); stopping the service wakes it with a throwaway connection to itself. Accept errors are logged (throttled) instead of being silently dropped
 - mDNS hygiene: host records use a short TTL (120 s); stopping the relay unregisters the services, which sends goodbye (TTL=0) records.
 - Duplicate-delivery guard: VRChat sends both to whoever holds the fixed port and to OSCQuery-discovered ports. While the fallback is active, apps that point at the configured listen port on a local host are skipped and warned about, because relaying to them would deliver every packet twice.
 - No automatic switch-back: if the fixed port frees up mid-session, the relay stays in fallback mode. A manual "Retry fixed port" button stops the fallback and tries the fixed port again.
@@ -107,7 +112,8 @@ Config migration: older config files stored four booleans (start on HMD connect,
 ## 3. GUI and Settings
 
 - GUI uses egui. Shows the registered apps list grouped by folder (collapsible sections, flat when no folders exist; selection checkbox, button, name, "Relay" checkbox, Use OSC checkbox, OSC destination, folder dropdown, grip handle at the right end of the row for drag-and-drop into a folder section), Select all / Clear selection / Start selected / Stop selected buttons in the apps list header, folder create/rename/delete controls and per-folder Start all / Stop all buttons, listen port input, relay start/stop, RX/TX packet counts, and log view. Each app entry box fills the available width of the content area and resizes with the window; inside it, the name and file path fields expand to use the extra space while buttons, checkboxes, dropdowns, and the grip handle keep their natural sizes. The four per-event trigger actions (None/Start/Stop dropdowns) sit in a collapsible "Automation" subsection per app, laid out as a 2x2 grid (rows HMD and SteamVR, columns "On connect / start" and "On disconnect / stop"); the subsection is collapsed by default and its header shows a summary of the set actions, for example "Automation: HMD connect Start, SteamVR stop Start". HMD and SteamVR status share the single status row in the top panel The "Relay" checkbox at the start of an app row is shown only when Use OSC is on for that app; when Use OSC is off, its host and port controls are disabled
-- Settings are saved to a JSON file in the same folder as the exe. Loaded on startup and saved on change. If the config file is corrupted, start with default settings and report it (do not fail to start)
+- Settings are saved to a JSON file in the same folder as the exe. Loaded on startup and saved on change. Saves are debounced: the file is written once changes have settled for about half a second, and any pending save is flushed when the app exits. The write is atomic (write to a temp file in the same folder, then rename over the config), so a crash mid-write cannot truncate the config. If the config file is corrupted, start with default settings and report it (do not fail to start)
+- Log timestamps use local time
 - Config fields: listen port, watch interval, auto OSCQuery fallback (on/off, default on), array of folder names (in display order), array of registered apps (name, file path, args template, working directory, folder name or empty for ungrouped, use OSC on/off, OSC destination host/port/enabled, action on HMD connect, action on HMD disconnect, action on SteamVR start, action on SteamVR stop; each action is None, Start, or Stop)
 
 ## 4. Implementation Order

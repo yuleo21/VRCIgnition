@@ -462,6 +462,36 @@ mod tests {
     }
 
     #[test]
+    fn save_config_roundtrips_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "vrc_tool_switcher_config_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.json");
+
+        let mut config = AppConfig::default();
+        config.destinations.push(DestinationConfig {
+            name: "Saved App".to_string(),
+            ..Default::default()
+        });
+        save_config(&path, &config).expect("first save");
+
+        // Saving again replaces the existing file.
+        config.listen_port = 9002;
+        save_config(&path, &config).expect("second save");
+
+        let raw = std::fs::read_to_string(&path).expect("read saved config");
+        let loaded: AppConfig = serde_json::from_str(&raw).expect("parse saved config");
+        assert_eq!(loaded.listen_port, 9002);
+        assert_eq!(loaded.destinations.len(), 1);
+        assert_eq!(loaded.destinations[0].name, "Saved App");
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn destination_with_unknown_folder_still_loads() {
         let raw = r#"{
             "folders": ["Known"],
@@ -476,6 +506,16 @@ mod tests {
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(config)
         .map_err(|err| format!("Failed to serialize config: {err}"))?;
-    std::fs::write(path, json)
-        .map_err(|err| format!("Failed to save config file ({}): {err}", path.display()))
+    // Write to a temp file in the same directory and rename it over the
+    // target, so a crash mid-write cannot leave a truncated config.
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, json).map_err(|err| {
+        format!(
+            "Failed to save config file ({}): {err}",
+            tmp_path.display()
+        )
+    })?;
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        format!("Failed to save config file ({}): {err}", path.display())
+    })
 }

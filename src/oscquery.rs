@@ -1,12 +1,14 @@
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
+
+use crate::logger::Logger;
 
 const APP_NAME: &str = "VRC Tool Switcher";
 const MAX_REQUEST_BYTES: usize = 8192;
@@ -66,9 +68,26 @@ pub type SharedDiscoveryState = Arc<DiscoveryState>;
 pub struct OscQueryService {
     daemon: Option<ServiceDaemon>,
     fullnames: Vec<String>,
-    http_stop: Arc<AtomicBool>,
-    http_handle: Option<JoinHandle<()>>,
+    http: Option<HttpServer>,
     http_port: u16,
+}
+
+struct HttpServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HttpServer {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // The server thread blocks in accept; a throwaway connection to
+        // itself wakes it so it can see the stop flag.
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl OscQueryService {
@@ -175,42 +194,48 @@ fn start_http_server(
     udp_port: u16,
     ip: Ipv4Addr,
     state: SharedDiscoveryState,
-) -> Result<(u16, Arc<AtomicBool>, JoinHandle<()>), String> {
+    logger: Logger,
+) -> Result<HttpServer, String> {
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
         .map_err(|err| format!("Failed to start OSCQuery HTTP server: {err}"))?;
     let http_port = listener
         .local_addr()
         .map_err(|err| format!("Failed to read OSCQuery HTTP port: {err}"))?
         .port();
-    listener
-        .set_nonblocking(true)
-        .map_err(|err| format!("Failed to configure OSCQuery HTTP server: {err}"))?;
 
-    let http_stop = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&http_stop);
-    let http_handle = thread::Builder::new()
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handle = thread::Builder::new()
         .name("oscquery-http".to_string())
         .spawn(move || {
-            http_loop(listener, stop_flag, state, udp_port, ip);
+            http_loop(listener, stop_flag, state, udp_port, ip, logger);
         })
         .map_err(|err| format!("Failed to spawn OSCQuery HTTP thread: {err}"))?;
 
-    Ok((http_port, http_stop, http_handle))
+    Ok(HttpServer {
+        port: http_port,
+        stop,
+        handle: Some(handle),
+    })
 }
 
 impl OscQueryService {
-    pub fn start(udp_port: u16, state: SharedDiscoveryState) -> Result<Self, String> {
+    pub fn start(
+        udp_port: u16,
+        state: SharedDiscoveryState,
+        logger: Logger,
+    ) -> Result<Self, String> {
         let ip = advertised_ipv4();
 
         // HTTP server for the OSCQuery tree.
-        let (http_port, http_stop, http_handle) = start_http_server(udp_port, ip, state)?;
+        let mut http = start_http_server(udp_port, ip, state, logger)?;
+        let http_port = http.port;
 
         // mDNS advertisement for both services, with one shared instance name.
         let daemon = match ServiceDaemon::new() {
             Ok(d) => d,
             Err(err) => {
-                http_stop.store(true, Ordering::SeqCst);
-                let _ = http_handle.join();
+                http.stop_and_join();
                 return Err(format!("Failed to start mDNS daemon: {err}"));
             }
         };
@@ -236,8 +261,7 @@ impl OscQueryService {
                         let _ = daemon.unregister(name);
                     }
                     let _ = daemon.shutdown();
-                    http_stop.store(true, Ordering::SeqCst);
-                    let _ = http_handle.join();
+                    http.stop_and_join();
                     return Err(format!("Failed to build mDNS service info: {err}"));
                 }
             };
@@ -247,8 +271,7 @@ impl OscQueryService {
                     let _ = daemon.unregister(name);
                 }
                 let _ = daemon.shutdown();
-                http_stop.store(true, Ordering::SeqCst);
-                let _ = http_handle.join();
+                http.stop_and_join();
                 return Err(format!("Failed to register mDNS service: {err}"));
             }
             fullnames.push(fullname);
@@ -257,8 +280,7 @@ impl OscQueryService {
         Ok(Self {
             daemon: Some(daemon),
             fullnames,
-            http_stop,
-            http_handle: Some(http_handle),
+            http: Some(http),
             http_port,
         })
     }
@@ -266,9 +288,8 @@ impl OscQueryService {
 
 impl Drop for OscQueryService {
     fn drop(&mut self) {
-        self.http_stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.http_handle.take() {
-            let _ = handle.join();
+        if let Some(mut http) = self.http.take() {
+            http.stop_and_join();
         }
         if let Some(daemon) = self.daemon.take() {
             for name in &self.fullnames {
@@ -285,17 +306,29 @@ fn http_loop(
     state: SharedDiscoveryState,
     udp_port: u16,
     ip: Ipv4Addr,
+    logger: Logger,
 ) {
+    let mut last_err_log: Option<Instant> = None;
     while !stop_flag.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // A connection that arrives after the stop flag is set is
+                // the wake-up connection from stop_and_join.
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 handle_http_connection(stream, &state, udp_port, ip);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(20));
+            Err(err) => {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                if last_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                    last_err_log = Some(Instant::now());
+                    logger.push(format!("OSCQuery HTTP accept error: {err}"));
+                }
+                // Avoid a tight loop if the error persists.
+                thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -404,9 +437,14 @@ mod tests {
         // Exercises the HTTP layer only; mDNS registration is covered by
         // real-machine checks (this test environment blocks multicast).
         let state: SharedDiscoveryState = Arc::new(DiscoveryState::new());
-        let (port, stop_flag, handle) =
-            start_http_server(49_555, Ipv4Addr::LOCALHOST, Arc::clone(&state))
-                .expect("start http server");
+        let mut server = start_http_server(
+            49_555,
+            Ipv4Addr::LOCALHOST,
+            Arc::clone(&state),
+            Logger::new(),
+        )
+        .expect("start http server");
+        let port = server.port;
         assert!(port > 0);
         assert_eq!(state.stage(), DiscoveryStage::WaitingForQuery);
 
@@ -429,8 +467,7 @@ mod tests {
         state.set_receiving();
         assert_eq!(state.stage(), DiscoveryStage::Receiving);
 
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = handle.join();
+        server.stop_and_join();
     }
 }
 

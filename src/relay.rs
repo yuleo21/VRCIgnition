@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tokio::net::UdpSocket;
-use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
 
 use crate::logger::Logger;
 use crate::oscquery::{
@@ -85,11 +83,10 @@ struct RunningRelay {
     is_active: Arc<AtomicBool>,
     discovery: Option<SharedDiscoveryState>,
     oscquery: Option<OscQueryService>,
-    _handle: JoinHandle<()>,
+    _handle: std::thread::JoinHandle<()>,
 }
 
 pub struct RelayController {
-    runtime: Runtime,
     targets_tx: watch::Sender<Vec<RelayTarget>>,
     stats: RelayStats,
     logger: Logger,
@@ -99,10 +96,8 @@ pub struct RelayController {
 
 impl RelayController {
     pub fn new(logger: Logger, repaint_ctx: Option<egui::Context>) -> Self {
-        let runtime = Runtime::new().expect("Failed to initialize tokio runtime");
         let (targets_tx, _) = watch::channel(Vec::new());
         Self {
-            runtime,
             targets_tx,
             stats: RelayStats::default(),
             logger,
@@ -151,7 +146,7 @@ impl RelayController {
         }
 
         let bind_addr = SocketAddr::from(([0, 0, 0, 0], listen_port));
-        let recv_socket = match self.runtime.block_on(UdpSocket::bind(bind_addr)) {
+        let recv_socket = match std::net::UdpSocket::bind(bind_addr) {
             Ok(socket) => socket,
             Err(err) => {
                 if err.kind() == ErrorKind::AddrInUse {
@@ -198,9 +193,7 @@ impl RelayController {
         }
 
         let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
-        let recv_socket = self
-            .runtime
-            .block_on(UdpSocket::bind(bind_addr))
+        let recv_socket = std::net::UdpSocket::bind(bind_addr)
             .map_err(|err| format!("Failed to bind fallback UDP port: {err}"))?;
         let ephemeral_port = recv_socket
             .local_addr()
@@ -208,7 +201,8 @@ impl RelayController {
             .port();
 
         let discovery: SharedDiscoveryState = Arc::new(DiscoveryState::new());
-        let oscquery = OscQueryService::start(ephemeral_port, Arc::clone(&discovery))?;
+        let oscquery =
+            OscQueryService::start(ephemeral_port, Arc::clone(&discovery), self.logger.clone())?;
         let http_port = oscquery.http_port();
         let advertised_ip = advertised_ipv4();
 
@@ -230,26 +224,22 @@ impl RelayController {
 
     fn spawn_relay(
         &mut self,
-        recv_socket: UdpSocket,
+        recv_socket: std::net::UdpSocket,
         effective_port: u16,
         mode: RelayMode,
         discovery: Option<SharedDiscoveryState>,
         oscquery: Option<OscQueryService>,
         blocked: Option<(u16, std::net::Ipv4Addr)>,
     ) -> Result<(), String> {
-        let send_v4 = self
-            .runtime
-            .block_on(UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))))
-            .map_err(|err| {
+        let send_v4 = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(
+            |err| {
                 let msg = format!("Failed to initialize send socket: {err}");
                 self.logger.push(&msg);
                 msg
-            })?;
+            },
+        )?;
 
-        let send_v6 = self
-            .runtime
-            .block_on(UdpSocket::bind("[::]:0"))
-            .ok();
+        let send_v6 = std::net::UdpSocket::bind("[::]:0").ok();
 
         let (stop_tx, stop_rx) = oneshot::channel();
         let targets_rx = self.targets_tx.subscribe();
@@ -260,22 +250,56 @@ impl RelayController {
         let repaint_ctx = self.repaint_ctx.clone();
         let loop_discovery = discovery.clone();
 
-        let handle = self.runtime.spawn(async move {
-            relay_loop(
-                recv_socket,
-                send_v4,
-                send_v6,
-                targets_rx,
-                stop_rx,
-                stats,
-                logger,
-                repaint_ctx,
-                loop_discovery,
-                blocked,
-            )
-            .await;
-            active_flag.store(false, Ordering::SeqCst);
-        });
+        // The relay is a single task, so it runs on a current-thread
+        // runtime owned by a dedicated thread.
+        let handle = std::thread::Builder::new()
+            .name("osc-relay".to_string())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        logger.push(format!("Failed to initialize relay runtime: {err}"));
+                        active_flag.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    let converted = UdpSocket::from_std(recv_socket).and_then(|recv| {
+                        UdpSocket::from_std(send_v4).map(|send| (recv, send))
+                    });
+                    match converted {
+                        Ok((recv_socket, send_v4)) => {
+                            let send_v6 =
+                                send_v6.and_then(|socket| UdpSocket::from_std(socket).ok());
+                            relay_loop(
+                                recv_socket,
+                                send_v4,
+                                send_v6,
+                                targets_rx,
+                                stop_rx,
+                                stats,
+                                logger.clone(),
+                                repaint_ctx,
+                                loop_discovery,
+                                blocked,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            logger.push(format!("Failed to initialize relay sockets: {err}"));
+                        }
+                    }
+                    active_flag.store(false, Ordering::SeqCst);
+                });
+            })
+            .map_err(|err| {
+                let msg = format!("Failed to spawn relay thread: {err}");
+                self.logger.push(&msg);
+                msg
+            })?;
 
         self.running = Some(RunningRelay {
             listen_port: effective_port,
@@ -368,6 +392,23 @@ fn is_local_host(host: &str, local_ip: std::net::Ipv4Addr) -> bool {
     }
 }
 
+/// True (at most once per 5 seconds per destination) when an error for
+/// this destination may be logged again.
+fn err_log_due(
+    last_err_log: &mut HashMap<(String, String, u16), Instant>,
+    target: &RelayTarget,
+) -> bool {
+    let key = (target.name.clone(), target.host.clone(), target.port);
+    let now = Instant::now();
+    match last_err_log.get(&key) {
+        Some(&last) if now.duration_since(last) < Duration::from_secs(5) => false,
+        _ => {
+            last_err_log.insert(key, now);
+            true
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn relay_loop(
     recv_socket: UdpSocket,
@@ -384,7 +425,8 @@ async fn relay_loop(
     let mut buf = vec![0u8; 65_535];
     let mut cached_targets = targets_rx.borrow_and_update().clone();
     let mut last_repaint = Instant::now() - Duration::from_secs(1);
-    let mut last_send_err_log = Instant::now() - Duration::from_secs(10);
+    // Send/resolve error log throttle, per destination.
+    let mut last_err_log: HashMap<(String, String, u16), Instant> = HashMap::new();
     let mut warned_blocked: HashSet<String> = HashSet::new();
     let mut receiving_marked = false;
 
@@ -408,7 +450,7 @@ async fn relay_loop(
                         }
 
                         let packet = &buf[..len];
-                        for target in &cached_targets {
+                        for target in &mut cached_targets {
                             if !target.enabled || target.port == 0 || target.host.is_empty() {
                                 continue;
                             }
@@ -427,6 +469,31 @@ async fn relay_loop(
                                 }
                             }
 
+                            // Host names are resolved once and cached on the
+                            // target; the address is dropped (and resolved
+                            // again on the next packet) only after a send
+                            // error, throttled below.
+                            if target.resolved_ip.is_none() {
+                                match tokio::net::lookup_host((target.host.as_str(), target.port))
+                                    .await
+                                {
+                                    Ok(mut addrs) => {
+                                        if let Some(addr) = addrs.next() {
+                                            target.resolved_ip = Some(addr);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if err_log_due(&mut last_err_log, target) {
+                                            logger.push(format!(
+                                                "[{}] Failed to resolve ({}:{}): {err}",
+                                                target.name, target.host, target.port
+                                            ));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+
                             let send_res = match target.resolved_ip {
                                 Some(SocketAddr::V4(addr)) => send_v4.send_to(packet, addr).await,
                                 Some(SocketAddr::V6(addr)) => {
@@ -439,11 +506,7 @@ async fn relay_loop(
                                         ))
                                     }
                                 }
-                                None => {
-                                    send_v4
-                                        .send_to(packet, (target.host.as_str(), target.port))
-                                        .await
-                                }
+                                None => continue,
                             };
 
                             match send_res {
@@ -451,8 +514,8 @@ async fn relay_loop(
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(err) => {
-                                    if last_send_err_log.elapsed() >= Duration::from_secs(5) {
-                                        last_send_err_log = Instant::now();
+                                    if err_log_due(&mut last_err_log, target) {
+                                        target.resolved_ip = None;
                                         logger.push(format!(
                                             "[{}] Send failed ({}:{}): {err}",
                                             target.name, target.host, target.port
