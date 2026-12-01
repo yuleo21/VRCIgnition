@@ -403,6 +403,12 @@ impl Drop for RelayController {
                 let _ = tx.send(());
             }
         }
+        // The taken `running` drops at the end of the block above, and
+        // that is the rest of the teardown: the OSCQuery service
+        // unregisters (mDNS goodbye, HTTP stop) as its field drops. The
+        // worker handle is detached on purpose — unlike stop(), Drop
+        // must not block on a join; the worker exits on the stop signal
+        // just sent, and on process exit the OS closes its sockets.
     }
 }
 

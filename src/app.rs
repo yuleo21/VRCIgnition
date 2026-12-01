@@ -5,25 +5,29 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::app_state::{
+    effective_folder, move_destination, move_destination_to_folder, restore_deleted,
+    selected_entry_ids, start_on_launch_ids,
+};
 use crate::config::{self, AppConfig, DestinationConfig, TriggerAction};
 use crate::launcher::Launcher;
 use crate::logger::Logger;
 use crate::platform;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::tray::TrayIcon;
-use crate::watcher::HmdWatcher;
+use crate::watcher::{HmdStatus, HmdWatcher};
 
-struct DestinationEntry {
-    id: u64,
-    config: DestinationConfig,
+pub(crate) struct DestinationEntry {
+    pub(crate) id: u64,
+    pub(crate) config: DestinationConfig,
     port_text: String,
     working_dir_text: String,
     // Runtime state for bulk start/stop. Never saved to config.json.
-    selected: bool,
+    pub(crate) selected: bool,
 }
 
 impl DestinationEntry {
-    fn from_config(id: u64, config: DestinationConfig) -> Self {
+    pub(crate) fn from_config(id: u64, config: DestinationConfig) -> Self {
         let port_text = config.port.to_string();
         let working_dir_text = config.working_dir.clone().unwrap_or_default();
         Self {
@@ -84,6 +88,9 @@ pub struct OscRelayApp {
     // Runtime state only. Never saved to config.json.
     deleted_snapshot: Option<(DestinationConfig, usize)>,
     launch_actions_pending: bool,
+    // Start-on-launch apps still waiting to be started. Drained one per
+    // frame so a slow launch cannot stall the UI for the rest of them.
+    pending_launch_ids: std::collections::VecDeque<u64>,
 }
 
 enum PendingFolderAction {
@@ -173,6 +180,7 @@ impl OscRelayApp {
             save_deadline: None,
             deleted_snapshot: None,
             launch_actions_pending: true,
+            pending_launch_ids: std::collections::VecDeque::new(),
         };
 
         if app.destinations.is_empty() {
@@ -191,19 +199,28 @@ impl OscRelayApp {
         app
     }
 
-    /// Starts every app flagged "Start on launch" that is not already
-    /// running. Each outcome is logged by the launcher.
-    fn start_apps_on_launch(&mut self) {
-        for id in start_on_launch_ids(&self.destinations) {
-            if self.launcher.is_running(id) {
-                continue;
+    /// Queues every app flagged "Start on launch", in list order. The
+    /// queue drains one app per frame in update(), so a slow launch
+    /// (shell association especially) cannot stall the UI for the
+    /// remaining apps.
+    fn queue_launch_apps(&mut self) {
+        self.pending_launch_ids = start_on_launch_ids(&self.destinations).into();
+    }
+
+    /// Starts the next queued start-on-launch app that is not already
+    /// running. Each outcome is logged by the launcher. Returns true
+    /// while more apps are still queued.
+    fn start_next_launch_app(&mut self) -> bool {
+        let Some(id) = self.pending_launch_ids.pop_front() else {
+            return false;
+        };
+        if !self.launcher.is_running(id) {
+            if let Some(entry) = self.destinations.iter().find(|d| d.id == id) {
+                self.launcher
+                    .start(entry.id, &entry.config, self.listen_port, &self.logger);
             }
-            let Some(entry) = self.destinations.iter().find(|d| d.id == id) else {
-                continue;
-            };
-            self.launcher
-                .start(entry.id, &entry.config, self.listen_port, &self.logger);
         }
+        !self.pending_launch_ids.is_empty()
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -292,19 +309,6 @@ impl OscRelayApp {
             self.folders = cfg.folders;
         }
         ok
-    }
-
-    /// The folder a destination is displayed under. A stored name that is
-    /// not in the folder list counts as ungrouped.
-    fn effective_folder(&self, cfg: &DestinationConfig) -> Option<&str> {
-        if cfg.folder.is_empty() {
-            None
-        } else {
-            self.folders
-                .iter()
-                .find(|f| *f == &cfg.folder)
-                .map(String::as_str)
-        }
     }
 
     fn destination_points_at_listen_port(
@@ -617,102 +621,11 @@ impl OscRelayApp {
             self.apply_trigger_action(id, action, Some(label));
         }
     }
-}
 
-impl eframe::App for OscRelayApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // With minimize-to-tray on, a window close hides the window
-        // instead of exiting. A close the tray menu asked for (Exit)
-        // sets allow_exit first, so it goes through as a real exit.
-        // Without a tray icon there would be no way back, so the close
-        // only hides when the icon exists.
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.minimize_to_tray
-            && self.tray.is_some()
-            && !self.allow_exit.load(Ordering::SeqCst)
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-
-        // Launch actions (relay auto-start, start-on-launch apps) run
-        // on the first frame, not in new(): starting apps can be slow
-        // (shell association launches especially), and the window
-        // should paint first. The relay still starts before the apps,
-        // so it is already listening when apps that read the OSC ports
-        // from their arguments start.
-        if self.launch_actions_pending {
-            self.launch_actions_pending = false;
-            if self.auto_start_relay {
-                self.start_relay_on_launch();
-            }
-            self.start_apps_on_launch();
-        }
-
-        self.launcher.poll_exits(&self.logger);
-
-        // Debounced config save: write once changes settle, and schedule
-        // a frame so the write happens even when nothing else repaints.
-        if let Some(deadline) = self.save_deadline {
-            if Instant::now() >= deadline {
-                self.flush_config_save();
-            } else {
-                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
-            }
-        }
-
-        let hmd_status = self.watcher.status();
-
-        self.handle_trigger_transition(
-            self.last_hmd_connected,
-            hmd_status.hmd_connected,
-            "HMD connect",
-            "HMD disconnect",
-            |c| c.on_hmd_connect,
-            |c| c.on_hmd_disconnect,
-        );
-        self.last_hmd_connected = hmd_status.hmd_connected;
-
-        self.handle_trigger_transition(
-            self.last_steamvr_running,
-            hmd_status.steamvr_running,
-            "SteamVR start",
-            "SteamVR stop",
-            |c| c.on_steamvr_start,
-            |c| c.on_steamvr_stop,
-        );
-        self.last_steamvr_running = hmd_status.steamvr_running;
-
+    fn show_top_panel(&mut self, ctx: &egui::Context, hmd_status: HmdStatus) {
         let is_relay_running = self.relay.is_running();
         let relay_mode = self.relay.mode();
         let discovery_stage = self.relay.discovery_stage();
-
-        // The relay needs no timer: incoming packets and discovery
-        // stage changes request repaints themselves, and the conflict
-        // banner is static. Running apps are the one state that only
-        // this frame loop can observe (process exits), so poll for
-        // those at a slow rate.
-        if self.launcher.has_running() {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
-
-        let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let pointer_pos = ctx.input(|i| {
-            i.pointer
-                .interact_pos()
-                .or_else(|| i.pointer.hover_pos())
-                .or_else(|| i.pointer.latest_pos())
-        });
-        let hovered_row_id = if is_hovering_files {
-            pointer_pos.and_then(|pos| {
-                self.last_row_rects
-                    .iter()
-                    .find(|(_, rect)| rect.contains(pos))
-                    .map(|(id, _)| *id)
-            })
-        } else {
-            None
-        };
 
         egui::TopBottomPanel::top("top_controls").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -721,6 +634,9 @@ impl eframe::App for OscRelayApp {
                 let port_resp = ui.add_enabled(
                     !is_relay_running,
                     egui::TextEdit::singleline(&mut self.listen_port_text).desired_width(64.0),
+                );
+                let port_resp = port_resp.on_hover_text(
+                    "VRChat sends OSC to this port (default 9001). The relay listens here and forwards packets to the apps below. VRChat itself receives OSC on port 9000",
                 );
                 if port_resp.changed() {
                     if let Ok(p) = self.listen_port_text.trim().parse::<u16>() {
@@ -935,7 +851,9 @@ impl eframe::App for OscRelayApp {
             }
             ui.add_space(4.0);
         });
+    }
 
+    fn show_log_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("log_panel")
             .resizable(true)
             .default_height(160.0)
@@ -964,6 +882,107 @@ impl eframe::App for OscRelayApp {
                         });
                 });
             });
+    }
+}
+
+impl eframe::App for OscRelayApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // With minimize-to-tray on, a window close hides the window
+        // instead of exiting. A close the tray menu asked for (Exit)
+        // sets allow_exit first, so it goes through as a real exit.
+        // Without a tray icon there would be no way back, so the close
+        // only hides when the icon exists.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.minimize_to_tray
+            && self.tray.is_some()
+            && !self.allow_exit.load(Ordering::SeqCst)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Launch actions (relay auto-start, start-on-launch apps) run
+        // from the first frame on, not in new(): starting apps can be
+        // slow (shell association launches especially), and the window
+        // should paint first. The apps start one per frame, after the
+        // relay, so it is already listening when apps that read the OSC
+        // ports from their arguments start.
+        if self.launch_actions_pending {
+            self.launch_actions_pending = false;
+            if self.auto_start_relay {
+                self.start_relay_on_launch();
+            }
+            self.queue_launch_apps();
+        }
+        if self.start_next_launch_app() {
+            ctx.request_repaint();
+        }
+
+        self.launcher.poll_exits(&self.logger);
+
+        // Debounced config save: write once changes settle, and schedule
+        // a frame so the write happens even when nothing else repaints.
+        if let Some(deadline) = self.save_deadline {
+            if Instant::now() >= deadline {
+                self.flush_config_save();
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+
+        let hmd_status = self.watcher.status();
+
+        self.handle_trigger_transition(
+            self.last_hmd_connected,
+            hmd_status.hmd_connected,
+            "HMD connect",
+            "HMD disconnect",
+            |c| c.on_hmd_connect,
+            |c| c.on_hmd_disconnect,
+        );
+        self.last_hmd_connected = hmd_status.hmd_connected;
+
+        self.handle_trigger_transition(
+            self.last_steamvr_running,
+            hmd_status.steamvr_running,
+            "SteamVR start",
+            "SteamVR stop",
+            |c| c.on_steamvr_start,
+            |c| c.on_steamvr_stop,
+        );
+        self.last_steamvr_running = hmd_status.steamvr_running;
+
+
+        // The relay needs no timer: incoming packets and discovery
+        // stage changes request repaints themselves, and the conflict
+        // banner is static. Running apps are the one state that only
+        // this frame loop can observe (process exits), so poll for
+        // those at a slow rate.
+        if self.launcher.has_running() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let pointer_pos = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.hover_pos())
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let hovered_row_id = if is_hovering_files {
+            pointer_pos.and_then(|pos| {
+                self.last_row_rects
+                    .iter()
+                    .find(|(_, rect)| rect.contains(pos))
+                    .map(|(id, _)| *id)
+            })
+        } else {
+            None
+        };
+
+        self.show_top_panel(ctx, hmd_status);
+
+        self.show_log_panel(ctx);
 
         let mut config_dirty = false;
         let mut remove_idx: Option<usize> = None;
@@ -1069,7 +1088,7 @@ impl eframe::App for OscRelayApp {
                                     .iter()
                                     .enumerate()
                                     .filter(|(_, d)| {
-                                        self.effective_folder(&d.config)
+                                        effective_folder(&self.folders, &d.config)
                                             == Some(folder.as_str())
                                     })
                                     .map(|(i, _)| i)
@@ -1080,7 +1099,7 @@ impl eframe::App for OscRelayApp {
                                 .destinations
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, d)| self.effective_folder(&d.config).is_none())
+                                .filter(|(_, d)| effective_folder(&self.folders, &d.config).is_none())
                                 .map(|(i, _)| i)
                                 .collect();
                             if !ungrouped.is_empty() {
@@ -1492,6 +1511,9 @@ fn show_destination(
                 use_osc,
                 egui::TextEdit::singleline(&mut entry.port_text).desired_width(56.0),
             );
+            let port_resp = port_resp.on_hover_text(
+                "The port this app receives OSC on. The relay sends forwarded packets here — this is the app's own port, not a VRChat port (VRChat sends to the listen port above and receives on 9000)",
+            );
             if port_resp.changed() {
                 if let Ok(p) = entry.port_text.trim().parse::<u16>() {
                     if p > 0 {
@@ -1792,106 +1814,9 @@ fn section_drop(ui: &egui::Ui, rect: egui::Rect, pointer_pos: Option<egui::Pos2>
     }
 }
 
-/// Moves a destination to the target folder (None = Ungrouped). A stored
-/// or target name that is not in the folder list counts as ungrouped.
-/// Returns true when the destination's folder actually changed.
-fn move_destination_to_folder(
-    destinations: &mut [DestinationEntry],
-    folders: &[String],
-    id: u64,
-    target: Option<&str>,
-) -> bool {
-    let normalized = |name: &str| -> Option<String> {
-        if name.is_empty() {
-            None
-        } else {
-            folders
-                .iter()
-                .find(|f| f.as_str() == name)
-                .map(|f| f.to_string())
-        }
-    };
-    let target = target.and_then(normalized);
-    let Some(entry) = destinations.iter_mut().find(|d| d.id == id) else {
-        return false;
-    };
-    if normalized(&entry.config.folder) == target {
-        return false;
-    }
-    entry.config.folder = target.unwrap_or_default();
-    true
-}
-
-/// Swaps a destination with the neighbor `delta` positions away in the
-/// list. Returns false at the ends of the list or for an unknown id.
-fn move_destination(destinations: &mut [DestinationEntry], id: u64, delta: i32) -> bool {
-    let Some(idx) = destinations.iter().position(|d| d.id == id) else {
-        return false;
-    };
-    let target = idx as i64 + i64::from(delta);
-    if target < 0 || target as usize >= destinations.len() {
-        return false;
-    }
-    destinations.swap(idx, target as usize);
-    true
-}
-
-/// The index a deleted entry is restored at: its original position, or
-/// the end of the list when the list has shrunk since the delete.
-fn restore_index(original: usize, len: usize) -> usize {
-    original.min(len)
-}
-
-/// Re-inserts a deleted destination at its original index (clamped to
-/// the current list length) under a fresh id.
-fn restore_deleted(
-    destinations: &mut Vec<DestinationEntry>,
-    cfg: DestinationConfig,
-    index: usize,
-    id: u64,
-) {
-    let at = restore_index(index, destinations.len());
-    destinations.insert(at, DestinationEntry::from_config(id, cfg));
-}
-
-fn selected_entry_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
-    destinations
-        .iter()
-        .filter(|d| d.selected)
-        .map(|d| d.id)
-        .collect()
-}
-
-/// Ids of the apps flagged "Start on launch", in list order.
-fn start_on_launch_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
-    destinations
-        .iter()
-        .filter(|d| d.config.start_on_launch)
-        .map(|d| d.id)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn selected_entry_ids_returns_only_selected_in_order() {
-        let mut entries: Vec<DestinationEntry> = (1..=4)
-            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
-            .collect();
-        entries[1].selected = true;
-        entries[3].selected = true;
-        assert_eq!(selected_entry_ids(&entries), vec![2, 4]);
-    }
-
-    #[test]
-    fn selected_entry_ids_empty_when_nothing_selected() {
-        let entries: Vec<DestinationEntry> = (1..=2)
-            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
-            .collect();
-        assert!(selected_entry_ids(&entries).is_empty());
-    }
 
     #[test]
     fn app_name_from_path_uses_file_stem() {
@@ -1917,118 +1842,6 @@ mod tests {
         assert_eq!(cfg.exe_path, "C:/tools/My Tool.exe");
         assert_eq!(cfg.port, 9007);
         assert!(!cfg.use_osc);
-    }
-
-    #[test]
-    fn move_destination_to_folder_moves_and_ungroups() {
-        let folders = vec!["Streaming".to_string(), "Avatars".to_string()];
-        let mut entries: Vec<DestinationEntry> = (1..=2)
-            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
-            .collect();
-
-        assert!(move_destination_to_folder(
-            &mut entries,
-            &folders,
-            1,
-            Some("Streaming")
-        ));
-        assert_eq!(entries[0].config.folder, "Streaming");
-        assert_eq!(entries[1].config.folder, "");
-
-        assert!(move_destination_to_folder(&mut entries, &folders, 1, None));
-        assert_eq!(entries[0].config.folder, "");
-    }
-
-    #[test]
-    fn move_destination_to_current_folder_is_noop() {
-        let folders = vec!["Streaming".to_string()];
-        let mut cfg = DestinationConfig::default();
-        cfg.folder = "Streaming".to_string();
-        let mut entries = vec![DestinationEntry::from_config(1, cfg)];
-        assert!(!move_destination_to_folder(
-            &mut entries,
-            &folders,
-            1,
-            Some("Streaming")
-        ));
-        assert_eq!(entries[0].config.folder, "Streaming");
-
-        // Ungrouped onto Ungrouped is also a no-op, as is an unknown id.
-        let mut entries: Vec<DestinationEntry> =
-            vec![DestinationEntry::from_config(2, DestinationConfig::default())];
-        assert!(!move_destination_to_folder(&mut entries, &folders, 2, None));
-        assert!(!move_destination_to_folder(
-            &mut entries,
-            &folders,
-            99,
-            Some("Streaming")
-        ));
-    }
-
-    #[test]
-    fn move_destination_swaps_with_neighbor() {
-        let mut entries: Vec<DestinationEntry> = (1..=3)
-            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
-            .collect();
-        let ids = |entries: &[DestinationEntry]| {
-            entries.iter().map(|e| e.id).collect::<Vec<u64>>()
-        };
-
-        assert!(move_destination(&mut entries, 2, -1));
-        assert_eq!(ids(&entries), vec![2, 1, 3]);
-
-        assert!(move_destination(&mut entries, 2, 1));
-        assert_eq!(ids(&entries), vec![1, 2, 3]);
-
-        assert!(move_destination(&mut entries, 2, 1));
-        assert_eq!(ids(&entries), vec![1, 3, 2]);
-    }
-
-    #[test]
-    fn move_destination_at_ends_is_noop() {
-        let mut entries: Vec<DestinationEntry> = (1..=3)
-            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
-            .collect();
-        assert!(!move_destination(&mut entries, 1, -1));
-        assert!(!move_destination(&mut entries, 3, 1));
-        assert!(!move_destination(&mut entries, 99, 1));
-        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn restore_index_clamps_to_list_length() {
-        assert_eq!(restore_index(0, 3), 0);
-        assert_eq!(restore_index(2, 3), 2);
-        assert_eq!(restore_index(3, 3), 3);
-        assert_eq!(restore_index(5, 3), 3);
-        assert_eq!(restore_index(1, 0), 0);
-    }
-
-    #[test]
-    fn restore_deleted_reinserts_at_original_index_with_settings() {
-        let mut entries: Vec<DestinationEntry> = (1..=3)
-            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
-            .collect();
-        let removed = entries.remove(1);
-        let mut cfg = removed.config.clone();
-        cfg.name = "Restored".to_string();
-        cfg.folder = "Streaming".to_string();
-
-        restore_deleted(&mut entries, cfg, 1, 42);
-        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec![1, 42, 3]);
-        assert_eq!(entries[1].config.name, "Restored");
-        assert_eq!(entries[1].config.folder, "Streaming");
-    }
-
-    #[test]
-    fn restore_deleted_appends_when_list_shrank() {
-        let mut entries: Vec<DestinationEntry> =
-            vec![DestinationEntry::from_config(1, DestinationConfig::default())];
-        restore_deleted(&mut entries, DestinationConfig::default(), 7, 42);
-        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec![1, 42]);
     }
 
     #[test]
@@ -2060,17 +1873,6 @@ mod tests {
             automation_summary(&cfg),
             "Start on launch, HMD connect Start, SteamVR stop Start"
         );
-    }
-
-    #[test]
-    fn start_on_launch_ids_returns_flagged_in_order() {
-        let mut entries: Vec<DestinationEntry> = (1..=4)
-            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
-            .collect();
-        assert!(start_on_launch_ids(&entries).is_empty());
-        entries[2].config.start_on_launch = true;
-        entries[0].config.start_on_launch = true;
-        assert_eq!(start_on_launch_ids(&entries), vec![1, 3]);
     }
 }
 

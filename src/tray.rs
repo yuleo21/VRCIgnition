@@ -86,6 +86,18 @@ impl TrayIcon {
     }
 }
 
+/// The registered "TaskbarCreated" message id, set by the tray thread
+/// before its window exists. The shell broadcasts it to every window
+/// when Explorer (re)starts, which is when the icon must be re-added.
+#[cfg(windows)]
+static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The tray icon handle (HICON as usize), set by the tray thread once
+/// the icon is created. The window proc needs it to re-register the
+/// icon after an Explorer restart; the thread keeps owning the handle
+/// and destroys it when it ends.
+#[cfg(windows)]
+static TRAY_ICON_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(windows)]
 const TRAY_CALLBACK: u32 = 0x8000 + 1; // WM_APP + 1
 #[cfg(windows)]
@@ -108,6 +120,19 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
 
     extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         tray_wnd_proc(hwnd, msg, wparam, lparam)
+    }
+
+    // Register the shell's TaskbarCreated broadcast once, before the
+    // window exists, so no early broadcast is missed.
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+
+        let name: Vec<u16> = "TaskbarCreated"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let id = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+        TASKBAR_CREATED_MSG.store(id, std::sync::atomic::Ordering::SeqCst);
     }
 
     let class_name: Vec<u16> = "VRCToolSwitcherTrayWindow"
@@ -164,6 +189,7 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     // The icon is created once, stays alive while it is registered
     // with the shell, and is destroyed when the thread ends.
     let icon = create_app_icon();
+    TRAY_ICON_HANDLE.store(icon as usize, std::sync::atomic::Ordering::SeqCst);
     if !add_tray_icon(hwnd, icon) {
         let _ = ready.send(0);
         unsafe {
@@ -212,6 +238,19 @@ fn tray_wnd_proc(
 
     let shared_ptr =
         unsafe { GetWindowLongPtrW(hwnd, -21 /* GWLP_USERDATA */) } as *mut TrayShared;
+
+    // When Explorer restarts, the notification area loses the icon and
+    // the shell broadcasts TaskbarCreated to every window. Re-register
+    // with the same icon handle the thread created at startup.
+    let taskbar_created = TASKBAR_CREATED_MSG.load(std::sync::atomic::Ordering::SeqCst);
+    if taskbar_created != 0 && msg == taskbar_created {
+        let icon = TRAY_ICON_HANDLE.load(std::sync::atomic::Ordering::SeqCst)
+            as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+        if !icon.is_null() {
+            add_tray_icon(hwnd, icon);
+        }
+        return 0;
+    }
 
     match msg {
         m if m == TRAY_CALLBACK => {
