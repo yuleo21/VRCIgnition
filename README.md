@@ -46,10 +46,11 @@ The relay listens on UDP port 9001 by default, the port VRChat sends OSC to. If 
 
 ## Install
 
-Two forms, built from the same exe:
+Three forms, built from the same exe:
 
 - **Standalone**: the single exe, run from any folder. Nothing is installed; settings are saved to config.json in the same folder as the exe.
-- **Install script**: download VRCIgnition.exe, Install-VRCIgnition.ps1 and Uninstall-VRCIgnition.ps1 into one folder and run `powershell -ExecutionPolicy Bypass -File .\Install-VRCIgnition.ps1`. It installs per-user (no administrator rights) into %LOCALAPPDATA%\Programs\VRC Ignition, adds a Start Menu shortcut, and registers the app in Apps & Features with Uninstall-VRCIgnition.ps1 (copied into the install folder) as the uninstaller. config.json lives next to the exe in this mode too, so behavior is the same, and running the script again keeps an existing config.json. Uninstalling asks before deleting the install folder, because config.json is inside it.
+- **Installer** (VRCIgnition-Setup): installs per-user (no administrator rights) into %LOCALAPPDATA%\Programs\VRC Ignition, adds a Start Menu shortcut (a desktop shortcut is optional), and registers an uninstaller in Apps & Features. config.json lives next to the exe in this mode too, so behavior is the same. Running the installer when the app is already installed offers Repair (reinstalls the program files; settings are preserved) or Uninstall. Uninstalling removes the program files and asks whether to remove the settings as well (default: keep them).
+- **Install script** (for builds from source): with VRCIgnition.exe next to it, or from the repository root after a build, run `powershell -ExecutionPolicy Bypass -File .\Install-VRCIgnition.ps1`. It copies the exe into %LOCALAPPDATA%\Programs\VRC Ignition, adds the Start Menu shortcut, and registers the app in Apps & Features with Uninstall-VRCIgnition.ps1 as the uninstaller. Existing config.json in the install folder is kept.
 
 ## Build
 
@@ -57,7 +58,7 @@ Two forms, built from the same exe:
 cargo build --release
 ```
 
-Produces a single exe. There is no separate installer build: a release ships the exe together with Install-VRCIgnition.ps1 and Uninstall-VRCIgnition.ps1 from the repository root. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
+Produces a single exe. The installer exe is built from the same tree with makensis: `makensis -DPRODUCT_VERSION=<the Cargo package version> -DINPUT_EXE=target\x86_64-pc-windows-msvc\release\VRCIgnition.exe -DOUTFILE=VRCIgnition-Setup.exe installer\VRCIgnition.nsi`. A release ships the exe and the Setup exe; the PowerShell install scripts in the repository root are the install route for builds from source. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
 
 ## References
 
