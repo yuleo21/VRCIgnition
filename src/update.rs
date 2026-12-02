@@ -29,11 +29,41 @@ pub fn installer_file_name(version: &str) -> String {
     format!("VRCIgnition-Setup-{version}.exe")
 }
 
-/// Compares two dotted numeric versions ("1.2" vs "1.10.0").
-/// Missing components count as 0; a component that does not parse
+/// Compares two versions ("1.2" vs "1.10.0", "1.0.0-beta.1" vs
+/// "1.0.0"). The numeric core compares dotted, with missing
+/// components counting as 0; a core component that does not parse
 /// as a number counts as 0 too, so a malformed tag degrades to a
-/// plain comparison instead of an error.
+/// plain comparison instead of an error. A prerelease suffix
+/// (after the first "-") sorts before the same core without one,
+/// and two suffixes compare identifier by identifier: numeric
+/// identifiers numerically and below alphanumeric ones,
+/// alphanumeric ones lexically, and a suffix that is a prefix of
+/// a longer one first — the semver ordering.
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let (core_a, pre_a) = split_version(a);
+    let (core_b, pre_b) = split_version(b);
+    let ord = compare_cores(core_a, core_b);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    match (pre_a, pre_b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => compare_prereleases(x, y),
+    }
+}
+
+/// Splits a version into its numeric core and its prerelease
+/// suffix (the text after the first "-"), if it has one.
+fn split_version(v: &str) -> (&str, Option<&str>) {
+    match v.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (v, None),
+    }
+}
+
+fn compare_cores(a: &str, b: &str) -> Ordering {
     let parts = |v: &str| -> Vec<u64> {
         v.split('.')
             .map(|part| part.trim().parse::<u64>().unwrap_or(0))
@@ -51,6 +81,32 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
         }
     }
     Ordering::Equal
+}
+
+fn compare_prereleases(a: &str, b: &str) -> Ordering {
+    let (ia, ib): (Vec<&str>, Vec<&str>) =
+        (a.split('.').collect(), b.split('.').collect());
+    for i in 0..ia.len().max(ib.len()) {
+        let (Some(x), Some(y)) = (ia.get(i), ib.get(i)) else {
+            // One suffix ran out: the shorter one is a prefix of
+            // the longer one and sorts first.
+            return ia.len().cmp(&ib.len());
+        };
+        let ord = compare_identifier(x, y);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+fn compare_identifier(a: &str, b: &str) -> Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
 }
 
 /// True when `candidate` is strictly newer than `current`.
@@ -437,6 +493,32 @@ mod tests {
         assert!(is_newer("1.0.1", "1.0.0"));
         assert!(!is_newer("1.0.0", "1.0.0"));
         assert!(!is_newer("0.9.9", "1.0.0"));
+    }
+
+    #[test]
+    fn version_compare_handles_prerelease_suffixes() {
+        assert_eq!(compare_versions("0.1.0", "1.0.0-beta.1"), Ordering::Less);
+        assert_eq!(compare_versions("1.0.0-beta.1", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0.0", "1.0.0-beta.1"), Ordering::Greater);
+        assert_eq!(
+            compare_versions("1.0.0-beta.1", "1.0.0-beta.2"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("1.0.0-beta.2", "1.0.0-beta.1"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions("1.0.0-beta.1", "1.0.0-beta.1"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_versions("1.0.0-beta", "1.0.0-beta.1"),
+            Ordering::Less
+        );
+        assert!(is_newer("1.0.0", "1.0.0-beta.1"));
+        assert!(!is_newer("1.0.0-beta.1", "1.0.0"));
+        assert!(is_newer("1.0.0-beta.2", "1.0.0-beta.1"));
     }
 
     #[test]
