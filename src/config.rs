@@ -273,6 +273,16 @@ pub struct AppConfig {
     pub start_on_login: bool,
     #[serde(default)]
     pub minimize_to_tray: bool,
+    // Hidden diagnostic switch (SPEC 3): when true, the tray's
+    // foreground hook logs each recorded and rejected foreground
+    // window with its title, class and owning process. Off by
+    // default — those lines name other apps' windows, so they
+    // stay out of the log and tray-debug.txt unless someone is
+    // diagnosing the focus hand-off — and settable only by
+    // editing config.json; there is no UI for it. Config files
+    // without this field load as false.
+    #[serde(default)]
+    pub log_foreground_events: bool,
     // Optional IPv4 address the OSCQuery fallback advertises instead of
     // the automatically detected one (multi-NIC / VPN setups). Empty
     // means automatic. Config files without this field load as empty.
@@ -406,6 +416,7 @@ impl Default for AppConfig {
             stop_apps_on_exit: false,
             start_on_login: false,
             minimize_to_tray: false,
+            log_foreground_events: false,
             advertised_address_override: String::new(),
             last_update_check_unix: 0,
             dismissed_update_version: String::new(),
@@ -875,6 +886,21 @@ mod tests {
         assert!(reloaded.start_on_login);
         assert!(reloaded.minimize_to_tray);
         assert!(reloaded.destinations[0].start_on_launch);
+    }
+
+    #[test]
+    fn log_foreground_events_defaults_off_and_roundtrips() {
+        let raw = r#"{"listen_port": 9001, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert!(!config.log_foreground_events);
+        assert!(!AppConfig::default().log_foreground_events);
+
+        let raw = r#"{"log_foreground_events": true}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert!(config.log_foreground_events);
+        let saved = serde_json::to_string(&config).expect("serialize");
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert!(reloaded.log_foreground_events);
     }
 
     #[test]

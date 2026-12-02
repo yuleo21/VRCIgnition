@@ -183,6 +183,7 @@ pub const KEYS: &[&str] = &[
     "log.config.stale_port",
     "log.copy",
     "log.copy_hover",
+    "log.font.candidate_skipped",
     "log.launcher.already_exited",
     "log.launcher.already_running",
     "log.launcher.empty_path",

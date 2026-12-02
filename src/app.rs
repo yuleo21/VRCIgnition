@@ -198,6 +198,11 @@ pub struct OscRelayApp {
     stop_apps_on_exit: bool,
     start_on_login: bool,
     minimize_to_tray: bool,
+    // The config's hidden foreground-diagnostics switch, kept in
+    // the live state only so a config save writes it back
+    // unchanged (there is no UI for it); the tray channel carries
+    // the copy the hook reads.
+    log_foreground_events: bool,
     // Tray icon thread, present only while minimize_to_tray is on and
     // the icon was created. Runtime state only.
     tray: Option<TrayIcon>,
@@ -361,8 +366,6 @@ enum PendingProfileAction {
 
 impl OscRelayApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_fonts(&cc.egui_ctx);
-
         let logger = Logger::new();
         logger.set_egui_ctx(cc.egui_ctx.clone());
 
@@ -399,6 +402,11 @@ impl OscRelayApp {
                 .unwrap_or_else(|| i18n::DEFAULT_LANGUAGE.to_string());
         }
         i18n::init(&ui_language);
+        // Fonts go in after the logger and the locale exist, so
+        // a skipped (unparsable) candidate can be logged in the
+        // user's language; nothing has painted yet at this point
+        // in new(), so the later set_fonts is not a visible one.
+        setup_fonts(&cc.egui_ctx, &logger);
         let last_update_check_unix = loaded.config.last_update_check_unix;
         let dismissed_update_version = loaded.config.dismissed_update_version.clone();
 
@@ -410,6 +418,7 @@ impl OscRelayApp {
         let stop_apps_on_exit = loaded.config.stop_apps_on_exit;
         let start_on_login = loaded.config.start_on_login;
         let minimize_to_tray = loaded.config.minimize_to_tray;
+        let log_foreground_events = loaded.config.log_foreground_events;
         let folders = loaded.config.folders.clone();
 
         // Keep the Run registry value pointing at this exe. Done before
@@ -468,6 +477,7 @@ impl OscRelayApp {
             stop_apps_on_exit,
             start_on_login,
             minimize_to_tray,
+            log_foreground_events,
             tray: None,
             tray_channel: Arc::new(TrayChannel::new()),
             allow_exit: AtomicBool::new(false),
@@ -513,6 +523,13 @@ impl OscRelayApp {
         if app.destinations.is_empty() {
             app.logger.push(i18n::t("log.app.no_apps"));
         }
+
+        // Publish the config's foreground-diagnostics switch
+        // into the channel before anything tray-side can read
+        // it (the seed below is one of the gated log sites).
+        app.tray_channel
+            .log_foreground_events
+            .store(app.log_foreground_events, Ordering::SeqCst);
 
         // Seed the tray channel's foreground history with the
         // window the user was on when the process started
@@ -640,6 +657,7 @@ impl OscRelayApp {
             stop_apps_on_exit: self.stop_apps_on_exit,
             start_on_login: self.start_on_login,
             minimize_to_tray: self.minimize_to_tray,
+            log_foreground_events: self.log_foreground_events,
             last_update_check_unix: self.last_update_check_unix,
             dismissed_update_version: self.dismissed_update_version.clone(),
             ui_language: self.ui_language.clone(),
@@ -3981,10 +3999,27 @@ mod tests {
     }
 
     #[test]
+    fn jp_font_parses_rejects_a_corrupt_buffer() {
+        // The adoption check the production path runs: bytes
+        // that are not a font at all must not parse, at any face
+        // index, so a corrupt candidate file is skipped instead
+        // of reaching epaint.
+        let garbage: Vec<u8> = (0..256).map(|i| (i * 37 % 251) as u8).collect();
+        assert!(!jp_font_parses(&garbage, 0));
+        assert!(!jp_font_parses(&garbage, 1));
+        assert!(!jp_font_parses(&[], 0));
+        // And a real candidate, when one is installed here,
+        // parses — the check must not reject everything.
+        if let Some((bytes, index)) = jp_font_source() {
+            assert!(jp_font_parses(&bytes, index));
+        }
+    }
+
+    #[test]
     fn jp_font_layout_gives_full_width_rows() {
         // Lays out five full-width kana through egui's own text layout and
         // checks the row comes out at about five em wide.
-        let Some(definitions) = jp_font_definitions() else {
+        let Some(definitions) = jp_font_definitions(None) else {
             return;
         };
         let fonts = egui::epaint::text::Fonts::new(1.0, 1024, definitions);
@@ -4155,18 +4190,47 @@ const JP_FONT_CANDIDATES: &[JpFontCandidate] = &[
     },
 ];
 
-/// Reads the first candidate font file that exists, with its face index.
+/// Whether font bytes parse as a font at the given face index,
+/// checked with the same parser epaint will use. A candidate
+/// file that reads but does not parse (corrupt, or not a font at
+/// all) must never reach egui: epaint builds its faces from the
+/// registered data at the first layout, and bad data there is a
+/// startup failure, not a fallback.
+fn jp_font_parses(bytes: &[u8], index: u32) -> bool {
+    ab_glyph::FontRef::try_from_slice_and_index(bytes, index).is_ok()
+}
+
+/// Reads the first candidate font file that exists AND parses
+/// at its face index, with the index. A file that reads but
+/// does not parse is skipped (and logged, when a logger is
+/// given) instead of adopted. This logger-less form is what
+/// the font guard tests call; production goes through
+/// jp_font_definitions with the logger.
+#[cfg(test)]
 fn jp_font_source() -> Option<(Vec<u8>, u32)> {
+    jp_font_source_logged(None)
+}
+
+fn jp_font_source_logged(logger: Option<&Logger>) -> Option<(Vec<u8>, u32)> {
     for candidate in JP_FONT_CANDIDATES {
-        if let Ok(bytes) = std::fs::read(candidate.path) {
+        let Ok(bytes) = std::fs::read(candidate.path) else {
+            continue;
+        };
+        if jp_font_parses(&bytes, candidate.index) {
             return Some((bytes, candidate.index));
+        }
+        if let Some(logger) = logger {
+            logger.push(i18n::tf(
+                "log.font.candidate_skipped",
+                &[("path", candidate.path)],
+            ));
         }
     }
     None
 }
 
-fn jp_font_definitions() -> Option<egui::FontDefinitions> {
-    let (bytes, index) = jp_font_source()?;
+fn jp_font_definitions(logger: Option<&Logger>) -> Option<egui::FontDefinitions> {
+    let (bytes, index) = jp_font_source_logged(logger)?;
     let mut data = egui::FontData::from_owned(bytes);
     data.index = index;
     let mut fonts = egui::FontDefinitions::default();
@@ -4186,8 +4250,8 @@ fn jp_font_definitions() -> Option<egui::FontDefinitions> {
     Some(fonts)
 }
 
-fn setup_fonts(ctx: &egui::Context) {
-    if let Some(fonts) = jp_font_definitions() {
+fn setup_fonts(ctx: &egui::Context, logger: &Logger) {
+    if let Some(fonts) = jp_font_definitions(Some(logger)) {
         ctx.set_fonts(fonts);
     }
 }

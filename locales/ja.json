@@ -95,6 +95,7 @@
   "log.config.stale_port": "受信ポートが 9000 です。VRChat は OSC を 9001 で送り、9000 で受けます。初期バージョンの名残なら、受信ポートを 9001 に設定してください",
   "log.copy": "コピー",
   "log.copy_hover": "ログ全体をクリップボードにコピーします",
+  "log.font.candidate_skipped": "フォント候補 {path} は解析できないためスキップしました",
   "log.launcher.already_exited": "[{name}] すでに終了していました（{status}）",
   "log.launcher.already_running": "[{name}] すでに実行中です",
   "log.launcher.empty_path": "[{name}] 開始できませんでした: ファイルパスが空です",

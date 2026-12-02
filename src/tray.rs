@@ -108,8 +108,11 @@
 //! this process created its own, so the first hide after a
 //! launch has a candidate too. Recorded and rejected foreground
 //! events are logged with the window's title, class and owning
-//! process, and a hide decision also logs the top of the
-//! z-order below the main window, as a cross-check only.
+//! process only while the config's hidden log_foreground_events
+//! switch is on (default off: those lines name other apps'
+//! windows, and the hand-off hunt they served is closed); a
+//! hide decision also logs the top of the z-order below the
+//! main window, as a cross-check only.
 //!
 //! The hand-off then landed — the log proved it, read-back and
 //! all — and was stolen anyway: seconds later, with no user
@@ -234,7 +237,14 @@ use std::thread::JoinHandle;
 /// and posts the tray window a message; the tray thread takes it
 /// and activates its first live, still-eligible entry once the
 /// main window is actually hidden (see perform_handoff). None =
-/// no hand-off pending. `exit_latched` goes the other way for a
+/// no hand-off pending. `log_foreground_events` is the app's
+/// copy of the config's hidden diagnostic switch of the same
+/// name: while it is off (the default), the hook records the
+/// history silently — the per-event lines that name foreign
+/// windows (recorded, rejected, pin) are diagnostics for a
+/// hand-off hunt and stay out of the log; while it is on, the
+/// hook logs them as it did while the hand-off was being built.
+/// `exit_latched` goes the other way for a
 /// tray Exit out of the hidden state: the tray thread activates
 /// the hand-off target and wakes the app itself (see
 /// exit_from_hidden), and the app sets this flag in the frame
@@ -265,6 +275,10 @@ pub struct TrayChannel {
     pub pinned_target: std::sync::Mutex<Option<usize>>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub pending_handoff: std::sync::Mutex<Option<PendingHandoff>>,
+    // Set once by the app from the config at startup; read by
+    // the tray thread's hook callback on Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub log_foreground_events: AtomicBool,
 }
 
 impl TrayChannel {
@@ -279,6 +293,7 @@ impl TrayChannel {
             pinned_target: std::sync::Mutex::new(None),
             pending_handoff: std::sync::Mutex::new(None),
             exit_latched: AtomicBool::new(false),
+            log_foreground_events: AtomicBool::new(false),
         }
     }
 }
@@ -858,11 +873,16 @@ pub(crate) fn guard_reaction(
 
 /// Records a pending focus hand-off for the tray thread and
 /// posts it the hand-off message. Called from the app's close
-/// handler in the frame that decided to hide. All this frame
-/// does is snapshot the pinned target and the hook-tracked
-/// history into the channel: the activation itself runs in the
-/// tray thread, after the queued Visible(false) has drained and
-/// the window is actually hidden (see perform_handoff), because
+/// handler in the frame that decided to hide. A hand-off is
+/// recorded only when the main window itself holds the
+/// foreground at this moment (see we_hold_foreground): a
+/// background close has no foreground to hand back, and raising
+/// the remembered window would steal the one the user is in.
+/// All this frame does is snapshot the pinned target and the
+/// hook-tracked history into the channel: the activation
+/// itself runs in the tray thread, after the queued
+/// Visible(false) has drained and the window is actually
+/// hidden (see perform_handoff), because
 /// an activation issued before the hide is overwritten when the
 /// hide lands and the OS runs its own foreground re-selection —
 /// the fix32 design did it here and the real-machine log showed
@@ -875,13 +895,46 @@ pub(crate) fn guard_reaction(
 /// default (which follows the z-order) or the history names the
 /// window the user expects is exactly what a failing machine
 /// has to tell us; the hand-off itself does not use it.
+/// Whether a hide may record a focus hand-off at all: the
+/// window being hidden must be the one holding the foreground.
+/// A close can also reach a background window — the taskbar
+/// thumbnail's close button is the common case — and hiding a
+/// window that is not the foreground moves nothing on screen,
+/// so raising the remembered window would tear the foreground
+/// away from the window the user is actually working in. The
+/// fix32 hand-off had this precondition (and logged the skip);
+/// the hook-based rebuild dropped it, and the revision 34
+/// review put it back. The inputs are the current foreground
+/// window normalized to its root owner, and the main window's
+/// handle (0 while unpublished, which never holds the
+/// foreground for this purpose).
+#[allow(dead_code)] // Used by the Windows hide handler; tests cover it everywhere.
+pub(crate) fn we_hold_foreground(foreground_root: usize, main_hwnd: usize) -> bool {
+    main_hwnd != 0 && foreground_root == main_hwnd
+}
+
 #[cfg(windows)]
 pub(crate) fn request_foreground_handoff(
     channel: &TrayChannel,
     logger: &crate::logger::Logger,
 ) {
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
+
+    // Only a window that holds the foreground hands it back.
+    // A background close (the taskbar thumbnail's ×, while the
+    // user works in another window) hides a window whose loss
+    // moves nothing; recording a hand-off here would raise the
+    // remembered window over the one in use.
+    let main = channel.main_hwnd.load(std::sync::atomic::Ordering::SeqCst);
+    let foreground_root = root_owner(unsafe { GetForegroundWindow() } as usize);
+    if !we_hold_foreground(foreground_root, main) {
+        tray_debug(
+            logger,
+            "tray: handoff: skipped (main window is not the foreground); the OS default applies",
+        );
+        return;
+    }
 
     let pinned = channel
         .pinned_target
@@ -1399,7 +1452,9 @@ pub fn capture_startup_foreground() {
 /// capture, judged by the same eligibility test as any hook
 /// event, so the first hide after a launch already has a
 /// candidate. Called from the app's new() before the tray
-/// spawns; a rejected seed is logged, not silently dropped.
+/// spawns. The outcome lines name the captured window, so they
+/// are logged only while the channel's log_foreground_events
+/// switch is on, like the hook's own per-event lines.
 #[cfg(windows)]
 pub(crate) fn seed_startup_foreground(
     channel: &TrayChannel,
@@ -1410,33 +1465,43 @@ pub(crate) fn seed_startup_foreground(
         return;
     }
     let gathered = gather_foreground(fg);
+    // The seed lines name the captured window like the hook's
+    // recorded/rejected lines do, so the same config switch
+    // gates them; the seeding itself always runs.
+    let log_events = channel
+        .log_foreground_events
+        .load(std::sync::atomic::Ordering::SeqCst);
     match judge_foreground(&gathered.facts) {
         Ok(()) => {
             if let Ok(mut history) = channel.foreground_history.lock() {
                 history.record(gathered.root);
             }
-            tray_debug(
-                logger,
-                &format!(
-                    "tray: startup: seeded foreground history: hwnd=0x{:X} title=\"{}\" class=\"{}\" process=\"{}\"",
-                    gathered.root,
-                    gathered.description.title,
-                    gathered.description.class_name,
-                    gathered.description.process_name
-                ),
-            );
+            if log_events {
+                tray_debug(
+                    logger,
+                    &format!(
+                        "tray: startup: seeded foreground history: hwnd=0x{:X} title=\"{}\" class=\"{}\" process=\"{}\"",
+                        gathered.root,
+                        gathered.description.title,
+                        gathered.description.class_name,
+                        gathered.description.process_name
+                    ),
+                );
+            }
         }
         Err(reason) => {
-            tray_debug(
-                logger,
-                &format!(
-                    "tray: startup: foreground window not seeded ({}): hwnd=0x{:X} title=\"{}\" class=\"{}\"",
-                    reason.as_str(),
-                    gathered.root,
-                    gathered.description.title,
-                    gathered.description.class_name
-                ),
-            );
+            if log_events {
+                tray_debug(
+                    logger,
+                    &format!(
+                        "tray: startup: foreground window not seeded ({}): hwnd=0x{:X} title=\"{}\" class=\"{}\"",
+                        reason.as_str(),
+                        gathered.root,
+                        gathered.description.title,
+                        gathered.description.class_name
+                    ),
+                );
+            }
         }
     }
 }
@@ -1569,19 +1634,27 @@ unsafe extern "system" fn foreground_event_proc(
         if let Ok(mut pin) = channel.pinned_target.lock() {
             *pin = head;
         }
-        match head {
-            Some(target) => {
-                let desc = describe_window(target);
-                tray_debug(
-                    &shared.logger,
-                    &format!(
-                        "tray: pin: target=0x{target:X} title=\"{}\" class=\"{}\"",
-                        desc.title, desc.class_name
-                    ),
-                );
-            }
-            None => {
-                tray_debug(&shared.logger, "tray: pin: none (no foreign window remembered)");
+        // The pin line names a foreign window; it is one of the
+        // per-event diagnostics the config switch gates (see the
+        // channel's log_foreground_events).
+        if channel
+            .log_foreground_events
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            match head {
+                Some(target) => {
+                    let desc = describe_window(target);
+                    tray_debug(
+                        &shared.logger,
+                        &format!(
+                            "tray: pin: target=0x{target:X} title=\"{}\" class=\"{}\"",
+                            desc.title, desc.class_name
+                        ),
+                    );
+                }
+                None => {
+                    tray_debug(&shared.logger, "tray: pin: none (no foreign window remembered)");
+                }
             }
         }
         return;
@@ -1599,8 +1672,16 @@ unsafe extern "system" fn foreground_event_proc(
             }
             // Only a new head is news; re-recording the window
             // already at the front would repeat the line on
-            // every switch back to it.
-            if previous_head != Some(gathered.root) {
+            // every switch back to it. The line itself is one of
+            // the per-event diagnostics the config switch gates:
+            // it names another app's window, so with the switch
+            // off the history records silently (and no repaint is
+            // requested for a line nobody sees).
+            if previous_head != Some(gathered.root)
+                && channel
+                    .log_foreground_events
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 tray_debug(
                     &shared.logger,
                     &format!(
@@ -1614,7 +1695,12 @@ unsafe extern "system" fn foreground_event_proc(
             }
         }
         Err(reason) => {
-            log_rejected_foreground_once(&shared.logger, &gathered, reason);
+            if channel
+                .log_foreground_events
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                log_rejected_foreground_once(&shared.logger, &gathered, reason);
+            }
         }
     }
 }
@@ -2399,13 +2485,35 @@ fn raise_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> ForegroundAtt
     }
 }
 
-/// The first candidate that still exists AND still passes the
-/// eligibility test, with its description: a window recorded
-/// while it was a valid work window may have closed, or been
-/// cloaked by a desktop switch, in the meantime. Skips are
-/// logged with their reason under the caller's label ("handoff"
-/// for the hide hand-off, "exit" for the exit hand-off), so a
-/// fall-through to an older entry says why.
+/// Chooses among a hand-off's live, eligible candidates, given
+/// in preference order as (window, is-minimized) pairs: the
+/// first non-minimized one, else the first minimized one, else
+/// none. SetForegroundWindow does not restore a minimized
+/// window, so handing the foreground to one leaves it on a
+/// window the user cannot see (and the guard then reports the
+/// landing as held); a minimized candidate is therefore only
+/// ever the fallback when nothing visible is on offer. The
+/// chosen window's show state is never changed here — restoring
+/// a window the user minimized is not this app's call.
+#[allow(dead_code)] // Used by the Windows hand-offs; tests cover it everywhere.
+pub(crate) fn preferred_handoff_candidate(candidates: &[(usize, bool)]) -> Option<usize> {
+    candidates
+        .iter()
+        .find(|&&(_, iconic)| !iconic)
+        .or_else(|| candidates.first())
+        .map(|&(hwnd, _)| hwnd)
+}
+
+/// The candidate a hand-off activates, with its description:
+/// the first that still exists AND still passes the eligibility
+/// test, preferring a non-minimized window over a minimized one
+/// (see preferred_handoff_candidate). A window recorded while
+/// it was a valid work window may have closed, or been cloaked
+/// by a desktop switch, in the meantime. Skips are logged with
+/// their reason under the caller's label ("handoff" for the
+/// hide hand-off, "exit" for the exit hand-off), so a
+/// fall-through to an older entry says why, and choosing a
+/// minimized target is logged too.
 #[cfg(windows)]
 fn pick_live_target(
     candidates: &[usize],
@@ -2413,8 +2521,9 @@ fn pick_live_target(
     label: &str,
 ) -> Option<(usize, WindowDescription)> {
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
 
+    let mut live: Vec<(usize, WindowDescription, bool)> = Vec::new();
     for &candidate in candidates {
         if unsafe { IsWindow(candidate as HWND) } == 0 {
             tray_debug(
@@ -2425,7 +2534,10 @@ fn pick_live_target(
         }
         let gathered = gather_foreground(candidate);
         match judge_foreground(&gathered.facts) {
-            Ok(()) => return Some((candidate, gathered.description)),
+            Ok(()) => {
+                let iconic = unsafe { IsIconic(candidate as HWND) } != 0;
+                live.push((candidate, gathered.description, iconic));
+            }
             Err(reason) => {
                 tray_debug(
                     logger,
@@ -2437,7 +2549,24 @@ fn pick_live_target(
             }
         }
     }
-    None
+    let order: Vec<(usize, bool)> = live
+        .iter()
+        .map(|&(hwnd, _, iconic)| (hwnd, iconic))
+        .collect();
+    let chosen = preferred_handoff_candidate(&order)?;
+    let (target, description, iconic) = live
+        .into_iter()
+        .find(|&(hwnd, _, _)| hwnd == chosen)
+        .expect("the chosen candidate came from the live list");
+    if iconic {
+        tray_debug(
+            logger,
+            &format!(
+                "tray: {label}: target 0x{target:X} is minimized; using it because no non-minimized candidate exists"
+            ),
+        );
+    }
+    Some((target, description))
 }
 
 /// Runs a pending focus hand-off recorded by the app at a hide
@@ -3080,6 +3209,12 @@ fn add_tray_icon(
                 &format!("tray: {what}: NIM_ADD ok, NIM_SETVERSION failed (error {err})"),
             );
         }
+        // The add already created the icon; remove it again, or
+        // the shell keeps a ghost icon — no window and no icon
+        // handle behind it — until the user hovers over it. The
+        // callers' cleanup destroys the window and the icon
+        // handle, neither of which reaches the shell's copy.
+        remove_tray_icon(hwnd);
         return false;
     }
     if let Some(logger) = logger {
@@ -3187,11 +3322,12 @@ mod tests {
         activation_code, activation_fallback_needed, activation_from_code, activation_outcome,
         decode_tray_callback, exit_wake, guard_reaction, handoff_candidates,
         in_frame_focus_needed, is_foreign_foreground, judge_foreground, select_handoff_target,
-        tray_anchor, tray_event, tray_menu_action, ActivationOutcome, ExitWake, ForegroundFacts,
-        ForegroundHistory, ForegroundReject, GuardReaction, PendingHandoff, TrayChannel,
-        TrayIntent, TrayMenuAction, ACTIVATION_NONE, EXIT_LATCH_WAIT_MS, FOREGROUND_CLASS_DENYLIST,
-        FOREGROUND_HISTORY_CAP, GUARD_FRESH_INPUT_MS, GUARD_MAX_REASSERTS, MENU_EXIT, MENU_SHOW,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        preferred_handoff_candidate, tray_anchor, tray_event, tray_menu_action,
+        we_hold_foreground, ActivationOutcome, ExitWake, ForegroundFacts, ForegroundHistory,
+        ForegroundReject, GuardReaction, PendingHandoff, TrayChannel, TrayIntent, TrayMenuAction,
+        ACTIVATION_NONE, EXIT_LATCH_WAIT_MS, FOREGROUND_CLASS_DENYLIST, FOREGROUND_HISTORY_CAP,
+        GUARD_FRESH_INPUT_MS, GUARD_MAX_REASSERTS, MENU_EXIT, MENU_SHOW, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
     };
     use std::sync::atomic::Ordering;
 
@@ -3218,6 +3354,12 @@ mod tests {
         assert!(channel.pinned_target.lock().unwrap().is_none());
         assert!(channel.pending_handoff.lock().unwrap().is_none());
         assert!(!channel.exit_latched.load(Ordering::SeqCst));
+        // The foreground-event diagnostics start off: the lines
+        // name other apps' windows, so the config's hidden switch
+        // (copied here by the app at startup) is the only way in.
+        assert!(!channel.log_foreground_events.load(Ordering::SeqCst));
+        channel.log_foreground_events.store(true, Ordering::SeqCst);
+        assert!(channel.log_foreground_events.load(Ordering::SeqCst));
         channel.show_requested.store(true, Ordering::SeqCst);
         channel.exit_requested.store(true, Ordering::SeqCst);
         channel.show_activation.store(
@@ -3290,6 +3432,47 @@ mod tests {
         // must never select the hand-off path.
         assert_eq!(exit_wake(false, false), ExitWake::Plain);
         assert_eq!(exit_wake(false, true), ExitWake::Plain);
+    }
+
+    #[test]
+    fn handoff_requires_the_main_window_to_hold_the_foreground() {
+        // The ordinary close: the user is looking at this
+        // window, it is the foreground, and the hand-off may
+        // give the foreground back.
+        assert!(we_hold_foreground(0x100, 0x100));
+        // The background close (taskbar thumbnail × while
+        // working in another window): the foreground is the
+        // other window, and nothing may be recorded.
+        assert!(!we_hold_foreground(0x200, 0x100));
+        // No foreground window at all: nothing to hand back.
+        assert!(!we_hold_foreground(0, 0x100));
+        // The main handle is not published yet: never treated
+        // as holding the foreground, whatever the OS reports.
+        assert!(!we_hold_foreground(0x100, 0));
+        assert!(!we_hold_foreground(0, 0));
+    }
+
+    #[test]
+    fn handoff_candidate_prefers_a_non_minimized_window() {
+        // (window, is-minimized) pairs in preference order.
+        // The first entry wins when it is not minimized.
+        assert_eq!(
+            preferred_handoff_candidate(&[(0x100, false), (0x200, false)]),
+            Some(0x100)
+        );
+        // A minimized head is passed over for the next visible
+        // window: SetForegroundWindow would not restore it.
+        assert_eq!(
+            preferred_handoff_candidate(&[(0x100, true), (0x200, false)]),
+            Some(0x200)
+        );
+        // With only minimized candidates, the first is the
+        // fallback — a hand-off to it beats none at all.
+        assert_eq!(
+            preferred_handoff_candidate(&[(0x100, true), (0x200, true)]),
+            Some(0x100)
+        );
+        assert_eq!(preferred_handoff_candidate(&[]), None);
     }
 
     #[test]

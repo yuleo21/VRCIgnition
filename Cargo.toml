@@ -12,8 +12,9 @@ eframe = "0.29"
 tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Already in the tree through epaint; used directly by the font tests to
-# check the parsed face of the loaded Japanese font.
+# Already in the tree through epaint; used directly by setup_fonts to
+# verify a Japanese font candidate parses before it is registered, and
+# by the font tests to check the parsed face of the loaded font.
 ab_glyph = "0.2"
 # Already in the tree through eframe; used directly to read the main
 # window's HWND from eframe::Frame for the tray thread's wake.
