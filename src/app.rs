@@ -92,6 +92,18 @@ pub struct OscRelayApp {
     // Start-on-launch apps still waiting to be started. Drained one per
     // frame so a slow launch cannot stall the UI for the rest of them.
     pending_launch_ids: std::collections::VecDeque<u64>,
+    // (host, port) of the destinations the relay target list was last
+    // built from. Edits that cannot change forwarding (names, files,
+    // arguments, folders, order) leave the list alone, so a hostname
+    // destination keeps its resolved address instead of dropping
+    // packets until a rebuild re-resolves it.
+    synced_target_keys: Vec<(String, u16)>,
+    // The "minimized to tray" log notice is shown once per run.
+    tray_hide_notice_logged: bool,
+    // When the current relay run started and how many packets had
+    // been received by then; drives the one-time no-packets hint.
+    relay_start_mark: Option<(Instant, u64)>,
+    relay_rx_hint_done: bool,
 }
 
 enum PendingFolderAction {
@@ -144,6 +156,10 @@ impl OscRelayApp {
             .filter(|d| d.config.use_osc && d.config.enabled)
             .map(DestinationEntry::to_relay_target)
             .collect();
+        let synced_target_keys: Vec<(String, u16)> = targets
+            .iter()
+            .map(|t| (t.host.clone(), t.port))
+            .collect();
         relay.update_targets(targets);
 
         let watcher = HmdWatcher::start(
@@ -184,6 +200,10 @@ impl OscRelayApp {
             deleted_snapshot: None,
             launch_actions_pending: true,
             pending_launch_ids: std::collections::VecDeque::new(),
+            synced_target_keys,
+            tray_hide_notice_logged: false,
+            relay_start_mark: None,
+            relay_rx_hint_done: false,
         };
 
         if app.destinations.is_empty() {
@@ -248,7 +268,21 @@ impl OscRelayApp {
         9001
     }
 
-    fn sync_relay_targets(&self) {
+    fn sync_relay_targets(&mut self) {
+        // Rebuild only when the forwarding-relevant fields changed:
+        // which apps take part (Use OSC / Relay toggles) and where
+        // they point (host, port). Any other edit keeps the current
+        // list, including its resolved addresses.
+        let keys: Vec<(String, u16)> = self
+            .destinations
+            .iter()
+            .filter(|d| d.config.use_osc && d.config.enabled)
+            .map(|d| (d.config.host.clone(), d.config.port))
+            .collect();
+        if keys == self.synced_target_keys {
+            return;
+        }
+        self.synced_target_keys = keys;
         let targets = self
             .destinations
             .iter()
@@ -606,8 +640,11 @@ impl OscRelayApp {
                     self.launcher
                         .stop(entry.id, &entry.config.name, &self.logger);
                 } else if let Some(context) = context {
+                    // "Not running" alone reads as if the app were
+                    // closed; it may well be running, just not started
+                    // by this launcher (which is why it is not stopped).
                     self.logger.push(format!(
-                        "[{}] {context}: stop skipped (not running)",
+                        "[{}] {context}: stop skipped (not started by this launcher)",
                         entry.config.name
                     ));
                 }
@@ -732,16 +769,6 @@ impl OscRelayApp {
 
             ui.horizontal(|ui| {
                 if ui
-                    .checkbox(&mut self.auto_oscquery_fallback, "Auto OSCQuery fallback")
-                    .on_hover_text(
-                        "Start OSCQuery fallback without asking when the listen port is in use",
-                    )
-                    .changed()
-                {
-                    self.mark_config_dirty();
-                }
-                ui.separator();
-                if ui
                     .checkbox(&mut self.auto_start_relay, "Start relay automatically on launch")
                     .on_hover_text("Start the relay when the app launches")
                     .changed()
@@ -750,20 +777,39 @@ impl OscRelayApp {
                 }
             });
 
-            ui.horizontal(|ui| {
-                ui.label("Advertised address override:");
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.advertised_address_override)
-                        .desired_width(120.0)
-                        .hint_text("Automatic"),
-                );
-                let resp = resp.on_hover_text(
-                    "The IPv4 address the OSCQuery fallback advertises to VRChat (mDNS and HOST_INFO). Blank means automatic detection. Set it only when the automatic address is wrong, for example with several network adapters or a VPN. A wrong value breaks discovery silently: VRChat will not find this app",
-                );
-                if resp.changed() {
-                    self.mark_config_dirty();
-                }
-            });
+            egui::CollapsingHeader::new("Advanced settings")
+                .id_salt("advanced_settings")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.auto_oscquery_fallback,
+                                "Auto OSCQuery fallback",
+                            )
+                            .on_hover_text(
+                                "Start OSCQuery fallback without asking when the listen port is in use",
+                            )
+                            .changed()
+                        {
+                            self.mark_config_dirty();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Advertised address override:");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.advertised_address_override)
+                                .desired_width(120.0)
+                                .hint_text("Automatic"),
+                        );
+                        let resp = resp.on_hover_text(
+                            "The IPv4 address the OSCQuery fallback advertises to VRChat (mDNS and HOST_INFO). Blank means automatic detection. Set it only when the automatic address is wrong, for example with several network adapters or a VPN. A wrong value breaks discovery silently: VRChat will not find this app",
+                        );
+                        if resp.changed() {
+                            self.mark_config_dirty();
+                        }
+                    });
+                });
 
             ui.horizontal(|ui| {
                 if ui
@@ -901,17 +947,29 @@ impl OscRelayApp {
                         if ui.button("Clear").clicked() {
                             self.logger.clear();
                         }
+                        if ui
+                            .button("Copy")
+                            .on_hover_text("Copy the whole log to the clipboard")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(self.logger.text());
+                        }
                     });
                 });
                 ui.separator();
 
-                let lines = self.logger.snapshot();
+                // Only the visible rows are built (and only their
+                // lines cloned), instead of laying out the full
+                // 500-line buffer every frame.
+                let logger = self.logger.clone();
+                let row_count = logger.line_count();
+                let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
                 ui.push_id("log_scroll", |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &lines {
+                        .show_rows(ui, row_height, row_count, |ui, row_range| {
+                            for line in logger.lines_in_range(row_range) {
                                 ui.monospace(line);
                             }
                         });
@@ -934,6 +992,12 @@ impl eframe::App for OscRelayApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if !self.tray_hide_notice_logged {
+                self.tray_hide_notice_logged = true;
+                self.logger.push(
+                    "Minimized to tray. Double-click the tray icon to show the window again, or use Exit in the tray menu to quit",
+                );
+            }
         }
 
         // Launch actions (relay auto-start, start-on-launch apps) run
@@ -986,6 +1050,36 @@ impl eframe::App for OscRelayApp {
             |c| c.on_steamvr_stop,
         );
         self.last_steamvr_running = hmd_status.steamvr_running;
+
+        // One hint per relay run when nothing arrives for a while:
+        // the usual cause is OSC being off in VRChat, which otherwise
+        // looks like a relay that silently does nothing.
+        if self.relay.is_running() {
+            match self.relay_start_mark {
+                None => {
+                    self.relay_start_mark =
+                        Some((Instant::now(), self.relay.stats().rx()));
+                    self.relay_rx_hint_done = false;
+                }
+                Some((started, rx_at_start)) => {
+                    if !self.relay_rx_hint_done {
+                        let elapsed = started.elapsed();
+                        if elapsed >= Duration::from_secs(30) {
+                            if self.relay.stats().rx() == rx_at_start {
+                                self.logger.push(
+                                    "No OSC packets received yet. If VRChat is running, check that OSC is enabled in VRChat (Action Menu > Options > OSC)",
+                                );
+                            }
+                            self.relay_rx_hint_done = true;
+                        } else {
+                            ctx.request_repaint_after(Duration::from_secs(30) - elapsed);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.relay_start_mark = None;
+        }
 
 
         // The relay needs no timer: incoming packets and discovery
@@ -1459,6 +1553,9 @@ impl eframe::App for OscRelayApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stop the relay explicitly so the OSCQuery goodbye goes out
+        // here, not only when the controller drops after on_exit.
+        self.relay.stop();
         if self.stop_apps_on_exit {
             self.launcher.stop_all(&self.logger);
         }
@@ -1657,14 +1754,15 @@ fn show_destination(
             }
 
             ui.label("Args");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut entry.config.args_template)
-                        .desired_width(170.0)
-                        .hint_text("{host} {port} {RcvIp} {RcvPort} {SrcIp} {SrcPort}"),
-                )
-                .changed()
-            {
+            let args_resp = ui.add(
+                egui::TextEdit::singleline(&mut entry.config.args_template)
+                    .desired_width(170.0)
+                    .hint_text("{RcvIp} {RcvPort}"),
+            );
+            let args_resp = args_resp.on_hover_text(
+                "Placeholders replaced at launch: {RcvIp} and {RcvPort} are this app's OSC receive address, {SrcIp} and {SrcPort} are the relay's listen address, and {host} and {port} are legacy aliases of {RcvIp} and {RcvPort}",
+            );
+            if args_resp.changed() {
                 actions.changed = true;
             }
 
@@ -1689,7 +1787,9 @@ fn show_destination(
 
         let summary = automation_summary(&entry.config);
         let header = if summary.is_empty() {
-            "Automation".to_string()
+            // Name the feature while nothing is set yet, so the
+            // collapsed section is not a bare "Automation".
+            "Automation (auto start/stop on HMD and SteamVR events)".to_string()
         } else {
             format!("Automation: {summary}")
         };

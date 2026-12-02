@@ -112,8 +112,22 @@ impl RelayController {
         &self.stats
     }
 
-    pub fn update_targets(&self, targets: Vec<RelayTarget>) {
+    pub fn update_targets(&self, mut targets: Vec<RelayTarget>) {
         let generation = self.targets_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Carry resolved addresses over from the current list, keyed
+        // by (host, port): a rebuild caused by an unrelated edit then
+        // never drops a working address while re-resolution runs.
+        {
+            let current = self.targets_tx.borrow();
+            for target in targets.iter_mut() {
+                if target.resolved_ip.is_none() {
+                    target.resolved_ip = current
+                        .iter()
+                        .find(|old| old.host == target.host && old.port == target.port)
+                        .and_then(|old| old.resolved_ip);
+                }
+            }
+        }
         // Literal addresses are already resolved; send what we have
         // now so the relay never waits on name resolution.
         let _ = self.targets_tx.send(targets.clone());
@@ -125,7 +139,10 @@ impl RelayController {
         }
         // Host names are resolved on a short-lived thread, off both the
         // UI thread and the packet path. The generation guard keeps a
-        // slow result from overwriting a newer target list.
+        // slow result from overwriting a newer target list, and its
+        // error lines are logged only when the result is still the
+        // current one, so typing a host name does not log an error
+        // per keystroke for lists that were already replaced.
         let tx = self.targets_tx.clone();
         let generation_counter = Arc::clone(&self.targets_generation);
         let logger = self.logger.clone();
@@ -133,8 +150,11 @@ impl RelayController {
             .name("osc-target-resolver".to_string())
             .spawn(move || {
                 let mut resolved = targets;
-                resolve_target_ips(&mut resolved, &logger);
+                let errors = resolve_target_ips(&mut resolved);
                 if generation_counter.load(Ordering::SeqCst) == generation {
+                    for error in errors {
+                        logger.push(error);
+                    }
                     let _ = tx.send(resolved);
                 }
             });
@@ -441,15 +461,17 @@ mod tests {
 
     #[test]
     fn resolve_fills_localhost_and_keeps_literals() {
-        let logger = Logger::new();
         let mut targets = vec![
             RelayTarget::new("host".to_string(), "localhost".to_string(), 9000, true),
             RelayTarget::new("literal".to_string(), "192.0.2.1".to_string(), 9000, true),
         ];
         assert!(targets[0].resolved_ip.is_none());
-        resolve_target_ips(&mut targets, &logger);
+        let errors = resolve_target_ips(&mut targets);
+        assert!(errors.is_empty(), "errors: {errors:?}");
         let addr = targets[0].resolved_ip.expect("localhost must resolve");
         assert!(addr.ip().is_loopback());
+        // IPv4 is preferred when both families are returned.
+        assert!(addr.is_ipv4());
         assert_eq!(addr.port(), 9000);
         assert_eq!(
             targets[1].resolved_ip,
@@ -459,15 +481,15 @@ mod tests {
 
     #[test]
     fn resolve_failure_keeps_none() {
-        let logger = Logger::new();
         // A label over 63 characters is not a valid DNS name (RFC
         // 1035), so resolution fails locally on any resolver —
         // including wildcard resolvers that answer every well-formed
         // name.
         let bad_host = format!("{}.example.com", "a".repeat(64));
         let mut targets = vec![RelayTarget::new("bad".to_string(), bad_host, 9000, true)];
-        resolve_target_ips(&mut targets, &logger);
+        let errors = resolve_target_ips(&mut targets);
         assert!(targets[0].resolved_ip.is_none());
+        assert_eq!(errors.len(), 1);
     }
 
     #[test]
@@ -505,35 +527,51 @@ mod tests {
 
 /// Fills in `resolved_ip` for targets named by host name, using std
 /// resolution. Literal addresses were already parsed by
-/// `RelayTarget::new` and are left alone. Failures are logged and the
-/// target keeps `resolved_ip: None`; the relay loop skips such targets
-/// until a later target rebuild resolves them.
-fn resolve_target_ips(targets: &mut [RelayTarget], logger: &Logger) {
+/// `RelayTarget::new` and are left alone. Returns one message per
+/// failure; the caller decides whether to log them (the resolver
+/// thread drops them when its list was already replaced). A target
+/// that fails keeps `resolved_ip: None`; the relay loop skips such
+/// targets until a later target rebuild resolves them. When both
+/// address families come back, IPv4 wins: a name like "localhost"
+/// can resolve to ::1 first, which IPv4-only listeners never hear.
+fn resolve_target_ips(targets: &mut [RelayTarget]) -> Vec<String> {
     use std::net::ToSocketAddrs;
 
+    let mut errors = Vec::new();
     for target in targets.iter_mut() {
         if target.resolved_ip.is_some() || target.host.is_empty() || target.port == 0 {
             continue;
         }
         match (target.host.as_str(), target.port).to_socket_addrs() {
-            Ok(mut addrs) => {
-                if let Some(addr) = addrs.next() {
-                    target.resolved_ip = Some(addr);
-                } else {
-                    logger.push(format!(
+            Ok(addrs) => {
+                let mut first: Option<SocketAddr> = None;
+                let mut picked: Option<SocketAddr> = None;
+                for addr in addrs {
+                    if first.is_none() {
+                        first = Some(addr);
+                    }
+                    if addr.is_ipv4() {
+                        picked = Some(addr);
+                        break;
+                    }
+                }
+                match picked.or(first) {
+                    Some(addr) => target.resolved_ip = Some(addr),
+                    None => errors.push(format!(
                         "[{}] Failed to resolve ({}:{}): no addresses returned",
                         target.name, target.host, target.port
-                    ));
+                    )),
                 }
             }
             Err(err) => {
-                logger.push(format!(
+                errors.push(format!(
                     "[{}] Failed to resolve ({}:{}): {err}",
                     target.name, target.host, target.port
                 ));
             }
         }
     }
+    errors
 }
 
 /// Builds a minimal OSC 1.0 message: an address pattern and a type
@@ -568,9 +606,11 @@ pub fn send_test_packet(name: &str, host: &str, port: u16, logger: &Logger) {
         return;
     }
     let mut targets = [RelayTarget::new(name.to_string(), host.to_string(), port, true)];
-    // Logs a concrete resolve failure itself when the name does not
-    // resolve; nothing more to report in that case.
-    resolve_target_ips(&mut targets, logger);
+    // A resolve failure is reported here directly: this is a one-shot
+    // user action, so the concrete error is the result.
+    for error in resolve_target_ips(&mut targets) {
+        logger.push(error);
+    }
     let Some(addr) = targets[0].resolved_ip else {
         return;
     };
@@ -727,7 +767,7 @@ async fn relay_loop(
                         }
 
                         if let Some(ref ctx) = repaint_ctx {
-                            if last_repaint.elapsed() >= Duration::from_millis(100) {
+                            if last_repaint.elapsed() >= Duration::from_millis(250) {
                                 last_repaint = Instant::now();
                                 ctx.request_repaint();
                             }

@@ -24,7 +24,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("VRC Tool Switcher")
             .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([720.0, 420.0]),
+            // The app rows are a fixed set of controls next to an
+            // expanding name field; below about 960 px the row's tail
+            // (Start/Stop, Remove, grip) is pushed out of the box.
+            // Full layout-driven sizing stays in SPEC section 7.
+            .with_min_inner_size([960.0, 420.0]),
         ..Default::default()
     };
 

@@ -266,7 +266,10 @@ pub fn config_file_path() -> PathBuf {
 }
 
 pub fn load_config() -> LoadResult {
-    let path = config_file_path();
+    load_config_at(config_file_path())
+}
+
+fn load_config_at(path: PathBuf) -> LoadResult {
     match std::fs::read_to_string(&path) {
         Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
             Ok(mut config) => {
@@ -292,14 +295,26 @@ pub fn load_config() -> LoadResult {
                     warning,
                 }
             }
-            Err(err) => LoadResult {
-                config: AppConfig::default(),
-                path: path.clone(),
-                warning: Some(format!(
-                    "Config file is corrupted; started with defaults ({}): {err}",
-                    path.display()
-                )),
-            },
+            Err(err) => {
+                // Move the broken file aside before defaults take
+                // over: the next debounced save writes a fresh
+                // config.json, and without the rename it would
+                // silently replace the user's file (registered apps
+                // included) with the defaults.
+                let backup = backup_broken_config(&path);
+                let backup_note = match &backup {
+                    Some(bak) => format!("; the broken file was kept as {}", bak.display()),
+                    None => "; the broken file could not be moved aside".to_string(),
+                };
+                LoadResult {
+                    config: AppConfig::default(),
+                    path: path.clone(),
+                    warning: Some(format!(
+                        "Config file is corrupted; started with defaults ({}): {err}{backup_note}",
+                        path.display()
+                    )),
+                }
+            }
         },
         Err(err) if err.kind() == ErrorKind::NotFound => LoadResult {
             config: AppConfig::default(),
@@ -555,6 +570,30 @@ mod tests {
     }
 
     #[test]
+    fn corrupted_config_is_moved_aside_and_defaults_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "vrc_tool_switcher_corrupt_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.json");
+        let broken = r#"{"listen_port": 9001, "destinations": [{"name": "App",}]}"#;
+        std::fs::write(&path, broken).expect("write broken config");
+
+        let result = load_config_at(path.clone());
+        assert!(result.config.destinations.is_empty());
+        let warning = result.warning.expect("corruption must be reported");
+        assert!(warning.contains("config.json.bak"), "warning: {warning}");
+        // The broken file survived under the backup name and the
+        // original path is free for the next save.
+        assert!(!path.exists());
+        let backup = dir.join("config.json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).expect("read backup"), broken);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn stale_listen_port_hint_only_for_9000() {
         assert!(stale_listen_port_hint(9000).is_some());
         assert!(stale_listen_port_hint(9001).is_none());
@@ -664,6 +703,16 @@ mod tests {
         assert_eq!(config.destinations[0].folder, "Ghost");
         assert!(!config.folders.iter().any(|f| f == "Ghost"));
     }
+}
+
+/// Renames a config file that failed to parse to "<name>.bak" next to
+/// it, so a later save cannot overwrite it. Returns the backup path,
+/// or None when the rename failed.
+fn backup_broken_config(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    let backup = path.with_file_name(format!("{file_name}.bak"));
+    std::fs::rename(path, &backup).ok()?;
+    Some(backup)
 }
 
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {

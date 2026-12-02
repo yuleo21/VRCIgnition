@@ -66,14 +66,20 @@ impl TrayIcon {
         })
     }
 
-    /// Asks the tray thread to remove the icon and end. The thread is
-    /// not joined: it could be inside the menu's modal loop, and
-    /// joining here would block the UI until the menu closes. The
-    /// thread ends itself on the message; dropping the handle detaches
-    /// it, and the icon removal happens in the thread either way.
+    /// Asks the tray thread to remove the icon and end. The icon is
+    /// also deleted directly from here: Shell_NotifyIcon identifies
+    /// the icon by window handle and id, so the call is valid from
+    /// this thread, and doing it now means the icon is gone even when
+    /// the process exits before the tray thread processes the
+    /// shutdown message (the thread's own delete then finds nothing).
+    /// The thread is not joined: it could be inside the menu's modal
+    /// loop, and joining here would block the UI until the menu
+    /// closes. The thread ends itself on the message; dropping the
+    /// handle detaches it.
     pub fn shutdown(mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+        remove_tray_icon(self.hwnd as windows_sys::Win32::Foundation::HWND);
         unsafe {
             PostMessageW(
                 self.hwnd as windows_sys::Win32::Foundation::HWND,

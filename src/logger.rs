@@ -58,6 +58,35 @@ impl Logger {
             .map(|guard| guard.lines.iter().cloned().collect())
             .unwrap_or_default()
     }
+
+    pub fn line_count(&self) -> usize {
+        self.inner.lock().map(|guard| guard.lines.len()).unwrap_or(0)
+    }
+
+    /// Copies only the lines in `range` (clamped to what exists), so
+    /// the log view can render the visible rows without cloning the
+    /// whole buffer every frame.
+    pub fn lines_in_range(&self, range: std::ops::Range<usize>) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|guard| {
+                let start = range.start.min(guard.lines.len());
+                let end = range.end.min(guard.lines.len()).max(start);
+                guard
+                    .lines
+                    .iter()
+                    .skip(start)
+                    .take(end - start)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// All lines joined with newlines, for the Copy button.
+    pub fn text(&self) -> String {
+        self.snapshot().join("\n")
+    }
 }
 
 #[cfg(windows)]

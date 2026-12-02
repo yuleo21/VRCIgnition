@@ -437,12 +437,21 @@ fn handle_http_connection(
     udp_port: u16,
     ip: Ipv4Addr,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    // One overall deadline per connection: the per-read timeout alone
+    // lets a sender that dribbles a byte at a time hold the (serial)
+    // server — and the stop join behind it — for minutes.
+    const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
+    let started = Instant::now();
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     while buf.len() < MAX_REQUEST_BYTES && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let remaining = CONNECTION_DEADLINE.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),

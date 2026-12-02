@@ -23,13 +23,13 @@ Two Windows-only options sit next to it. "Start on Windows login" registers the 
 
 OSC is optional per app: turn off "Use OSC" for apps that only need launching, and they are excluded from OSC relaying. Each HMD and SteamVR event (connect, disconnect, start, stop) has its own action per app: None, Start, or Stop.
 
-Registered files do not have to be executables. Files such as .py scripts are opened through their Windows default association and tracked like directly started programs.
+Registered files do not have to be executables. Files such as .py scripts are opened through their Windows default association and tracked like directly started programs. Stopping an app stops its whole process tree, including programs a script launch started under it. An app with no working directory set starts in the folder its file is in.
 
 Use "Add App" to register a file from a file-open dialog; the new entry is named after the picked file. Drag and drop onto the list works too. To replace the file of an existing entry, use the "Browse" button next to its path (dropping a file onto the row does the same). If the entry still has the name it got from its old file, it is renamed after the new file; a name you typed yourself is kept.
 
 Apps with "Use OSC" on have a "Send test packet" button next to their port. It sends a single OSC "/ping" packet to the app's host and port, so an address can be checked without starting VRChat. The log names the address the packet was sent to; UDP is fire-and-forget, so sending is all that can be confirmed.
 
-If the OSCQuery fallback advertises the wrong address — for example on a machine with several network adapters or a VPN — set "Advertised address override" in the top panel to the IPv4 address VRChat should be told about. Leave it blank for automatic detection, and note that a wrong value means VRChat will not find the app at all.
+If the OSCQuery fallback advertises the wrong address — for example on a machine with several network adapters or a VPN — set "Advertised address override" under "Advanced settings" in the top panel to the IPv4 address VRChat should be told about. Leave it blank for automatic detection, and note that a wrong value means VRChat will not find the app at all.
 
 Registered apps can be grouped into folders, created with the "Create Folder" button. Each folder is a collapsible section with Rename, Delete, and Start all / Stop all; apps without a folder stay under "Ungrouped". To move an app, drag it by the grip handle (six dots) at the right end of its row onto a folder section, or use the folder dropdown in the row. Folders only organize the list and do not change OSC relaying or trigger actions.
 
@@ -45,4 +45,4 @@ The relay listens on UDP port 9001 by default, the port VRChat sends OSC to. If 
 cargo build --release
 ```
 
-Produces a single exe. Settings are saved to config.json in the same folder as the exe.
+Produces a single exe. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.

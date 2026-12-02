@@ -17,7 +17,7 @@ const VIRTUAL_DESKTOP_TCP_PORT: u16 = 38840;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectionMethod {
     Oculus,
-    SteamLink,
+    SteamVr,
     VirtualDesktop,
     PicoConnect,
 }
@@ -26,7 +26,10 @@ impl fmt::Display for DetectionMethod {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Oculus => write!(f, "Oculus"),
-            Self::SteamLink => write!(f, "Steam Link"),
+            // The signal is vrcompositor, i.e. SteamVR is running. It
+            // cannot tell a wired headset from Steam Link streaming,
+            // so the label names SteamVR, not Steam Link.
+            Self::SteamVr => write!(f, "SteamVR"),
             Self::VirtualDesktop => write!(f, "Virtual Desktop"),
             Self::PicoConnect => write!(f, "PICO Connect"),
         }
@@ -131,19 +134,14 @@ fn watch_loop(
     }
 }
 
-/// Waits out one poll interval in short slices, returning true as soon
-/// as a stop is requested (or the sender is gone).
+/// Waits out one poll interval, returning true as soon as a stop is
+/// requested (or the sender is gone). A single recv_timeout is
+/// enough: it wakes the moment the stop is sent, so slicing the wait
+/// only added wakeups (20 per second at a 50 ms slice).
 fn wait_for_stop(stop_rx: &mpsc::Receiver<()>, interval: Duration) -> bool {
-    let deadline = std::time::Instant::now() + interval;
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        match stop_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return true,
-            Err(RecvTimeoutError::Timeout) => {}
-        }
+    match stop_rx.recv_timeout(interval) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
+        Err(RecvTimeoutError::Timeout) => false,
     }
 }
 
@@ -179,7 +177,7 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
     } else if pico_connect {
         Some(DetectionMethod::PicoConnect)
     } else if steamvr_running {
-        Some(DetectionMethod::SteamLink)
+        Some(DetectionMethod::SteamVr)
     } else {
         None
     };
@@ -283,10 +281,59 @@ impl PicoLogTailer {
         self.offset = 0;
         self.pending.clear();
         self.connected = false;
-        // The next file seen counts as a first poll again, so a log file
-        // that reappears is tailed from its end instead of being read
-        // from the start (an old start_link would read as a new connect).
+        // The next file seen counts as a first poll again, so a log
+        // file that reappears is seeded from its tail (see poll)
+        // instead of being read from the start.
         self.initialized = false;
+    }
+
+    fn apply_line(&mut self, line: &str) {
+        if line.contains("key: start_link,") {
+            self.connected = true;
+        } else if line.contains("type: DisconnectFromPeerDeviceRequest") {
+            self.connected = false;
+        }
+    }
+
+    fn ingest(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            self.apply_line(&line);
+        }
+    }
+
+    /// Seeds the connected state from the last chunk of a log file,
+    /// so a session that connected before this app started is not
+    /// missed: its start_link line sits near the end of the log.
+    /// Only the latest markers in the tail count, in file order.
+    fn seed_from_tail(&mut self, path: &Path) {
+        const TAIL_BYTES: u64 = 64 * 1024;
+
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let start = meta.len().saturating_sub(TAIL_BYTES);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines = text.split('\n');
+        if start > 0 {
+            // The first segment is the middle of a line; skip it.
+            lines.next();
+        }
+        for line in lines {
+            self.apply_line(line);
+        }
     }
 
     fn poll(&mut self) -> bool {
@@ -306,8 +353,12 @@ impl PicoLogTailer {
             self.current_file = Some(newest.clone());
             self.pending.clear();
             if is_first_poll {
-                // Start tailing from EOF on startup so stale logs don't trigger a false connect.
+                // Tail from EOF, but seed the state from the tail of
+                // the log first: a session that is already connected
+                // has its start_link behind us, and EOF-only tailing
+                // would report it as disconnected until it reconnects.
                 self.offset = fs::metadata(&newest).map(|m| m.len()).unwrap_or(0);
+                self.seed_from_tail(&newest);
                 return self.connected;
             }
             self.offset = 0;
@@ -336,17 +387,7 @@ impl PicoLogTailer {
             return self.connected;
         }
         self.offset += buf.len() as u64;
-        self.pending.extend_from_slice(&buf);
-
-        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            if line.contains("key: start_link,") {
-                self.connected = true;
-            } else if line.contains("type: DisconnectFromPeerDeviceRequest") {
-                self.connected = false;
-            }
-        }
+        self.ingest(&buf);
 
         self.connected
     }
@@ -384,4 +425,38 @@ fn find_newest_pico_log(dir: &Path) -> Option<PathBuf> {
         }
     }
     best.map(|(_, _, path)| path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_state(content: &str) -> bool {
+        let dir = std::env::temp_dir().join(format!(
+            "vrc_tool_switcher_pico_test_{}_{}",
+            std::process::id(),
+            content.len()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("pico_connect_test.log");
+        std::fs::write(&path, content).expect("write log");
+        let mut tailer = PicoLogTailer::default();
+        tailer.seed_from_tail(&path);
+        let connected = tailer.connected;
+        let _ = std::fs::remove_dir_all(&dir);
+        connected
+    }
+
+    #[test]
+    fn seed_reads_the_latest_marker_in_the_tail() {
+        // Connected, with no disconnect after: already-connected
+        // sessions are picked up at startup.
+        assert!(seed_state("noise\nkey: start_link, session\nmore\n"));
+        // A disconnect after the connect wins.
+        assert!(!seed_state(
+            "key: start_link, session\ntype: DisconnectFromPeerDeviceRequest\n"
+        ));
+        // No markers at all stays disconnected.
+        assert!(!seed_state("just noise\n"));
+    }
 }

@@ -79,6 +79,14 @@ struct ManagedProcess {
     name: String,
     exe_path: String,
     backend: ProcessBackend,
+    // Windows job object handle (as usize) holding this process, so
+    // Stop can terminate the whole tree, including programs a .bat or
+    // .py launch started under the tracked process. The job has no
+    // kill-on-close limit: closing the handle (app exit, or the entry
+    // being dropped after a natural exit) never kills the process.
+    // Always None on other platforms.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    job: Option<usize>,
 }
 
 impl ManagedProcess {
@@ -112,6 +120,17 @@ impl ManagedProcess {
     }
 
     fn kill(&mut self) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(job) = self.job {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+            if unsafe { TerminateJobObject(job as HANDLE, 1) } != 0 {
+                // The whole tree is terminated; reap the main process.
+                return self.reap_main();
+            }
+            // Fall through to the per-process kill.
+        }
         match &mut self.backend {
             ProcessBackend::Child(child) => {
                 child.kill().map_err(|err| err.to_string())?;
@@ -122,6 +141,55 @@ impl ManagedProcess {
             ProcessBackend::Shell(shell) => shell.kill(),
         }
     }
+
+    /// Waits for the main process after its whole job was terminated.
+    #[cfg(windows)]
+    fn reap_main(&mut self) -> Result<(), String> {
+        match &mut self.backend {
+            ProcessBackend::Child(child) => {
+                let _ = child.wait();
+                Ok(())
+            }
+            #[cfg(windows)]
+            ProcessBackend::Shell(shell) => {
+                shell.reap();
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+
+        if let Some(job) = self.job.take() {
+            // No kill-on-close limit was set on the job, so closing
+            // the handle leaves the processes running.
+            unsafe { CloseHandle(job as HANDLE) };
+        }
+    }
+}
+
+/// Creates a job object and assigns the process to it. Returns the
+/// job handle, or None when either step fails (the process then gets
+/// the plain per-process stop, as before). Assignment can fail for
+/// elevated processes and processes already in a restrictive job.
+#[cfg(windows)]
+fn job_for_process(process: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return None;
+    }
+    if unsafe { AssignProcessToJobObject(job, process) } == 0 {
+        unsafe { CloseHandle(job) };
+        return None;
+    }
+    Some(job as usize)
 }
 
 #[cfg(windows)]
@@ -154,7 +222,7 @@ impl ShellProcess {
 
     fn kill(&mut self) -> Result<(), String> {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+        use windows_sys::Win32::System::Threading::TerminateProcess;
 
         if self.handle == 0 {
             return Ok(());
@@ -166,12 +234,24 @@ impl ShellProcess {
             self.handle = 0;
             return Err(err.to_string());
         }
+        self.reap();
+        Ok(())
+    }
+
+    /// Waits for the process to end and closes its handle, without
+    /// terminating it (used after a job-wide termination).
+    fn reap(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        if self.handle == 0 {
+            return;
+        }
         unsafe {
             WaitForSingleObject(self.handle(), 5000);
             CloseHandle(self.handle());
         }
         self.handle = 0;
-        Ok(())
     }
 }
 
@@ -234,20 +314,33 @@ impl Launcher {
         }
 
         let args = build_args(&cfg.args_template, cfg.host.trim(), cfg.port, listen_port);
-        let working_dir = cfg
+        // With no working directory set, the app starts in the folder
+        // its file is in, not in whatever folder this launcher was
+        // started from (a login start has no meaningful one).
+        let explicit_wd = cfg
             .working_dir
             .as_deref()
             .map(str::trim)
             .filter(|wd| !wd.is_empty());
+        let default_wd;
+        let working_dir: Option<&str> = match explicit_wd {
+            Some(wd) => Some(wd),
+            None => {
+                default_wd = default_working_dir(exe);
+                default_wd.as_deref()
+            }
+        };
 
         #[cfg(windows)]
         if !is_direct_executable(exe) {
             match shell_start(exe, &args, working_dir) {
                 Ok(shell) => {
+                    let job = job_for_process(shell.handle());
                     let proc = ManagedProcess {
                         name: cfg.name.clone(),
                         exe_path: exe.to_string(),
                         backend: ProcessBackend::Shell(shell),
+                        job,
                     };
                     let pid = proc.pid();
                     self.processes.insert(id, proc);
@@ -268,16 +361,57 @@ impl Launcher {
 
         match cmd.spawn() {
             Ok(child) => {
+                #[cfg(windows)]
+                let job = {
+                    use std::os::windows::io::AsRawHandle;
+                    job_for_process(child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE)
+                };
+                #[cfg(not(windows))]
+                let job = None;
                 let proc = ManagedProcess {
                     name: cfg.name.clone(),
                     exe_path: exe.to_string(),
                     backend: ProcessBackend::Child(child),
+                    job,
                 };
                 let pid = proc.pid();
                 self.processes.insert(id, proc);
                 logger.push(format!("[{}] Started (PID: {pid}, {exe})", cfg.name));
             }
             Err(err) => {
+                // ERROR_ELEVATION_REQUIRED: the file's manifest asks
+                // for administrator rights, which CreateProcess cannot
+                // grant. ShellExecuteEx shows the UAC prompt instead.
+                // The elevated process runs outside this launcher's
+                // control: it is tracked for exit, but Stop cannot
+                // terminate it.
+                #[cfg(windows)]
+                if err.raw_os_error() == Some(740) {
+                    match shell_start(exe, &args, working_dir) {
+                        Ok(shell) => {
+                            let job = job_for_process(shell.handle());
+                            let proc = ManagedProcess {
+                                name: cfg.name.clone(),
+                                exe_path: exe.to_string(),
+                                backend: ProcessBackend::Shell(shell),
+                                job,
+                            };
+                            let pid = proc.pid();
+                            self.processes.insert(id, proc);
+                            logger.push(format!(
+                                "[{}] Started with administrator rights (PID: {pid}, {exe}). This launcher cannot stop it; exit it from the app itself",
+                                cfg.name
+                            ));
+                        }
+                        Err(shell_err) => {
+                            logger.push(format!(
+                                "[{}] Failed to start ({exe}): {shell_err}",
+                                cfg.name
+                            ));
+                        }
+                    }
+                    return;
+                }
                 logger.push(format!("[{}] Failed to start ({exe}): {err}", cfg.name));
             }
         }
@@ -395,6 +529,18 @@ fn shell_start(
     })
 }
 
+/// The folder a launched app starts in when its entry sets no
+/// working directory: the folder containing the app's file. None
+/// when the path has no parent (a bare file name), in which case the
+/// spawn keeps the inherited folder as before.
+fn default_working_dir(exe: &str) -> Option<String> {
+    let parent = Path::new(exe).parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.to_string_lossy().to_string())
+}
+
 const SRC_IP: &str = "127.0.0.1";
 
 /// Splits the template and expands OscRaw-compatible and legacy placeholders.
@@ -510,6 +656,21 @@ mod tests {
         assert!(!is_direct_executable(r"C:\tools\script.ps1"));
         assert!(!is_direct_executable(r"C:\tools\noextension"));
         assert!(!is_direct_executable(""));
+    }
+
+    #[test]
+    fn default_working_dir_is_the_files_folder() {
+        assert_eq!(
+            default_working_dir("C:/tools/app.exe"),
+            Some("C:/tools".to_string())
+        );
+        assert_eq!(
+            default_working_dir("C:/tools/sub dir/run.py"),
+            Some("C:/tools/sub dir".to_string())
+        );
+        // A bare file name has no folder to default to.
+        assert_eq!(default_working_dir("app.exe"), None);
+        assert_eq!(default_working_dir(""), None);
     }
 
     #[test]
