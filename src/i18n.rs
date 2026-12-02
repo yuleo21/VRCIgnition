@@ -1,0 +1,488 @@
+//! File-based localization. The string tables live in `locales/`
+//! next to the repository root as flat JSON objects (key -> text)
+//! and are embedded at build time, so the app needs no locale file
+//! at runtime. Only Japanese ships for now; the language is fixed
+//! to it, and the loader is shaped so a second locale file becomes
+//! one more entry in LOCALES plus one more embedded string.
+//!
+//! `t(key)` returns the localized text, or the key itself when the
+//! key is missing, so a gap shows up in the UI instead of failing
+//! silently. `tf(key, args)` additionally replaces `{name}`
+//! placeholders in the text. KEYS lists every key the code may ask
+//! for; a unit test asserts the shipped locale file contains all
+//! of them (and nothing the list does not know), so the table and
+//! the code cannot drift apart unnoticed.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+struct Locale {
+    code: &'static str,
+    json: &'static str,
+}
+
+const LOCALES: &[Locale] = &[Locale {
+    code: "ja",
+    json: include_str!("../locales/ja.json"),
+}];
+
+/// The fallback language, and the only one that ships for now.
+pub const DEFAULT_LANGUAGE: &str = "ja";
+
+static ACTIVE_LANGUAGE: OnceLock<String> = OnceLock::new();
+static STRINGS: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+/// Selects the active language. Called once at startup from the
+/// saved setting; a language with no shipped locale file falls
+/// back to the default. Later calls have no effect.
+pub fn init(language: &str) {
+    let code = if LOCALES.iter().any(|locale| locale.code == language) {
+        language
+    } else {
+        DEFAULT_LANGUAGE
+    };
+    let _ = ACTIVE_LANGUAGE.set(code.to_string());
+}
+
+fn strings() -> &'static HashMap<String, String> {
+    STRINGS.get_or_init(|| {
+        let code = ACTIVE_LANGUAGE
+            .get()
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_LANGUAGE);
+        let json = LOCALES
+            .iter()
+            .find(|locale| locale.code == code)
+            .map(|locale| locale.json)
+            .unwrap_or(LOCALES[0].json);
+        serde_json::from_str(json).unwrap_or_default()
+    })
+}
+
+/// The localized text for `key`, or the key itself when missing.
+pub fn t(key: &'static str) -> &'static str {
+    strings().get(key).map(String::as_str).unwrap_or(key)
+}
+
+/// `t` plus `{name}` placeholder replacement.
+pub fn tf(key: &'static str, args: &[(&str, &str)]) -> String {
+    let mut out = t(key).to_string();
+    for (name, value) in args {
+        out = out.replace(&format!("{{{name}}}"), value);
+    }
+    out
+}
+
+/// Every key the code may look up, in the locale file's order.
+/// Every key the code can look up, in one list. A unit test checks
+/// that the shipped locale contains all of them (and no extras),
+/// so a renamed or dropped key fails the test suite instead of
+/// silently showing the raw key in the UI. Used by the tests.
+#[allow(dead_code)]
+pub const KEYS: &[&str] = &[
+    "apps.add",
+    "apps.clear_selection",
+    "apps.create_folder",
+    "apps.drop_hint",
+    "apps.drop_hint_row",
+    "apps.empty",
+    "apps.folder_name_hint",
+    "apps.select_all",
+    "apps.start_selected",
+    "apps.stop_selected",
+    "apps.title",
+    "apps.undo_delete",
+    "apps.undo_delete_hover",
+    "apps.ungrouped",
+    "common.browse",
+    "common.cancel",
+    "common.connected",
+    "common.folder",
+    "common.not_connected",
+    "common.not_running",
+    "common.ok",
+    "common.running",
+    "common.stopped",
+    "conflict.dismiss",
+    "conflict.note_skipped",
+    "conflict.owner_none",
+    "conflict.text",
+    "conflict.use_fallback",
+    "ctx.hmd_connect",
+    "ctx.hmd_disconnect",
+    "ctx.preset",
+    "ctx.steamvr_start",
+    "ctx.steamvr_stop",
+    "ctx.vrchat_exit",
+    "ctx.vrchat_launch",
+    "ctx.vrchat_start",
+    "folder.delete",
+    "folder.rename",
+    "folder.start_all",
+    "folder.stop_all",
+    "instance.already_running",
+    "log.app.added_app",
+    "log.app.auto_failed",
+    "log.app.auto_fallback",
+    "log.app.auto_skipped_confirm",
+    "log.app.auto_skipped_self",
+    "log.app.auto_started",
+    "log.app.fallback_skip",
+    "log.app.folder_not_added",
+    "log.app.folder_rename_rejected",
+    "log.app.invalid_override",
+    "log.app.login_failed",
+    "log.app.login_registered",
+    "log.app.login_removed",
+    "log.app.no_apps",
+    "log.app.no_default_preset",
+    "log.app.no_packets",
+    "log.app.no_targets",
+    "log.app.port_held_by_other",
+    "log.app.preset_apps_starting",
+    "log.app.preset_deleted",
+    "log.app.preset_launching",
+    "log.app.preset_missing",
+    "log.app.preset_removed_before_start",
+    "log.app.preset_rename_empty",
+    "log.app.registered_file",
+    "log.app.relay_failed",
+    "log.app.restored",
+    "log.app.start_skipped",
+    "log.app.started_selected",
+    "log.app.stop_skipped",
+    "log.app.stopped_selected",
+    "log.app.tray_create_failed",
+    "log.app.tray_hidden",
+    "log.app.tray_icon_failed",
+    "log.app.vrchat_already_running",
+    "log.app.vrchat_launch_failed",
+    "log.app.vrchat_steam_launch",
+    "log.clear",
+    "log.config.backup_failed",
+    "log.config.backup_note",
+    "log.config.corrupt",
+    "log.config.invalid_port",
+    "log.config.read_failed",
+    "log.config.save_failed",
+    "log.config.serialize_failed",
+    "log.config.stale_port",
+    "log.copy",
+    "log.copy_hover",
+    "log.launcher.already_exited",
+    "log.launcher.already_running",
+    "log.launcher.empty_path",
+    "log.launcher.exited",
+    "log.launcher.shell_failed",
+    "log.launcher.shell_no_handle",
+    "log.launcher.shell_no_pid",
+    "log.launcher.start_failed",
+    "log.launcher.started",
+    "log.launcher.started_admin",
+    "log.launcher.status_check_failed",
+    "log.launcher.status_check_failed_plain",
+    "log.launcher.stop_failed",
+    "log.launcher.stop_failed_admin",
+    "log.launcher.stopped",
+    "log.oscquery.http_accept",
+    "log.oscquery.http_port_failed",
+    "log.oscquery.http_spawn_failed",
+    "log.oscquery.http_start_failed",
+    "log.oscquery.mdns_build_failed",
+    "log.oscquery.mdns_daemon_failed",
+    "log.oscquery.mdns_register_failed",
+    "log.platform.login_update_failed",
+    "log.platform.login_updated",
+    "log.relay.already_running",
+    "log.relay.bind_failed",
+    "log.relay.fallback_bind_failed",
+    "log.relay.fallback_port_read_failed",
+    "log.relay.fallback_started",
+    "log.relay.invalid_port",
+    "log.relay.port_in_use",
+    "log.relay.port_in_use_unknown",
+    "log.relay.resolve_failed",
+    "log.relay.resolve_none",
+    "log.relay.resolver_spawn_failed",
+    "log.relay.runtime_failed",
+    "log.relay.send_failed",
+    "log.relay.send_socket_failed",
+    "log.relay.skip_blocked",
+    "log.relay.sockets_failed",
+    "log.relay.started",
+    "log.relay.stopped",
+    "log.relay.stopped_fallback",
+    "log.relay.test_failed",
+    "log.relay.test_not_sent",
+    "log.relay.test_sent",
+    "log.relay.test_socket_failed",
+    "log.relay.thread_slow_stop",
+    "log.relay.thread_spawn_failed",
+    "log.relay.udp_recv_error",
+    "log.title",
+    "log.update.bad_installer",
+    "log.update.check_failed",
+    "log.update.download_failed",
+    "log.update.found",
+    "log.update.launch_failed",
+    "log.update.up_to_date",
+    "log.watcher.hmd_connected",
+    "log.watcher.hmd_disconnected",
+    "log.watcher.unknown",
+    "log.watcher.vrchat_exited",
+    "log.watcher.vrchat_started",
+    "platform.login_windows_only",
+    "platform.no_parent",
+    "platform.open_folder_failed",
+    "platform.open_windows_only",
+    "platform.reg_create_failed",
+    "platform.reg_delete_failed",
+    "platform.reg_set_failed",
+    "preset.apps_label",
+    "preset.default_suffix",
+    "preset.delete",
+    "preset.duplicate",
+    "preset.empty",
+    "preset.launch",
+    "preset.new",
+    "preset.new_hover",
+    "preset.no_apps",
+    "preset.note",
+    "preset.rename",
+    "preset.select_hover",
+    "preset.set_default",
+    "preset.title",
+    "row.args_hover",
+    "row.browse_hover",
+    "row.file_hint",
+    "row.grip_hover",
+    "row.port_hover",
+    "row.relay",
+    "row.relay_hover",
+    "row.remove",
+    "row.select_hover",
+    "row.use_osc",
+    "row.use_osc_hover",
+    "row.working_dir",
+    "settings.advanced",
+    "settings.advertised_override",
+    "settings.advertised_override_hint",
+    "settings.advertised_override_hover",
+    "settings.auto_fallback",
+    "settings.auto_fallback_hover",
+    "settings.auto_start_relay",
+    "settings.auto_start_relay_hover",
+    "settings.config_path",
+    "settings.minimize_to_tray",
+    "settings.minimize_to_tray_hover",
+    "settings.open_folder",
+    "settings.open_folder_hover",
+    "settings.start_on_login",
+    "settings.start_on_login_hover",
+    "settings.stop_on_exit",
+    "settings.stop_on_exit_hover",
+    "settings.version",
+    "stage.fetched",
+    "stage.receiving",
+    "stage.waiting",
+    "top.connected_method",
+    "top.hmd",
+    "top.listen_port",
+    "top.listen_port_hover",
+    "top.retry_fixed_port",
+    "top.running_fallback",
+    "top.start_relay",
+    "top.stop_relay",
+    "tray.exit",
+    "tray.show",
+    "update.available",
+    "update.balloon_text",
+    "update.balloon_title",
+    "update.check_button",
+    "update.check_hover",
+    "update.downloading",
+    "update.downloading_unknown",
+    "update.later",
+    "update.launching_installer",
+    "update.now",
+    "update.status_checking",
+    "update.status_failed",
+    "update.status_latest",
+    "vrchat.custom_options",
+    "vrchat.launch",
+    "vrchat.launch_default",
+    "vrchat.launch_default_hover",
+    "vrchat.launch_hover",
+    "vrchat.launcher_hint",
+    "vrchat.launcher_hover",
+    "vrchat.launcher_label",
+    "vrchat.not_tracked",
+    "vrchat.steam_open_failed",
+    "vrchat.steam_windows_only",
+    "vrchat.stop",
+    "vrchat.stop_hover",
+    "vrchat.target_detected",
+    "vrchat.target_missing_suffix",
+    "vrchat.target_steam",
+    "vrchat.target_steam_missing_suffix",
+    "args.desktop_mode",
+    "args.desktop_mode_hover",
+    "args.fps_cap",
+    "args.hint_default",
+    "args.fps_hover",
+    "args.profile",
+    "args.profile_hint",
+    "args.profile_hover",
+    "args.osc_custom",
+    "args.osc_custom_hover",
+    "args.osc_recv_label",
+    "args.osc_send_label",
+    "args.osc_send_port_field",
+    "args.port_word",
+    "args.priority",
+    "args.main_thread_priority",
+    "args.priority_hover",
+    "args.debug_gui",
+    "args.debug_gui_hover",
+    "args.sdk_log",
+    "args.sdk_log_hover",
+    "args.udon_log",
+    "args.udon_log_hover",
+    "args.midi_label",
+    "args.hint_optional",
+    "args.midi_hover",
+    "args.watch_worlds",
+    "args.watch_worlds_hover",
+    "args.watch_avatars",
+    "args.watch_avatars_hover",
+    "args.screen_width",
+    "args.screen_height",
+    "args.fullscreen_label",
+    "args.fullscreen_value",
+    "args.windowed_value",
+    "args.world_label",
+    "args.world_hint",
+    "args.world_hover",
+    "args.extra_label",
+    "args.extra_hint",
+    "args.extra_hover",
+    "args.invalid_numbers",
+    "args.osc_mismatch",
+    "row.name",
+    "row.host",
+    "row.port",
+    "row.test_packet",
+    "row.test_packet_hover",
+    "row.file",
+    "row.args",
+    "row.auto_header_empty",
+    "row.auto_header",
+    "row.order",
+    "row.up",
+    "row.up_hover",
+    "row.down",
+    "row.down_hover",
+    "row.start_on_launch",
+    "row.start_on_launch_hover",
+    "row.on_connect",
+    "row.on_disconnect",
+    "row.hmd",
+    "auto.start_on_launch",
+    "common.none",
+    "common.start",
+    "common.stop",
+    "preset.copy_suffix",
+    "preset.default_name",
+    "app_state.deleted_app",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_file_parses_and_covers_every_key() {
+        for locale in LOCALES {
+            let table: HashMap<String, String> = serde_json::from_str(locale.json)
+                .unwrap_or_else(|err| panic!("locale {} must parse: {err}", locale.code));
+            for key in KEYS {
+                assert!(
+                    table.contains_key(*key),
+                    "locale {} is missing key {key}",
+                    locale.code
+                );
+            }
+            for key in table.keys() {
+                assert!(
+                    KEYS.contains(&key.as_str()),
+                    "locale {} has key {key} that KEYS does not list",
+                    locale.code
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_returns_text_and_missing_key_returns_itself() {
+        assert_eq!(t("common.ok"), "OK");
+        assert_eq!(t("no.such.key"), "no.such.key");
+    }
+
+    #[test]
+    fn placeholders_are_replaced() {
+        let text = tf("update.available", &[("version", "1.2.3")]);
+        assert!(text.contains("1.2.3"), "text: {text}");
+        assert!(!text.contains("{version}"), "text: {text}");
+    }
+
+    /// Every key passed to t()/tf() anywhere in src/ must exist
+    /// in the Japanese locale. The scan reads the crate sources
+    /// from disk, so it only runs in the repo checkout (cargo
+    /// test), which is where key drift would be introduced.
+    #[test]
+    fn keys_used_in_code_exist_in_locale() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut used: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&src_dir).expect("src dir") {
+            let path = entry.expect("src entry").path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            // This file itself is skipped: it contains the needle
+            // literals, which would read as fake keys.
+            if path.file_name().is_some_and(|n| n == "i18n.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read source");
+            // Calls are often wrapped as `i18n::tf(\n "key", ...)`,
+            // so allow whitespace between the paren and the quote.
+            for needle in ["::tf(", "::t("] {
+                let mut rest = text.as_str();
+                while let Some(pos) = rest.find(needle) {
+                    rest = &rest[pos + needle.len()..];
+                    let after = rest.trim_start();
+                    if let Some(stripped) = after.strip_prefix('"') {
+                        if let Some(end) = stripped.find('"') {
+                            let key = &stripped[..end];
+                            if key
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
+                            {
+                                used.push(key.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!used.is_empty(), "scan found no keys; the scan is broken");
+        let map: HashMap<String, String> =
+            serde_json::from_str(LOCALES[0].json).expect("locale parses");
+        for key in &used {
+            assert!(
+                map.contains_key(key.as_str()),
+                "key used in code is missing from ja.json: {key}"
+            );
+        }
+    }
+}

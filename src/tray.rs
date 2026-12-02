@@ -26,6 +26,8 @@ impl TrayIcon {
         None
     }
 
+    pub fn show_balloon(&self, _title: &str, _text: &str) {}
+
     pub fn shutdown(self) {}
 }
 
@@ -76,6 +78,34 @@ impl TrayIcon {
     /// loop, and joining here would block the UI until the menu
     /// closes. The thread ends itself on the message; dropping the
     /// handle detaches it.
+    /// Shows a balloon tip on the tray icon (used for the update
+    /// notification, SPEC 2.11). Clicking the balloon raises the
+    /// main window (NIN_BALLOONUSERCLICK in the window proc). The
+    /// call is valid from this thread for the same reason as the
+    /// delete in shutdown(): the icon is identified by window
+    /// handle and id.
+    pub fn show_balloon(&self, title: &str, text: &str) {
+        use windows_sys::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIM_MODIFY, NIF_INFO, NIIF_INFO, NOTIFYICONDATAW,
+        };
+
+        fn copy_into<const N: usize>(dst: &mut [u16; N], text: &str) {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let count = units.len().min(N - 1);
+            dst[..count].copy_from_slice(&units[..count]);
+        }
+
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.hwnd as windows_sys::Win32::Foundation::HWND;
+        data.uID = TRAY_UID;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        copy_into(&mut data.szInfoTitle, title);
+        copy_into(&mut data.szInfo, text);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut data) };
+    }
+
     pub fn shutdown(mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -261,7 +291,11 @@ fn tray_wnd_proc(
     match msg {
         m if m == TRAY_CALLBACK => {
             let event = lparam as u32;
-            if event == WM_LBUTTONDBLCLK {
+            if event == windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK {
+                if let Some(shared) = unsafe { shared_ptr.as_ref() } {
+                    show_main_window(&shared.ctx);
+                }
+            } else if event == WM_LBUTTONDBLCLK {
                 if let Some(shared) = unsafe { shared_ptr.as_ref() } {
                     show_main_window(&shared.ctx);
                 }
@@ -336,8 +370,8 @@ fn show_tray_menu(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<usize> {
     if menu.is_null() {
         return None;
     }
-    let show_text = wide("Show");
-    let exit_text = wide("Exit");
+    let show_text = wide(crate::i18n::t("tray.show"));
+    let exit_text = wide(crate::i18n::t("tray.exit"));
     unsafe {
         AppendMenuW(menu, MF_STRING, MENU_SHOW, show_text.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_text.as_ptr());

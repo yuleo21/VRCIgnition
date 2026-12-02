@@ -14,9 +14,11 @@ use crate::app_state::{
 use crate::config::{
     self, AppConfig, DestinationConfig, TriggerAction, VrchatArgs, VrchatProfile, VrchatSettings,
 };
+use crate::i18n;
 use crate::launcher::Launcher;
 use crate::logger::Logger;
 use crate::platform;
+use crate::update::ReleaseInfo;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::tray::TrayIcon;
 use crate::vrchat;
@@ -78,28 +80,28 @@ impl VrchatArgsEditor {
     /// optional field falls back to unset; a port keeps its last
     /// value), so the editor marks it instead of letting the text
     /// and the effective value diverge silently.
-    fn invalid_number_fields(&self) -> Vec<&'static str> {
+    fn invalid_number_fields(&self) -> Vec<String> {
         let mut out = Vec::new();
         if !opt_u32_text_valid(&self.fps_text) {
-            out.push("FPS cap");
+            out.push(i18n::t("args.fps_cap").to_string());
         }
         if !opt_u32_text_valid(&self.profile_text) {
-            out.push("Client profile");
+            out.push(i18n::t("args.profile").to_string());
         }
         // The port fields only take part when custom OSC ports are
         // on; while off they are disabled and unused, so an old
         // invalid buffer there is not worth a note.
         if self.args.osc_override && !port_text_valid(&self.osc_in_text) {
-            out.push("VRChat receive port");
+            out.push(i18n::t("args.osc_recv_label").to_string());
         }
         if self.args.osc_override && !port_text_valid(&self.osc_out_text) {
-            out.push("VRChat send port");
+            out.push(i18n::t("args.osc_send_port_field").to_string());
         }
         if !opt_u32_text_valid(&self.width_text) {
-            out.push("Screen width");
+            out.push(i18n::t("args.screen_width").to_string());
         }
         if !opt_u32_text_valid(&self.height_text) {
-            out.push("Screen height");
+            out.push(i18n::t("args.screen_height").to_string());
         }
         out
     }
@@ -257,7 +259,61 @@ pub struct OscRelayApp {
     profile_editor: Option<VrchatArgsEditor>,
     renaming_profile: Option<usize>,
     profile_rename_buffer: String,
+    // Self-update (SPEC 2.11): runtime state plus the two values
+    // persisted in the config. ui_language is the language the
+    // installer chose (SPEC 2.12); it is resolved at startup and
+    // kept so the config snapshot writes it back.
+    update_state: UpdateState,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
+    update_status: Option<String>,
+    last_update_check_unix: u64,
+    dismissed_update_version: String,
+    ui_language: String,
+    balloon_shown_for: Option<String>,
 }
+
+/// Self-update state (SPEC 2.11). All network work runs on
+/// worker threads; their results arrive as UpdateEvents through
+/// a channel and are applied in update(), like the watcher's
+/// status changes.
+enum UpdateState {
+    Idle,
+    Checking,
+    Available(ReleaseInfo),
+    Downloading {
+        // Kept with the state: the version being downloaded, for
+        // the banner text and any later step that needs it.
+        #[allow(dead_code)]
+        info: ReleaseInfo,
+        done: u64,
+        total: Option<u64>,
+    },
+    Launching,
+}
+
+enum UpdateEvent {
+    CheckDone {
+        manual: bool,
+        result: Result<Option<ReleaseInfo>, String>,
+    },
+    Progress {
+        done: u64,
+        total: Option<u64>,
+    },
+    DownloadDone(PathBuf),
+    DownloadFailed(String),
+    DownloadBadInstaller,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// How often the automatic update check runs (SPEC 2.11).
+const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 enum PendingFolderAction {
     Rename { old: String, new: String },
@@ -304,6 +360,21 @@ impl OscRelayApp {
             let trimmed = vrchat_settings.exe_path_override.trim();
             !trimmed.is_empty() && !Path::new(trimmed).is_file()
         };
+
+        // The UI language: the saved value wins; while it is
+        // unset, the installer's recorded choice applies, and
+        // after that the default (Japanese, the only locale that
+        // ships). Only Japanese exists for now, so an "en" choice
+        // is stored but still yields the Japanese UI (SPEC 2.12).
+        let mut ui_language = loaded.config.ui_language.clone();
+        let language_filled = ui_language.is_empty();
+        if language_filled {
+            ui_language = platform::installer_language()
+                .unwrap_or_else(|| i18n::DEFAULT_LANGUAGE.to_string());
+        }
+        i18n::init(&ui_language);
+        let last_update_check_unix = loaded.config.last_update_check_unix;
+        let dismissed_update_version = loaded.config.dismissed_update_version.clone();
 
         let auto_oscquery_fallback = loaded.config.auto_oscquery_fallback;
         let advertised_address_override = loaded.config.advertised_address_override.clone();
@@ -398,23 +469,27 @@ impl OscRelayApp {
             profile_editor: None,
             renaming_profile: None,
             profile_rename_buffer: String::new(),
+            update_state: UpdateState::Idle,
+            update_rx: None,
+            update_status: None,
+            last_update_check_unix,
+            dismissed_update_version,
+            ui_language,
+            balloon_shown_for: None,
         };
 
-        if ids_assigned > 0 || defaults_normalized {
+        if ids_assigned > 0 || defaults_normalized || language_filled {
             app.mark_config_dirty();
         }
 
         if app.destinations.is_empty() {
-            app.logger.push(
-                "No apps registered. Use \"Add App\" or drag and drop a file to register one, then press \"Start Relay\" to forward OSC to it",
-            );
+            app.logger.push(i18n::t("log.app.no_apps"));
         }
 
         if app.minimize_to_tray {
             app.tray = TrayIcon::spawn(cc.egui_ctx.clone(), Arc::clone(&app.allow_exit));
             if app.tray.is_none() {
-                app.logger
-                    .push("Minimize to tray is on, but the tray icon could not be created");
+                app.logger.push(i18n::t("log.app.tray_icon_failed"));
             }
         }
         app
@@ -517,6 +592,9 @@ impl OscRelayApp {
             stop_apps_on_exit: self.stop_apps_on_exit,
             start_on_login: self.start_on_login,
             minimize_to_tray: self.minimize_to_tray,
+            last_update_check_unix: self.last_update_check_unix,
+            dismissed_update_version: self.dismissed_update_version.clone(),
+            ui_language: self.ui_language.clone(),
             folders: self.folders.clone(),
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
             vrchat: VrchatSettings {
@@ -607,9 +685,224 @@ impl OscRelayApp {
             .iter()
             .any(|d| d.config.use_osc && d.config.enabled);
         if !has_targets {
-            self.logger.push(
-                "Relay is running, but no app can receive OSC: enable \"Use OSC\" and \"Relay\" on an app to forward packets to it",
-            );
+            self.logger.push(i18n::t("log.app.no_targets"));
+        }
+    }
+
+    /// True when the automatic update check is due: never
+    /// checked, or the last successful check is over 24 hours old.
+    fn update_check_due(&self) -> bool {
+        self.last_update_check_unix == 0
+            || now_unix().saturating_sub(self.last_update_check_unix)
+                >= UPDATE_CHECK_INTERVAL_SECS
+    }
+
+    /// Starts a version check on a worker thread. `manual` checks
+    /// report their outcome next to the button as well as in the
+    /// log. Does nothing while a check or download is in flight.
+    fn start_update_check(&mut self, manual: bool, ctx: &egui::Context) {
+        if !matches!(self.update_state, UpdateState::Idle | UpdateState::Available(_)) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
+        self.update_rx = Some(rx);
+        self.update_state = UpdateState::Checking;
+        if manual {
+            self.update_status = Some(i18n::t("update.status_checking").to_string());
+        }
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("update-check".to_string())
+            .spawn(move || {
+                let result = crate::update::check_latest();
+                let _ = tx.send(UpdateEvent::CheckDone { manual, result });
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.update_state = UpdateState::Idle;
+            self.update_rx = None;
+            if manual {
+                self.update_status = Some(i18n::t("update.status_failed").to_string());
+            }
+        }
+    }
+
+    /// Downloads the available installer on a worker thread,
+    /// verifies it, and reports back; the launch itself happens
+    /// in poll_update_events so it can close the window cleanly.
+    fn start_update_download(&mut self, ctx: &egui::Context) {
+        let UpdateState::Available(info) = &self.update_state else {
+            return;
+        };
+        let info = info.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
+        self.update_rx = Some(rx);
+        self.update_state = UpdateState::Downloading {
+            info: info.clone(),
+            done: 0,
+            total: info.installer_size,
+        };
+        let ctx = ctx.clone();
+        let dest = std::env::temp_dir().join(&info.installer_name);
+        let spawned = std::thread::Builder::new()
+            .name("update-download".to_string())
+            .spawn(move || {
+                let progress_tx = tx.clone();
+                let progress_ctx = ctx.clone();
+                let mut progress = move |done: u64, total: Option<u64>| {
+                    let _ = progress_tx.send(UpdateEvent::Progress { done, total });
+                    progress_ctx.request_repaint();
+                };
+                let event = match crate::update::download(
+                    &info.installer_url,
+                    &dest,
+                    &mut progress,
+                ) {
+                    Ok(_) => {
+                        if crate::update::verify_installer(&dest, info.installer_size) {
+                            UpdateEvent::DownloadDone(dest)
+                        } else {
+                            UpdateEvent::DownloadBadInstaller
+                        }
+                    }
+                    Err(err) => UpdateEvent::DownloadFailed(err),
+                };
+                let _ = tx.send(event);
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.update_state = UpdateState::Idle;
+            self.update_rx = None;
+        }
+    }
+
+    /// Applies worker results. Runs every frame; the channel is
+    /// empty almost always, so this costs one try_recv per event.
+    fn poll_update_events(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        for event in events {
+            match event {
+                UpdateEvent::CheckDone { manual, result } => {
+                    self.update_rx = None;
+                    self.update_state = UpdateState::Idle;
+                    match result {
+                        Ok(info) => {
+                            self.last_update_check_unix = now_unix();
+                            self.mark_config_dirty();
+                            match info {
+                                Some(info) => {
+                                    self.logger.push(i18n::tf(
+                                        "log.update.found",
+                                        &[("version", &info.version)],
+                                    ));
+                                    if manual {
+                                        self.update_status = Some(i18n::tf(
+                                            "update.available",
+                                            &[("version", &info.version)],
+                                        ));
+                                    }
+                                    if info.version != self.dismissed_update_version {
+                                        if self.balloon_shown_for.as_deref()
+                                            != Some(info.version.as_str())
+                                        {
+                                            if let Some(tray) = &self.tray {
+                                                tray.show_balloon(
+                                                    i18n::t("update.balloon_title"),
+                                                    &i18n::tf(
+                                                        "update.balloon_text",
+                                                        &[("version", &info.version)],
+                                                    ),
+                                                );
+                                            }
+                                            self.balloon_shown_for =
+                                                Some(info.version.clone());
+                                        }
+                                        self.update_state =
+                                            UpdateState::Available(info);
+                                    }
+                                }
+                                None => {
+                                    if manual {
+                                        self.logger.push(i18n::tf(
+                                            "log.update.up_to_date",
+                                            &[(
+                                                "version",
+                                                env!("CARGO_PKG_VERSION"),
+                                            )],
+                                        ));
+                                        self.update_status = Some(
+                                            i18n::t("update.status_latest").to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.logger.push(i18n::tf(
+                                "log.update.check_failed",
+                                &[("error", &err)],
+                            ));
+                            if manual {
+                                self.update_status =
+                                    Some(i18n::t("update.status_failed").to_string());
+                            }
+                        }
+                    }
+                }
+                UpdateEvent::Progress { done, total } => {
+                    if let UpdateState::Downloading {
+                        done: d, total: t, ..
+                    } = &mut self.update_state
+                    {
+                        *d = done;
+                        if total.is_some() {
+                            *t = total;
+                        }
+                    }
+                }
+                UpdateEvent::DownloadDone(path) => {
+                    self.update_rx = None;
+                    match std::process::Command::new(&path).arg("/UPDATE").spawn() {
+                        Ok(_) => {
+                            self.update_state = UpdateState::Launching;
+                            // The installer waits for this process to
+                            // exit (the single-instance mutex), then
+                            // installs over the current copy and
+                            // relaunches it. Flush pending config
+                            // changes first; on_exit runs as usual.
+                            self.flush_config_save();
+                            self.allow_exit.store(true, Ordering::SeqCst);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            self.update_state = UpdateState::Idle;
+                            self.logger.push(i18n::tf(
+                                "log.update.launch_failed",
+                                &[("error", &err.to_string())],
+                            ));
+                        }
+                    }
+                }
+                UpdateEvent::DownloadFailed(err) => {
+                    self.update_rx = None;
+                    self.update_state = UpdateState::Idle;
+                    self.logger.push(i18n::tf(
+                        "log.update.download_failed",
+                        &[("error", &err)],
+                    ));
+                }
+                UpdateEvent::DownloadBadInstaller => {
+                    self.update_rx = None;
+                    self.update_state = UpdateState::Idle;
+                    self.logger.push(i18n::t("log.update.bad_installer"));
+                }
+            }
         }
     }
 
@@ -623,9 +916,7 @@ impl OscRelayApp {
             }
             StartOutcome::PortInUse(conflict) => {
                 if conflict.owner_is_self {
-                    self.logger.push(
-                        "Listen port is held by another VRC Ignition instance; not starting OSCQuery fallback",
-                    );
+                    self.logger.push(i18n::t("log.app.port_held_by_other"));
                 } else if self.auto_oscquery_fallback {
                     self.start_fallback_flow();
                 } else {
@@ -633,7 +924,7 @@ impl OscRelayApp {
                 }
             }
             StartOutcome::Failed => {
-                self.logger.push("Failed to start relay");
+                self.logger.push(i18n::t("log.app.relay_failed"));
             }
         }
     }
@@ -645,27 +936,21 @@ impl OscRelayApp {
     fn start_relay_on_launch(&mut self) {
         match self.relay.start(self.listen_port) {
             StartOutcome::Started => {
-                self.logger.push("Relay auto-start: started on launch");
+                self.logger.push(i18n::t("log.app.auto_started"));
                 self.log_no_relay_targets_hint();
             }
             StartOutcome::PortInUse(conflict) => {
                 if conflict.owner_is_self {
-                    self.logger.push(
-                        "Relay auto-start skipped: listen port is held by another VRC Ignition instance",
-                    );
+                    self.logger.push(i18n::t("log.app.auto_skipped_self"));
                 } else if self.auto_oscquery_fallback {
-                    self.logger.push(
-                        "Relay auto-start: listen port is in use, continuing with OSCQuery fallback",
-                    );
+                    self.logger.push(i18n::t("log.app.auto_fallback"));
                     self.start_fallback_flow();
                 } else {
-                    self.logger.push(
-                        "Relay auto-start skipped: listen port is in use and OSCQuery fallback needs confirmation",
-                    );
+                    self.logger.push(i18n::t("log.app.auto_skipped_confirm"));
                 }
             }
             StartOutcome::Failed => {
-                self.logger.push("Relay auto-start failed");
+                self.logger.push(i18n::t("log.app.auto_failed"));
             }
         }
     }
@@ -677,8 +962,9 @@ impl OscRelayApp {
         // address this run actually advertises.
         self.cached_advertised_ip = resolved.ip;
         if let Some(text) = &resolved.invalid {
-            self.logger.push(format!(
-                "Advertised address override \"{text}\" is not a valid IPv4 address; using the automatic address for this fallback"
+            self.logger.push(i18n::tf(
+                "log.app.invalid_override",
+                &[("text", text)],
             ));
         }
         let advertised_ip = resolved.ip;
@@ -698,9 +984,12 @@ impl OscRelayApp {
                     .map(|d| d.config.name.clone())
                     .collect();
                 for name in names {
-                    self.logger.push(format!(
-                        "App {name} points at listen port {}; it is skipped while OSCQuery fallback is active (duplicate delivery)",
-                        self.listen_port
+                    self.logger.push(i18n::tf(
+                        "log.app.fallback_skip",
+                        &[
+                            ("name", &name),
+                            ("port", &self.listen_port.to_string()),
+                        ],
                     ));
                 }
             }
@@ -763,8 +1052,9 @@ impl OscRelayApp {
     /// steam:// protocol is used and the launch is not tracked.
     fn launch_vrchat_with(&mut self, args: &VrchatArgs, context: &str) {
         if self.watcher.status().vrchat_running {
-            self.logger.push(format!(
-                "{context}: VRChat is already running; launch skipped (launch options do not apply to a running instance)"
+            self.logger.push(i18n::tf(
+                "log.app.vrchat_already_running",
+                &[("context", context)],
             ));
             return;
         }
@@ -781,11 +1071,14 @@ impl OscRelayApp {
             None => {
                 let url = vrchat::steam_launch_url(&arg_vec);
                 match vrchat::open_steam_url(&url) {
-                    Ok(()) => self.logger.push(format!(
-                        "{context}: VRChat.exe was not found, so VRChat was launched through Steam. This launch is not tracked: use VRChat's own exit to close it"
+                    Ok(()) => self.logger.push(i18n::tf(
+                        "log.app.vrchat_steam_launch",
+                        &[("context", context)],
                     )),
-                    Err(err) => self.logger
-                        .push(format!("{context}: failed to launch VRChat: {err}")),
+                    Err(err) => self.logger.push(i18n::tf(
+                        "log.app.vrchat_launch_failed",
+                        &[("context", context), ("error", &err)],
+                    )),
                 }
             }
         }
@@ -812,8 +1105,11 @@ impl OscRelayApp {
         } else {
             profile.args.clone()
         };
-        let context = format!("Preset {}", profile.name);
-        self.logger.push(format!("{context}: launching"));
+        let context = i18n::tf("ctx.preset", &[("name", &profile.name)]);
+        self.logger.push(i18n::tf(
+            "log.app.preset_launching",
+            &[("context", &context)],
+        ));
         // Start-set ids that no longer name an app are logged, not
         // dropped silently: they can linger between an app's removal
         // and the next save, or come from a hand-edited config.
@@ -831,10 +1127,13 @@ impl OscRelayApp {
                 .deleted_snapshot
                 .as_ref()
                 .map(|(cfg, _)| (cfg.id.as_str(), cfg.name.as_str()));
-            self.logger.push(format!(
-                "{context}: {} app(s) in its start set no longer exist and were skipped: {}",
-                missing.len(),
-                format_missing_preset_ids(&missing, deleted)
+            self.logger.push(i18n::tf(
+                "log.app.preset_missing",
+                &[
+                    ("context", &context),
+                    ("count", &missing.len().to_string()),
+                    ("ids", &format_missing_preset_ids(&missing, deleted)),
+                ],
             ));
         }
         for app_id in &profile.app_ids {
@@ -844,8 +1143,9 @@ impl OscRelayApp {
             }
         }
         if self.watcher.status().vrchat_running {
-            self.logger.push(format!(
-                "{context}: its apps are starting; VRChat launch skipped because VRChat is already running (launch options do not apply to a running instance)"
+            self.logger.push(i18n::tf(
+                "log.app.preset_apps_starting",
+                &[("context", &context)],
             ));
             return;
         }
@@ -880,8 +1180,9 @@ impl OscRelayApp {
                 .as_ref()
                 .map(|(cfg, _)| (cfg.id.as_str(), cfg.name.as_str()));
             let hint = format_preset_app_id(&app_id, deleted);
-            self.logger.push(format!(
-                "{context}: app {hint} in its start set was removed before it could be started"
+            self.logger.push(i18n::tf(
+                "log.app.preset_removed_before_start",
+                &[("context", &context), ("id", &hint)],
             ));
         }
         !self.pending_profile_start_ids.is_empty()
@@ -890,7 +1191,10 @@ impl OscRelayApp {
     fn apply_profile_action(&mut self, action: PendingProfileAction) {
         match action {
             PendingProfileAction::New => {
-                let name = format!("Preset {}", self.vrchat_profiles.len() + 1);
+                let name = i18n::tf(
+                    "preset.default_name",
+                    &[("n", &(self.vrchat_profiles.len() + 1).to_string())],
+                );
                 self.vrchat_profiles.push(VrchatProfile {
                     name,
                     args: self.vrchat_editor.args.clone(),
@@ -915,7 +1219,7 @@ impl OscRelayApp {
                             copy.args = editor.args.clone();
                         }
                     }
-                    copy.name = format!("{} copy", copy.name);
+                    copy.name = i18n::tf("preset.copy_suffix", &[("name", &copy.name)]);
                     copy.is_default = false;
                     self.vrchat_profiles.push(copy);
                     let new_idx = self.vrchat_profiles.len() - 1;
@@ -937,7 +1241,10 @@ impl OscRelayApp {
                         }
                     }
                     let removed = self.vrchat_profiles.remove(idx);
-                    self.logger.push(format!("Preset {} deleted", removed.name));
+                    self.logger.push(i18n::tf(
+                        "log.app.preset_deleted",
+                        &[("name", &removed.name)],
+                    ));
                     self.selected_profile = index_after_removal(self.selected_profile, idx);
                     // The rename target shifts with the list too:
                     // without this, deleting an earlier preset while
@@ -968,7 +1275,7 @@ impl OscRelayApp {
                     // Stay in edit mode so the name can be fixed,
                     // like folder rename.
                     self.logger
-                        .push("Preset rename rejected: the name is empty".to_string());
+                        .push(i18n::t("log.app.preset_rename_empty").to_string());
                 } else if let Some(profile) = self.vrchat_profiles.get_mut(idx) {
                     profile.name = new_name;
                     self.renaming_profile = None;
@@ -1019,9 +1326,9 @@ impl OscRelayApp {
             if let Some(id) = target_id {
                 if let Some(entry) = self.destinations.iter_mut().find(|d| d.id == id) {
                     retarget_entry_file(entry, &path);
-                    self.logger.push(format!(
-                        "[{}] Registered file: {path_str}",
-                        entry.config.name
+                    self.logger.push(i18n::tf(
+                        "log.app.registered_file",
+                        &[("name", &entry.config.name), ("path", &path_str)],
                     ));
                     changed = true;
                     continue;
@@ -1031,7 +1338,10 @@ impl OscRelayApp {
             let cfg = destination_from_file(&path, self.next_available_port());
             let id = self.alloc_id();
             self.destinations.push(DestinationEntry::from_config(id, cfg));
-            self.logger.push(format!("[{stem}] Added app: {path_str}"));
+            self.logger.push(i18n::tf(
+                "log.app.added_app",
+                &[("name", &stem), ("path", &path_str)],
+            ));
             changed = true;
         }
 
@@ -1120,9 +1430,9 @@ impl OscRelayApp {
                     self.launcher
                         .start(entry.id, &entry.config, self.listen_port, &self.logger);
                 } else if let Some(context) = context {
-                    self.logger.push(format!(
-                        "[{}] {context}: start skipped (already running)",
-                        entry.config.name
+                    self.logger.push(i18n::tf(
+                        "log.app.start_skipped",
+                        &[("name", &entry.config.name), ("context", context)],
                     ));
                 }
             }
@@ -1134,9 +1444,9 @@ impl OscRelayApp {
                     // "Not running" alone reads as if the app were
                     // closed; it may well be running, just not started
                     // by this launcher (which is why it is not stopped).
-                    self.logger.push(format!(
-                        "[{}] {context}: stop skipped (not started by this launcher)",
-                        entry.config.name
+                    self.logger.push(i18n::tf(
+                        "log.app.stop_skipped",
+                        &[("name", &entry.config.name), ("context", context)],
                     ));
                 }
             }
@@ -1178,14 +1488,12 @@ impl OscRelayApp {
         egui::TopBottomPanel::top("top_controls").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("Listen Port:");
+                ui.label(i18n::t("top.listen_port"));
                 let port_resp = ui.add_enabled(
                     !is_relay_running,
                     egui::TextEdit::singleline(&mut self.listen_port_text).desired_width(64.0),
                 );
-                let port_resp = port_resp.on_hover_text(
-                    "VRChat sends OSC to this port (default 9001). The relay listens here and forwards packets to the apps below. VRChat itself receives OSC on port 9000",
-                );
+                let port_resp = port_resp.on_hover_text(i18n::t("top.listen_port_hover"));
                 if port_resp.changed() {
                     if let Ok(p) = self.listen_port_text.trim().parse::<u16>() {
                         if p > 0 {
@@ -1202,7 +1510,7 @@ impl OscRelayApp {
                 }
 
                 if is_relay_running {
-                    if ui.button("Stop Relay").clicked() {
+                    if ui.button(i18n::t("top.stop_relay")).clicked() {
                         self.relay.stop();
                         self.fallback_ephemeral_port = None;
                     }
@@ -1213,24 +1521,27 @@ impl OscRelayApp {
                             .unwrap_or_else(|| "?".to_string());
                         ui.colored_label(
                             egui::Color32::from_rgb(80, 200, 120),
-                            format!("Running (OSCQuery fallback, UDP {ephemeral})"),
+                            i18n::tf("top.running_fallback", &[("port", &ephemeral)]),
                         );
                         if let Some(stage) = discovery_stage {
                             ui.label(stage.to_string());
                         }
-                        if ui.button("Retry fixed port").clicked() {
+                        if ui.button(i18n::t("top.retry_fixed_port")).clicked() {
                             self.relay.stop();
                             self.fallback_ephemeral_port = None;
                             self.start_relay_flow();
                         }
                     } else {
-                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 200, 120),
+                            i18n::t("common.running"),
+                        );
                     }
                 } else {
-                    if ui.button("Start Relay").clicked() {
+                    if ui.button(i18n::t("top.start_relay")).clicked() {
                         self.start_relay_flow();
                     }
-                    ui.colored_label(egui::Color32::GRAY, "Stopped");
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.stopped"));
                 }
 
                 ui.separator();
@@ -1238,45 +1549,54 @@ impl OscRelayApp {
                 ui.label(format!("TX: {}", self.relay.stats().tx()));
 
                 ui.separator();
-                ui.label("HMD:");
+                ui.label(i18n::t("top.hmd"));
                 if hmd_status.hmd_connected {
                     let text = match hmd_status.method {
-                        Some(method) => format!("Connected ({method})"),
-                        None => "Connected".to_string(),
+                        Some(method) => i18n::tf(
+                            "top.connected_method",
+                            &[("method", &method.to_string())],
+                        ),
+                        None => i18n::t("common.connected").to_string(),
                     };
                     ui.colored_label(egui::Color32::from_rgb(80, 200, 120), text);
                 } else {
-                    ui.colored_label(egui::Color32::GRAY, "Not connected");
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_connected"));
                 }
 
                 ui.separator();
-                ui.label("SteamVR:");
+                ui.label("SteamVR");
                 if hmd_status.steamvr_running {
-                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                    ui.colored_label(
+                        egui::Color32::from_rgb(80, 200, 120),
+                        i18n::t("common.running"),
+                    );
                 } else {
-                    ui.colored_label(egui::Color32::GRAY, "Not running");
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
                 }
 
                 ui.separator();
-                ui.label("VRChat:");
+                ui.label("VRChat");
                 if hmd_status.vrchat_running {
-                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                    ui.colored_label(
+                        egui::Color32::from_rgb(80, 200, 120),
+                        i18n::t("common.running"),
+                    );
                 } else {
-                    ui.colored_label(egui::Color32::GRAY, "Not running");
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
                 }
             });
 
             ui.horizontal(|ui| {
                 if ui
-                    .checkbox(&mut self.auto_start_relay, "Start relay automatically on launch")
-                    .on_hover_text("Start the relay when the app launches")
+                    .checkbox(&mut self.auto_start_relay, i18n::t("settings.auto_start_relay"))
+                    .on_hover_text(i18n::t("settings.auto_start_relay_hover"))
                     .changed()
                 {
                     self.mark_config_dirty();
                 }
             });
 
-            egui::CollapsingHeader::new("Advanced settings")
+            egui::CollapsingHeader::new(i18n::t("settings.advanced"))
                 .id_salt("advanced_settings")
                 .default_open(false)
                 .show(ui, |ui| {
@@ -1284,26 +1604,23 @@ impl OscRelayApp {
                         if ui
                             .checkbox(
                                 &mut self.auto_oscquery_fallback,
-                                "Auto OSCQuery fallback",
+                                i18n::t("settings.auto_fallback"),
                             )
-                            .on_hover_text(
-                                "Start OSCQuery fallback without asking when the listen port is in use",
-                            )
+                            .on_hover_text(i18n::t("settings.auto_fallback_hover"))
                             .changed()
                         {
                             self.mark_config_dirty();
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Advertised address override:");
+                        ui.label(i18n::t("settings.advertised_override"));
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.advertised_address_override)
                                 .desired_width(120.0)
-                                .hint_text("Automatic"),
+                                .hint_text(i18n::t("settings.advertised_override_hint")),
                         );
-                        let resp = resp.on_hover_text(
-                            "The IPv4 address the OSCQuery fallback advertises to VRChat (mDNS and HOST_INFO). Blank means automatic detection. Set it only when the automatic address is wrong, for example with several network adapters or a VPN. A wrong value breaks discovery silently: VRChat will not find this app",
-                        );
+                        let resp =
+                            resp.on_hover_text(i18n::t("settings.advertised_override_hover"));
                         if resp.changed() {
                             self.mark_config_dirty();
                         }
@@ -1317,11 +1634,9 @@ impl OscRelayApp {
                 if ui
                     .checkbox(
                         &mut self.stop_apps_on_exit,
-                        "Stop launched apps when VRC Ignition exits",
+                        i18n::t("settings.stop_on_exit"),
                     )
-                    .on_hover_text(
-                        "Stop every app this launcher started when the app itself exits, including VRChat when this launcher started it. Off: launched apps keep running",
-                    )
+                    .on_hover_text(i18n::t("settings.stop_on_exit_hover"))
                     .changed()
                 {
                     self.mark_config_dirty();
@@ -1330,17 +1645,15 @@ impl OscRelayApp {
                 {
                     ui.separator();
                     let login_resp = ui
-                        .checkbox(&mut self.start_on_login, "Start on Windows login")
-                        .on_hover_text(
-                            "Register VRC Ignition in the per-user Run key so it starts when you sign in",
-                        );
+                        .checkbox(&mut self.start_on_login, i18n::t("settings.start_on_login"))
+                        .on_hover_text(i18n::t("settings.start_on_login_hover"));
                     if login_resp.changed() {
                         match platform::set_start_on_login(self.start_on_login) {
                             Ok(()) => {
                                 self.logger.push(if self.start_on_login {
-                                    "Start on Windows login: registered in the Run key"
+                                    i18n::t("log.app.login_registered")
                                 } else {
-                                    "Start on Windows login: removed from the Run key"
+                                    i18n::t("log.app.login_removed")
                                 });
                                 self.mark_config_dirty();
                             }
@@ -1348,18 +1661,20 @@ impl OscRelayApp {
                                 // The registry does not match the checkbox;
                                 // put the flag back so the UI stays true.
                                 self.start_on_login = !self.start_on_login;
-                                self.logger.push(format!(
-                                    "Start on Windows login: setting not applied: {err}"
+                                self.logger.push(i18n::tf(
+                                    "log.app.login_failed",
+                                    &[("error", &err)],
                                 ));
                             }
                         }
                     }
                     ui.separator();
                     let tray_resp = ui
-                        .checkbox(&mut self.minimize_to_tray, "Minimize to tray on close")
-                        .on_hover_text(
-                            "Closing the window hides it to the notification area; use the tray icon's Exit to quit",
-                        );
+                        .checkbox(
+                            &mut self.minimize_to_tray,
+                            i18n::t("settings.minimize_to_tray"),
+                        )
+                        .on_hover_text(i18n::t("settings.minimize_to_tray_hover"));
                     if tray_resp.changed() {
                         self.mark_config_dirty();
                         if self.minimize_to_tray {
@@ -1369,9 +1684,8 @@ impl OscRelayApp {
                                     Arc::clone(&self.allow_exit),
                                 );
                                 if self.tray.is_none() {
-                                    self.logger.push(
-                                        "Tray icon could not be created; closing the window will exit",
-                                    );
+                                    self.logger
+                                        .push(i18n::t("log.app.tray_create_failed"));
                                 }
                             }
                         } else if let Some(tray) = self.tray.take() {
@@ -1383,14 +1697,17 @@ impl OscRelayApp {
 
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("Config: {}", self.config_path.display()))
-                        .weak()
-                        .small(),
+                    egui::RichText::new(i18n::tf(
+                        "settings.config_path",
+                        &[("path", &self.config_path.display().to_string())],
+                    ))
+                    .weak()
+                    .small(),
                 );
                 #[cfg(windows)]
                 if ui
-                    .button("Open folder")
-                    .on_hover_text("Open the folder containing the config file in Explorer")
+                    .button(i18n::t("settings.open_folder"))
+                    .on_hover_text(i18n::t("settings.open_folder_hover"))
                     .clicked()
                 {
                     if let Err(err) = platform::open_folder_of(&self.config_path) {
@@ -1399,35 +1716,122 @@ impl OscRelayApp {
                 }
             });
 
+            // Version and the manual update check (SPEC 2.11).
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(i18n::tf(
+                        "settings.version",
+                        &[("version", env!("CARGO_PKG_VERSION"))],
+                    ))
+                    .weak()
+                    .small(),
+                );
+                let checking = matches!(
+                    self.update_state,
+                    UpdateState::Checking | UpdateState::Downloading { .. }
+                );
+                if ui
+                    .add_enabled(!checking, egui::Button::new(i18n::t("update.check_button")))
+                    .on_hover_text(i18n::t("update.check_hover"))
+                    .clicked()
+                {
+                    self.start_update_check(true, ui.ctx());
+                }
+                if let Some(status) = &self.update_status {
+                    ui.label(egui::RichText::new(status.clone()).weak().small());
+                }
+            });
+
+            // The update banner (SPEC 2.11): an available update,
+            // a download in progress, or the installer hand-off.
+            // Snapshotted first: the buttons mutate the state.
+            enum UpdateBanner {
+                None,
+                Available(String),
+                Downloading(u64, Option<u64>),
+                Launching,
+            }
+            let banner = match &self.update_state {
+                UpdateState::Available(info)
+                    if info.version != self.dismissed_update_version =>
+                {
+                    UpdateBanner::Available(info.version.clone())
+                }
+                UpdateState::Downloading { done, total, .. } => {
+                    UpdateBanner::Downloading(*done, *total)
+                }
+                UpdateState::Launching => UpdateBanner::Launching,
+                _ => UpdateBanner::None,
+            };
+            match banner {
+                UpdateBanner::Available(version) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 200, 120),
+                            i18n::tf("update.available", &[("version", &version)]),
+                        );
+                        if ui.button(i18n::t("update.now")).clicked() {
+                            self.start_update_download(ui.ctx());
+                        }
+                        if ui.button(i18n::t("update.later")).clicked() {
+                            self.dismissed_update_version = version.clone();
+                            self.update_state = UpdateState::Idle;
+                            self.mark_config_dirty();
+                        }
+                    });
+                }
+                UpdateBanner::Downloading(done, total) => {
+                    let text = match total {
+                        Some(total) => i18n::tf(
+                            "update.downloading",
+                            &[
+                                ("done", &done.to_string()),
+                                ("total", &total.to_string()),
+                            ],
+                        ),
+                        None => i18n::tf(
+                            "update.downloading_unknown",
+                            &[("done", &done.to_string())],
+                        ),
+                    };
+                    ui.label(text);
+                }
+                UpdateBanner::Launching => {
+                    ui.label(i18n::t("update.launching_installer"));
+                }
+                UpdateBanner::None => {}
+            }
+
             if let Some(conflict) = self.pending_conflict.clone() {
                 ui.horizontal_wrapped(|ui| {
                     let owner_text = match &conflict.owner {
                         Some(owner) => {
                             format!("{} (PID {})", owner.process_name, owner.pid)
                         }
-                        None => {
-                            "no process (possibly a Windows excluded port range)".to_string()
-                        }
+                        None => i18n::t("conflict.owner_none").to_string(),
                     };
-                    let mut text = format!(
-                        "Listen port {} is in use by {owner_text}. VRChat will also send to that app. Use OSCQuery fallback instead? Or close that app, or change Listen Port above and press Start Relay again",
-                        conflict.port
+                    let mut text = i18n::tf(
+                        "conflict.text",
+                        &[
+                            ("port", &conflict.port.to_string()),
+                            ("owner", &owner_text),
+                        ],
                     );
                     let local_ip = self.effective_advertised_ip();
                     let has_port_destination = self.destinations.iter().any(|d| {
                         self.destination_points_at_listen_port(&d.config, local_ip)
                     });
                     if has_port_destination {
-                        text.push_str(&format!(
-                            " Note: app(s) on port {} will be skipped in fallback mode.",
-                            conflict.port
+                        text.push_str(&i18n::tf(
+                            "conflict.note_skipped",
+                            &[("port", &conflict.port.to_string())],
                         ));
                     }
                     ui.colored_label(egui::Color32::from_rgb(230, 200, 90), text);
-                    if ui.button("Use OSCQuery fallback").clicked() {
+                    if ui.button(i18n::t("conflict.use_fallback")).clicked() {
                         self.start_fallback_flow();
                     }
-                    if ui.button("Dismiss").clicked() {
+                    if ui.button(i18n::t("conflict.dismiss")).clicked() {
                         self.pending_conflict = None;
                     }
                 });
@@ -1444,14 +1848,14 @@ impl OscRelayApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.strong("Log");
+                    ui.strong(i18n::t("log.title"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Clear").clicked() {
+                        if ui.button(i18n::t("log.clear")).clicked() {
                             self.logger.clear();
                         }
                         if ui
-                            .button("Copy")
-                            .on_hover_text("Copy the whole log to the clipboard")
+                            .button(i18n::t("log.copy"))
+                            .on_hover_text(i18n::t("log.copy_hover"))
                             .clicked()
                         {
                             ui.ctx().copy_text(self.logger.text());
@@ -1498,33 +1902,34 @@ impl OscRelayApp {
         ui.horizontal(|ui| {
             ui.strong("VRChat");
             if hmd_status.vrchat_running {
-                ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                ui.colored_label(
+                    egui::Color32::from_rgb(80, 200, 120),
+                    i18n::t("common.running"),
+                );
                 if !tracked {
-                    ui.label(egui::RichText::new("(not started by this launcher)").weak());
+                    ui.label(egui::RichText::new(i18n::t("vrchat.not_tracked")).weak());
                 }
             } else {
-                ui.colored_label(egui::Color32::GRAY, "Not running");
+                ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
             }
             if ui
-                .button("Launch VRChat")
-                .on_hover_text("Start VRChat with the custom launch options below")
+                .button(i18n::t("vrchat.launch"))
+                .on_hover_text(i18n::t("vrchat.launch_hover"))
                 .clicked()
             {
                 *launch_manual = true;
             }
             if ui
-                .add_enabled(tracked, egui::Button::new("Stop VRChat"))
-                .on_hover_text(
-                    "Stop the VRChat this launcher started. A VRChat started any other way is closed from VRChat itself",
-                )
+                .add_enabled(tracked, egui::Button::new(i18n::t("vrchat.stop")))
+                .on_hover_text(i18n::t("vrchat.stop_hover"))
                 .clicked()
             {
                 *stop_vrchat = true;
             }
             if self.vrchat_profiles.iter().any(|p| p.is_default) {
                 if ui
-                    .button("Launch default preset")
-                    .on_hover_text("Start the default preset's apps and VRChat with its options")
+                    .button(i18n::t("vrchat.launch_default"))
+                    .on_hover_text(i18n::t("vrchat.launch_default_hover"))
                     .clicked()
                 {
                     *launch_default_profile = true;
@@ -1533,22 +1938,20 @@ impl OscRelayApp {
         });
 
         ui.horizontal(|ui| {
-            ui.label("VRChat launcher");
+            ui.label(i18n::t("vrchat.launcher_label"));
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.vrchat_exe_override)
                     .desired_width(430.0)
-                    .hint_text("Auto-detected from Steam"),
+                    .hint_text(i18n::t("vrchat.launcher_hint")),
             );
-            let resp = resp.on_hover_text(
-                "Path to the file that starts VRChat. Blank means auto-detection through the Steam install (registry and library folders). Detection prefers launch.exe, the Easy Anti-Cheat bootstrapper Steam itself runs; a path naming VRChat.exe uses the launch.exe in its folder when one is there, because VRChat.exe started directly runs in offline testing mode. A path that does not exist falls back to auto-detection",
-            );
+            let resp = resp.on_hover_text(i18n::t("vrchat.launcher_hover"));
             if resp.changed() {
                 *config_dirty = true;
             }
             if resp.lost_focus() {
                 self.refresh_vrchat_detection();
             }
-            if ui.button("Browse").clicked() {
+            if ui.button(i18n::t("common.browse")).clicked() {
                 if let Some(path) = pick_file_dialog() {
                     self.vrchat_exe_override = path.to_string_lossy().to_string();
                     self.refresh_vrchat_detection();
@@ -1559,16 +1962,19 @@ impl OscRelayApp {
         let override_missing = self.vrchat_override_missing;
         match &self.detected_vrchat_exe {
             Some(exe) => {
-                let mut text = format!("Launch target: {}", exe.display());
+                let mut text = i18n::tf(
+                    "vrchat.target_detected",
+                    &[("path", &exe.display().to_string())],
+                );
                 if override_missing {
-                    text.push_str(" (the path above was not found, so the detected one is used)");
+                    text.push_str(i18n::t("vrchat.target_missing_suffix"));
                 }
                 ui.label(egui::RichText::new(text).weak().small());
             }
             None => {
-                let mut text = "Launch target: Steam (no VRChat install found; launches through the steam:// protocol and is not tracked)".to_string();
+                let mut text = i18n::t("vrchat.target_steam").to_string();
                 if override_missing {
-                    text.push_str(" The path above was not found either");
+                    text.push_str(i18n::t("vrchat.target_steam_missing_suffix"));
                 }
                 ui.label(egui::RichText::new(text).weak().small());
             }
@@ -1590,7 +1996,7 @@ impl OscRelayApp {
             },
         };
 
-        egui::CollapsingHeader::new("Custom launch options")
+        egui::CollapsingHeader::new(i18n::t("vrchat.custom_options"))
             .id_salt("vrchat_custom_options")
             .default_open(false)
             .show(ui, |ui| {
@@ -1601,31 +2007,18 @@ impl OscRelayApp {
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.strong("Launch presets");
+            ui.strong(i18n::t("preset.title"));
             if ui
-                .button("New preset")
-                .on_hover_text(
-                    "Create a preset from the current custom launch options, then pick the apps it starts",
-                )
+                .button(i18n::t("preset.new"))
+                .on_hover_text(i18n::t("preset.new_hover"))
                 .clicked()
             {
                 profile_actions.push(PendingProfileAction::New);
             }
         });
-        ui.label(
-            egui::RichText::new(
-                "A preset is a copy of the launch options at creation time. Later changes to the custom setup or to a preset do not affect each other.",
-            )
-            .weak()
-            .small(),
-        );
+        ui.label(egui::RichText::new(i18n::t("preset.note")).weak().small());
         if self.vrchat_profiles.is_empty() {
-            ui.label(
-                egui::RichText::new(
-                    "No presets. A preset saves a set of launch options plus the apps to start together with VRChat.",
-                )
-                .weak(),
-            );
+            ui.label(egui::RichText::new(i18n::t("preset.empty")).weak());
         }
         for idx in 0..self.vrchat_profiles.len() {
             let selected = self.selected_profile == Some(idx);
@@ -1636,39 +2029,39 @@ impl OscRelayApp {
                         egui::TextEdit::singleline(&mut self.profile_rename_buffer)
                             .desired_width(160.0),
                     );
-                    if ui.button("OK").clicked() {
+                    if ui.button(i18n::t("common.ok")).clicked() {
                         profile_actions.push(PendingProfileAction::RenameOk(idx));
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(i18n::t("common.cancel")).clicked() {
                         self.renaming_profile = None;
                     }
                 } else {
                     let mut label = self.vrchat_profiles[idx].name.clone();
                     if is_default {
-                        label.push_str(" (default)");
+                        label.push_str(i18n::t("preset.default_suffix"));
                     }
                     if ui
                         .selectable_label(selected, label)
-                        .on_hover_text("Select this preset to edit its options and apps")
+                        .on_hover_text(i18n::t("preset.select_hover"))
                         .clicked()
                     {
                         profile_actions.push(PendingProfileAction::Select(idx));
                     }
-                    if ui.button("Launch").clicked() {
+                    if ui.button(i18n::t("preset.launch")).clicked() {
                         profile_actions.push(PendingProfileAction::Launch(idx));
                     }
                     if !is_default {
-                        if ui.button("Set default").clicked() {
+                        if ui.button(i18n::t("preset.set_default")).clicked() {
                             profile_actions.push(PendingProfileAction::SetDefault(idx));
                         }
                     }
-                    if ui.button("Duplicate").clicked() {
+                    if ui.button(i18n::t("preset.duplicate")).clicked() {
                         profile_actions.push(PendingProfileAction::Duplicate(idx));
                     }
-                    if ui.button("Rename").clicked() {
+                    if ui.button(i18n::t("preset.rename")).clicked() {
                         profile_actions.push(PendingProfileAction::RenameStart(idx));
                     }
-                    if ui.button("Delete").clicked() {
+                    if ui.button(i18n::t("preset.delete")).clicked() {
                         profile_actions.push(PendingProfileAction::Delete(idx));
                     }
                 }
@@ -1681,9 +2074,9 @@ impl OscRelayApp {
                         }
                     }
                     ui.add_space(2.0);
-                    ui.label("Apps to start with this preset:");
+                    ui.label(i18n::t("preset.apps_label"));
                     if self.destinations.is_empty() {
-                        ui.label(egui::RichText::new("No apps registered.").weak());
+                        ui.label(egui::RichText::new(i18n::t("preset.no_apps")).weak());
                     }
                     for dest_idx in 0..self.destinations.len() {
                         let dest_id = self.destinations[dest_idx].config.id.clone();
@@ -1722,9 +2115,7 @@ impl eframe::App for OscRelayApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             if !self.tray_hide_notice_logged {
                 self.tray_hide_notice_logged = true;
-                self.logger.push(
-                    "Minimized to tray. Double-click the tray icon to show the window again, or use Exit in the tray menu to quit",
-                );
+                self.logger.push(i18n::t("log.app.tray_hidden"));
             }
         }
 
@@ -1740,7 +2131,11 @@ impl eframe::App for OscRelayApp {
                 self.start_relay_on_launch();
             }
             self.queue_launch_apps();
+            if self.update_check_due() {
+                self.start_update_check(false, ctx);
+            }
         }
+        self.poll_update_events(ctx);
         if self.start_next_launch_app() {
             ctx.request_repaint();
         }
@@ -1765,8 +2160,8 @@ impl eframe::App for OscRelayApp {
         self.handle_trigger_transition(
             self.last_hmd_connected,
             hmd_status.hmd_connected,
-            "HMD connect",
-            "HMD disconnect",
+            i18n::t("ctx.hmd_connect"),
+            i18n::t("ctx.hmd_disconnect"),
             |c| c.on_hmd_connect,
             |c| c.on_hmd_disconnect,
         );
@@ -1775,8 +2170,8 @@ impl eframe::App for OscRelayApp {
         self.handle_trigger_transition(
             self.last_steamvr_running,
             hmd_status.steamvr_running,
-            "SteamVR start",
-            "SteamVR stop",
+            i18n::t("ctx.steamvr_start"),
+            i18n::t("ctx.steamvr_stop"),
             |c| c.on_steamvr_start,
             |c| c.on_steamvr_stop,
         );
@@ -1785,8 +2180,8 @@ impl eframe::App for OscRelayApp {
         self.handle_trigger_transition(
             self.last_vrchat_running,
             hmd_status.vrchat_running,
-            "VRChat start",
-            "VRChat exit",
+            i18n::t("ctx.vrchat_start"),
+            i18n::t("ctx.vrchat_exit"),
             |c| c.on_vrchat_start,
             |c| c.on_vrchat_stop,
         );
@@ -1807,9 +2202,7 @@ impl eframe::App for OscRelayApp {
                         let elapsed = started.elapsed();
                         if elapsed >= Duration::from_secs(30) {
                             if self.relay.stats().rx() == rx_at_start {
-                                self.logger.push(
-                                    "No OSC packets received yet. If VRChat is running, check that OSC is enabled in VRChat (Action Menu > Options > OSC)",
-                                );
+                                self.logger.push(i18n::t("log.app.no_packets"));
                             }
                             self.relay_rx_hint_done = true;
                         } else {
@@ -1895,14 +2288,14 @@ impl eframe::App for OscRelayApp {
                     &mut launch_default_profile,
                 );
                 ui.horizontal(|ui| {
-                    ui.strong("Apps");
-                    if ui.button("Add App").clicked() {
+                    ui.strong(i18n::t("apps.title"));
+                    if ui.button(i18n::t("apps.add")).clicked() {
                         self.add_app_from_dialog();
                     }
                     if self.deleted_snapshot.is_some() {
                         if ui
-                            .button("Undo delete")
-                            .on_hover_text("Restore the last deleted app")
+                            .button(i18n::t("apps.undo_delete"))
+                            .on_hover_text(i18n::t("apps.undo_delete_hover"))
                             .clicked()
                         {
                             undo_delete = true;
@@ -1911,42 +2304,41 @@ impl eframe::App for OscRelayApp {
                     if is_hovering_files {
                         ui.colored_label(
                             egui::Color32::from_rgb(90, 170, 255),
-                            "Drop on a row to set the file / drop on empty area to add new",
+                            i18n::t("apps.drop_hint_row"),
                         );
                     } else {
-                        ui.label(egui::RichText::new("Drag & drop a file to register").weak());
+                        ui.label(egui::RichText::new(i18n::t("apps.drop_hint")).weak());
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Folder");
+                    ui.label(i18n::t("common.folder"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_folder_text)
                             .desired_width(120.0)
-                            .hint_text("Folder name"),
+                            .hint_text(i18n::t("apps.folder_name_hint")),
                     );
-                    if ui.button("Create Folder").clicked() {
+                    if ui.button(i18n::t("apps.create_folder")).clicked() {
                         let name = self.new_folder_text.trim().to_string();
                         if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
                             self.new_folder_text.clear();
                             config_dirty = true;
                         } else {
-                            self.logger
-                                .push("Folder not added: name is empty or already exists");
+                            self.logger.push(i18n::t("log.app.folder_not_added"));
                         }
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Start selected").clicked() {
+                    if ui.button(i18n::t("apps.start_selected")).clicked() {
                         start_selected = true;
                     }
-                    if ui.button("Stop selected").clicked() {
+                    if ui.button(i18n::t("apps.stop_selected")).clicked() {
                         stop_selected = true;
                     }
                     ui.separator();
-                    if ui.button("Select all").clicked() {
+                    if ui.button(i18n::t("apps.select_all")).clicked() {
                         select_all = true;
                     }
-                    if ui.button("Clear selection").clicked() {
+                    if ui.button(i18n::t("apps.clear_selection")).clicked() {
                         clear_selection = true;
                     }
                 });
@@ -1955,12 +2347,7 @@ impl eframe::App for OscRelayApp {
                 ui.push_id("dest_scroll", |ui| {
                         if self.destinations.is_empty() {
                             ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "No apps. Click \"Add App\" or drop a file.",
-                                )
-                                .weak(),
-                            );
+                            ui.label(egui::RichText::new(i18n::t("apps.empty")).weak());
                             return;
                         }
 
@@ -2014,7 +2401,7 @@ impl eframe::App for OscRelayApp {
                                                         )
                                                         .desired_width(120.0),
                                                     );
-                                                    if ui.button("OK").clicked() {
+                                                    if ui.button(i18n::t("common.ok")).clicked() {
                                                         folder_actions.push(
                                                             PendingFolderAction::Rename {
                                                                 old: name.clone(),
@@ -2024,16 +2411,16 @@ impl eframe::App for OscRelayApp {
                                                             },
                                                         );
                                                     }
-                                                    if ui.button("Cancel").clicked() {
+                                                    if ui.button(i18n::t("common.cancel")).clicked() {
                                                         cancel_rename = true;
                                                     }
                                                 } else {
-                                                    if ui.button("Rename").clicked() {
+                                                    if ui.button(i18n::t("folder.rename")).clicked() {
                                                         self.renaming_folder =
                                                             Some(name.clone());
                                                         self.rename_buffer = name.clone();
                                                     }
-                                                    if ui.button("Delete folder").clicked() {
+                                                    if ui.button(i18n::t("folder.delete")).clicked() {
                                                         folder_actions.push(
                                                             PendingFolderAction::Delete(
                                                                 name.clone(),
@@ -2041,14 +2428,14 @@ impl eframe::App for OscRelayApp {
                                                         );
                                                     }
                                                     ui.separator();
-                                                    if ui.button("Start all").clicked() {
+                                                    if ui.button(i18n::t("folder.start_all")).clicked() {
                                                         folder_actions.push(
                                                             PendingFolderAction::StartAll(
                                                                 name.clone(),
                                                             ),
                                                         );
                                                     }
-                                                    if ui.button("Stop all").clicked() {
+                                                    if ui.button(i18n::t("folder.stop_all")).clicked() {
                                                         folder_actions.push(
                                                             PendingFolderAction::StopAll(
                                                                 name.clone(),
@@ -2098,7 +2485,8 @@ impl eframe::App for OscRelayApp {
                                             &mut current_row_rects,
                                         );
                                     } else {
-                                        let section = egui::CollapsingHeader::new("Ungrouped")
+                                        let section =
+                                            egui::CollapsingHeader::new(i18n::t("apps.ungrouped"))
                                             .id_salt("ungrouped_section")
                                             .default_open(true)
                                             .show(ui, |ui| {
@@ -2141,7 +2529,8 @@ impl eframe::App for OscRelayApp {
         }
         if launch_manual {
             let args = self.vrchat_editor.args.clone();
-            self.launch_vrchat_with(&args, "VRChat launch");
+            let context = i18n::t("ctx.vrchat_launch").to_string();
+            self.launch_vrchat_with(&args, &context);
         }
         if stop_vrchat {
             self.launcher.stop(VRCHAT_ENTRY_ID, "VRChat", &self.logger);
@@ -2149,9 +2538,7 @@ impl eframe::App for OscRelayApp {
         if launch_default_profile {
             match self.vrchat_profiles.iter().position(|p| p.is_default) {
                 Some(idx) => self.launch_profile(idx),
-                None => self.logger.push(
-                    "Launch default preset: no default preset is set, so nothing was launched",
-                ),
+                None => self.logger.push(i18n::t("log.app.no_default_preset")),
             }
         }
 
@@ -2200,7 +2587,10 @@ impl eframe::App for OscRelayApp {
                 let id = self.alloc_id();
                 let name = cfg.name.clone();
                 restore_deleted(&mut self.destinations, cfg, index, id);
-                self.logger.push(format!("[{name}] Restored deleted app"));
+                self.logger.push(i18n::tf(
+                    "log.app.restored",
+                    &[("name", &name)],
+                ));
                 config_dirty = true;
             }
         }
@@ -2242,7 +2632,10 @@ impl eframe::App for OscRelayApp {
                     count += 1;
                 }
             }
-            self.logger.push(format!("Started {count} selected app(s)"));
+            self.logger.push(i18n::tf(
+                "log.app.started_selected",
+                &[("count", &count.to_string())],
+            ));
         }
         if stop_selected {
             let mut count = 0;
@@ -2253,7 +2646,10 @@ impl eframe::App for OscRelayApp {
                     count += 1;
                 }
             }
-            self.logger.push(format!("Stopped {count} selected app(s)"));
+            self.logger.push(i18n::tf(
+                "log.app.stopped_selected",
+                &[("count", &count.to_string())],
+            ));
         }
 
         for action in folder_actions {
@@ -2272,8 +2668,9 @@ impl eframe::App for OscRelayApp {
                         config_dirty = true;
                     } else {
                         // Stay in edit mode so the name can be fixed.
-                        self.logger.push(format!(
-                            "Folder rename rejected: \"{new}\" is empty or already used"
+                        self.logger.push(i18n::tf(
+                            "log.app.folder_rename_rejected",
+                            &[("name", &new)],
                         ));
                     }
                 }
@@ -2379,40 +2776,36 @@ fn show_vrchat_args_editor(
     };
     ui.horizontal(|ui| {
         if ui
-            .checkbox(&mut editor.args.desktop_mode, "Desktop mode")
-            .on_hover_text("Forces desktop mode (--no-vr)")
+            .checkbox(&mut editor.args.desktop_mode, i18n::t("args.desktop_mode"))
+            .on_hover_text(i18n::t("args.desktop_mode_hover"))
             .changed()
         {
             changed = true;
         }
         ui.separator();
-        ui.label("FPS cap");
+        ui.label(i18n::t("args.fps_cap"));
         let fps_color = field_color(opt_u32_text_valid(&editor.fps_text));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.fps_text)
                 .desired_width(48.0)
-                .hint_text("Default")
+                .hint_text(i18n::t("args.hint_default"))
                 .text_color_opt(fps_color),
         );
-        let resp = resp.on_hover_text(
-            "--fps=X overrides the FPS cap. 0 removes the cap in desktop mode. Blank uses VRChat's default (90 on desktop, the headset's refresh rate in VR)",
-        );
+        let resp = resp.on_hover_text(i18n::t("args.fps_hover"));
         if resp.changed() {
             editor.sync_numbers();
             changed = true;
         }
         ui.separator();
-        ui.label("Client profile");
+        ui.label(i18n::t("args.profile"));
         let profile_color = field_color(opt_u32_text_valid(&editor.profile_text));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.profile_text)
                 .desired_width(32.0)
-                .hint_text("0")
+                .hint_text(i18n::t("args.profile_hint"))
                 .text_color_opt(profile_color),
         );
-        let resp = resp.on_hover_text(
-            "--profile=X launches with a different user profile, each with its own credentials. 0 is the default profile",
-        );
+        let resp = resp.on_hover_text(i18n::t("args.profile_hover"));
         if resp.changed() {
             editor.sync_numbers();
             changed = true;
@@ -2421,16 +2814,14 @@ fn show_vrchat_args_editor(
 
     ui.horizontal(|ui| {
         if ui
-            .checkbox(&mut editor.args.osc_override, "Custom OSC ports")
-            .on_hover_text(
-                "--osc=inPort:outIP:outPort changes where VRChat listens for OSC and where it sends OSC to",
-            )
+            .checkbox(&mut editor.args.osc_override, i18n::t("args.osc_custom"))
+            .on_hover_text(i18n::t("args.osc_custom_hover"))
             .changed()
         {
             changed = true;
         }
         ui.add_enabled_ui(editor.args.osc_override, |ui| {
-            ui.label("VRChat receives on port");
+            ui.label(i18n::t("args.osc_recv_label"));
             let osc_in_color = field_color(port_text_valid(&editor.osc_in_text));
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut editor.osc_in_text)
@@ -2447,7 +2838,7 @@ fn show_vrchat_args_editor(
                 // reformatting the listen port field does).
                 editor.osc_in_text = editor.args.osc_in_port.to_string();
             }
-            ui.label("VRChat sends to");
+            ui.label(i18n::t("args.osc_send_label"));
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut editor.args.osc_out_ip)
@@ -2457,7 +2848,7 @@ fn show_vrchat_args_editor(
             {
                 changed = true;
             }
-            ui.label("port");
+            ui.label(i18n::t("args.port_word"));
             let osc_out_color = field_color(port_text_valid(&editor.osc_out_text));
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut editor.osc_out_text)
@@ -2475,12 +2866,12 @@ fn show_vrchat_args_editor(
     });
 
     ui.horizontal(|ui| {
-        ui.label("Process priority");
+        ui.label(i18n::t("args.priority"));
         if priority_combo(ui, &format!("{id_prefix}_process_priority"), &mut editor.args.process_priority) {
             changed = true;
         }
         ui.separator();
-        ui.label("Main thread priority");
+        ui.label(i18n::t("args.main_thread_priority"));
         if priority_combo(
             ui,
             &format!("{id_prefix}_main_thread_priority"),
@@ -2492,26 +2883,22 @@ fn show_vrchat_args_editor(
 
     ui.horizontal(|ui| {
         if ui
-            .checkbox(&mut editor.args.debug_gui, "Debug GUI")
-            .on_hover_text("Enables the debug menu shortcuts (--enable-debug-gui)")
+            .checkbox(&mut editor.args.debug_gui, i18n::t("args.debug_gui"))
+            .on_hover_text(i18n::t("args.debug_gui_hover"))
             .changed()
         {
             changed = true;
         }
         if ui
-            .checkbox(&mut editor.args.sdk_log_levels, "SDK log levels")
-            .on_hover_text(
-                "Enables a large amount of additional logging (--enable-sdk-log-levels). Logs get very large and performance may drop; do not leave it on",
-            )
+            .checkbox(&mut editor.args.sdk_log_levels, i18n::t("args.sdk_log"))
+            .on_hover_text(i18n::t("args.sdk_log_hover"))
             .changed()
         {
             changed = true;
         }
         if ui
-            .checkbox(&mut editor.args.udon_debug_logging, "Udon debug logging")
-            .on_hover_text(
-                "Enables Udon heap and stack dumps (--enable-udon-debug-logging). Logs can get large in Udon worlds; do not leave it on",
-            )
+            .checkbox(&mut editor.args.udon_debug_logging, i18n::t("args.udon_log"))
+            .on_hover_text(i18n::t("args.udon_log_hover"))
             .changed()
         {
             changed = true;
@@ -2519,33 +2906,27 @@ fn show_vrchat_args_editor(
     });
 
     ui.horizontal(|ui| {
-        ui.label("MIDI device");
+        ui.label(i18n::t("args.midi_label"));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.args.midi_device)
                 .desired_width(150.0)
-                .hint_text("Optional"),
+                .hint_text(i18n::t("args.hint_optional")),
         );
-        let resp = resp.on_hover_text(
-            "--midi=deviceName makes VRChat search for a connected MIDI device whose name contains this text (partial match, case-insensitive)",
-        );
+        let resp = resp.on_hover_text(i18n::t("args.midi_hover"));
         if resp.changed() {
             changed = true;
         }
         ui.separator();
         if ui
-            .checkbox(&mut editor.args.watch_worlds, "Watch worlds")
-            .on_hover_text(
-                "Watches the SDK world build folder and joins new local worlds automatically (--watch-worlds)",
-            )
+            .checkbox(&mut editor.args.watch_worlds, i18n::t("args.watch_worlds"))
+            .on_hover_text(i18n::t("args.watch_worlds_hover"))
             .changed()
         {
             changed = true;
         }
         if ui
-            .checkbox(&mut editor.args.watch_avatars, "Watch avatars")
-            .on_hover_text(
-                "Watches the SDK test avatar folder and switches to updated test avatars automatically (--watch-avatars)",
-            )
+            .checkbox(&mut editor.args.watch_avatars, i18n::t("args.watch_avatars"))
+            .on_hover_text(i18n::t("args.watch_avatars_hover"))
             .changed()
         {
             changed = true;
@@ -2553,61 +2934,57 @@ fn show_vrchat_args_editor(
     });
 
     ui.horizontal(|ui| {
-        ui.label("Screen width");
+        ui.label(i18n::t("args.screen_width"));
         let width_color = field_color(opt_u32_text_valid(&editor.width_text));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.width_text)
                 .desired_width(56.0)
-                .hint_text("Default")
+                .hint_text(i18n::t("args.hint_default"))
                 .text_color_opt(width_color),
         );
         if resp.changed() {
             editor.sync_numbers();
             changed = true;
         }
-        ui.label("Screen height");
+        ui.label(i18n::t("args.screen_height"));
         let height_color = field_color(opt_u32_text_valid(&editor.height_text));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.height_text)
                 .desired_width(56.0)
-                .hint_text("Default")
+                .hint_text(i18n::t("args.hint_default"))
                 .text_color_opt(height_color),
         );
         if resp.changed() {
             editor.sync_numbers();
             changed = true;
         }
-        ui.label("Fullscreen");
+        ui.label(i18n::t("args.fullscreen_label"));
         if fullscreen_combo(ui, &format!("{id_prefix}_fullscreen"), &mut editor.args.fullscreen) {
             changed = true;
         }
     });
 
     ui.horizontal(|ui| {
-        ui.label("World");
+        ui.label(i18n::t("args.world_label"));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.args.world_link)
                 .desired_width(430.0)
-                .hint_text("vrchat://launch?id=wrld_... or a world ID"),
+                .hint_text(i18n::t("args.world_hint")),
         );
-        let resp = resp.on_hover_text(
-            "Join this world on launch. A full vrchat://launch link is used as pasted; a bare world ID (wrld_...) is wrapped into one; a vrchat.com launch URL copied from the website is converted into one",
-        );
+        let resp = resp.on_hover_text(i18n::t("args.world_hover"));
         if resp.changed() {
             changed = true;
         }
     });
 
     ui.horizontal(|ui| {
-        ui.label("Extra");
+        ui.label(i18n::t("args.extra_label"));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.args.extra_args)
                 .desired_width(430.0)
-                .hint_text("Extra launch options (free text)"),
+                .hint_text(i18n::t("args.extra_hint")),
         );
-        let resp = resp.on_hover_text(
-            "Any other launch options, written out in full. Split the Windows way (double quotes group words), like app arguments",
-        );
+        let resp = resp.on_hover_text(i18n::t("args.extra_hover"));
         if resp.changed() {
             changed = true;
         }
@@ -2617,9 +2994,9 @@ fn show_vrchat_args_editor(
     if !invalid.is_empty() {
         ui.colored_label(
             invalid_color,
-            format!(
-                "Invalid number in {}: the field is ignored",
-                invalid.join(", ")
+            i18n::tf(
+                "args.invalid_numbers",
+                &[("fields", &invalid.join(", "))],
             ),
         );
     }
@@ -2636,9 +3013,13 @@ fn show_vrchat_args_editor(
             {
                 ui.colored_label(
                     egui::Color32::from_rgb(230, 170, 60),
-                    format!(
-                        "VRChat sends OSC to {out_ip}:{}, but the relay listens on port {}: the relay will receive nothing unless the send port matches the listen port and the address is this computer",
-                        editor.args.osc_out_port, osc_check.listen_port
+                    i18n::tf(
+                        "args.osc_mismatch",
+                        &[
+                            ("ip", out_ip),
+                            ("port", &editor.args.osc_out_port.to_string()),
+                            ("listen", &osc_check.listen_port.to_string()),
+                        ],
                     ),
                 );
             }
@@ -2651,14 +3032,17 @@ fn show_vrchat_args_editor(
 fn priority_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<i32>) -> bool {
     let mut changed = false;
     let text = match value {
-        None => "Default".to_string(),
+        None => i18n::t("args.hint_default").to_string(),
         Some(v) => v.to_string(),
     };
     let resp = egui::ComboBox::from_id_salt(salt)
         .selected_text(text)
         .width(84.0)
         .show_ui(ui, |ui| {
-            if ui.selectable_value(value, None, "Default").changed() {
+            if ui
+                .selectable_value(value, None, i18n::t("args.hint_default"))
+                .changed()
+            {
                 changed = true;
             }
             for v in -2..=2_i32 {
@@ -2667,30 +3051,37 @@ fn priority_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<i32>) -> boo
                 }
             }
         });
-    resp.response.on_hover_text(
-        "Priority level from -2 (lowest) to 2 (highest). Setting priorities by hand can degrade performance or make the system unresponsive; leave at Default unless you know you need it",
-    );
+    resp.response.on_hover_text(i18n::t("args.priority_hover"));
     changed
 }
 
 fn fullscreen_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<bool>) -> bool {
     let mut changed = false;
     let text = match value {
-        None => "Default",
-        Some(true) => "Fullscreen",
-        Some(false) => "Windowed",
+        None => i18n::t("args.hint_default"),
+        Some(true) => i18n::t("args.fullscreen_value"),
+        Some(false) => i18n::t("args.windowed_value"),
     };
     egui::ComboBox::from_id_salt(salt)
         .selected_text(text)
         .width(96.0)
         .show_ui(ui, |ui| {
-            if ui.selectable_value(value, None, "Default").changed() {
+            if ui
+                .selectable_value(value, None, i18n::t("args.hint_default"))
+                .changed()
+            {
                 changed = true;
             }
-            if ui.selectable_value(value, Some(true), "Fullscreen").changed() {
+            if ui
+                .selectable_value(value, Some(true), i18n::t("args.fullscreen_value"))
+                .changed()
+            {
                 changed = true;
             }
-            if ui.selectable_value(value, Some(false), "Windowed").changed() {
+            if ui
+                .selectable_value(value, Some(false), i18n::t("args.windowed_value"))
+                .changed()
+            {
                 changed = true;
             }
         });
@@ -2737,9 +3128,9 @@ fn show_destination(
         ui.horizontal(|ui| {
             let use_osc = entry.config.use_osc;
             ui.checkbox(&mut entry.selected, "")
-                .on_hover_text("Select for bulk start/stop");
+                .on_hover_text(i18n::t("row.select_hover"));
 
-            ui.label("Name");
+            ui.label(i18n::t("row.name"));
             // The name field takes the space left over by the fixed-size
             // controls that follow it on this row.
             let tail_reserve = if use_osc { 710.0 } else { 532.0 };
@@ -2752,8 +3143,8 @@ fn show_destination(
             }
 
             if ui
-                .checkbox(&mut entry.config.use_osc, "Use OSC")
-                .on_hover_text("Include this app as an OSC relay destination")
+                .checkbox(&mut entry.config.use_osc, i18n::t("row.use_osc"))
+                .on_hover_text(i18n::t("row.use_osc_hover"))
                 .changed()
             {
                 actions.changed = true;
@@ -2761,8 +3152,8 @@ fn show_destination(
 
             if use_osc {
                 if ui
-                    .checkbox(&mut entry.config.enabled, "Relay")
-                    .on_hover_text("Enable/disable this app as a relay destination")
+                    .checkbox(&mut entry.config.enabled, i18n::t("row.relay"))
+                    .on_hover_text(i18n::t("row.relay_hover"))
                     .changed()
                 {
                     actions.changed = true;
@@ -2770,7 +3161,7 @@ fn show_destination(
             }
 
             ui.add_enabled_ui(use_osc, |ui| {
-                ui.label("Host");
+                ui.label(i18n::t("row.host"));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut entry.config.host)
@@ -2782,14 +3173,12 @@ fn show_destination(
                 }
             });
 
-            ui.label("Port");
+            ui.label(i18n::t("row.port"));
             let port_resp = ui.add_enabled(
                 use_osc,
                 egui::TextEdit::singleline(&mut entry.port_text).desired_width(56.0),
             );
-            let port_resp = port_resp.on_hover_text(
-                "The port this app receives OSC on. The relay sends forwarded packets here — this is the app's own port, not a VRChat port (VRChat sends to the listen port above and receives on 9000)",
-            );
+            let port_resp = port_resp.on_hover_text(i18n::t("row.port_hover"));
             if port_resp.changed() {
                 if let Ok(p) = entry.port_text.trim().parse::<u16>() {
                     if p > 0 {
@@ -2804,10 +3193,8 @@ fn show_destination(
 
             if use_osc {
                 if ui
-                    .button("Send test packet")
-                    .on_hover_text(
-                        "Send one OSC /ping packet to this app's host and port to check the address is reachable",
-                    )
+                    .button(i18n::t("row.test_packet"))
+                    .on_hover_text(i18n::t("row.test_packet_hover"))
                     .clicked()
                 {
                     actions.test_packet = true;
@@ -2817,18 +3204,21 @@ fn show_destination(
             ui.separator();
 
             if is_proc_running {
-                ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
-                if ui.button("Stop").clicked() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(80, 200, 120),
+                    i18n::t("common.running"),
+                );
+                if ui.button(i18n::t("common.stop")).clicked() {
                     actions.stop = true;
                 }
             } else {
-                ui.colored_label(egui::Color32::GRAY, "Stopped");
-                if ui.button("Start").clicked() {
+                ui.colored_label(egui::Color32::GRAY, i18n::t("common.stopped"));
+                if ui.button(i18n::t("common.start")).clicked() {
                     actions.start = true;
                 }
             }
 
-            if ui.button("Remove").clicked() {
+            if ui.button(i18n::t("row.remove")).clicked() {
                 actions.remove = true;
             }
 
@@ -2840,7 +3230,7 @@ fn show_destination(
                 response.dnd_set_drag_payload(entry.id);
                 let response = response
                     .on_hover_cursor(egui::CursorIcon::Grab)
-                    .on_hover_text("Drag to move to a folder");
+                    .on_hover_text(i18n::t("row.grip_hover"));
                 if response.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
@@ -2856,7 +3246,7 @@ fn show_destination(
         });
 
         ui.horizontal(|ui| {
-            ui.label("File");
+            ui.label(i18n::t("row.file"));
             // The path field takes the space left over by the Browse
             // button and the Args and Working Dir controls that follow
             // it on this row.
@@ -2865,7 +3255,7 @@ fn show_destination(
                 .add(
                     egui::TextEdit::singleline(&mut entry.config.exe_path)
                         .desired_width(file_width)
-                        .hint_text("file path (drop supported)"),
+                        .hint_text(i18n::t("row.file_hint")),
                 )
                 .changed()
             {
@@ -2873,8 +3263,8 @@ fn show_destination(
             }
 
             if ui
-                .button("Browse")
-                .on_hover_text("Pick a file to replace this app's file")
+                .button(i18n::t("common.browse"))
+                .on_hover_text(i18n::t("row.browse_hover"))
                 .clicked()
             {
                 if let Some(path) = pick_file_dialog() {
@@ -2883,25 +3273,23 @@ fn show_destination(
                 }
             }
 
-            ui.label("Args");
+            ui.label(i18n::t("row.args"));
             let args_resp = ui.add(
                 egui::TextEdit::singleline(&mut entry.config.args_template)
                     .desired_width(170.0)
                     .hint_text("{RcvIp} {RcvPort}"),
             );
-            let args_resp = args_resp.on_hover_text(
-                "Placeholders replaced at launch: {RcvIp} and {RcvPort} are this app's OSC receive address, {SrcIp} and {SrcPort} are the relay's listen address, and {host} and {port} are legacy aliases of {RcvIp} and {RcvPort}",
-            );
+            let args_resp = args_resp.on_hover_text(i18n::t("row.args_hover"));
             if args_resp.changed() {
                 actions.changed = true;
             }
 
-            ui.label("Working Dir");
+            ui.label(i18n::t("row.working_dir"));
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut entry.working_dir_text)
                         .desired_width(150.0)
-                        .hint_text("Optional"),
+                        .hint_text(i18n::t("args.hint_optional")),
                 )
                 .changed()
             {
@@ -2919,9 +3307,9 @@ fn show_destination(
         let header = if summary.is_empty() {
             // Name the feature while nothing is set yet, so the
             // collapsed section is not a bare "Automation".
-            "Automation (auto start/stop on HMD, SteamVR and VRChat events)".to_string()
+            i18n::t("row.auto_header_empty").to_string()
         } else {
-            format!("Automation: {summary}")
+            i18n::tf("row.auto_header", &[("summary", &summary)])
         };
         let mut automation_changed = false;
         let mut move_up = false;
@@ -2931,17 +3319,17 @@ fn show_destination(
             .default_open(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Order");
+                    ui.label(i18n::t("row.order"));
                     if ui
-                        .add_enabled(can_move_up, egui::Button::new("Up"))
-                        .on_hover_text("Move this app up in the list")
+                        .add_enabled(can_move_up, egui::Button::new(i18n::t("row.up")))
+                        .on_hover_text(i18n::t("row.up_hover"))
                         .clicked()
                     {
                         move_up = true;
                     }
                     if ui
-                        .add_enabled(can_move_down, egui::Button::new("Down"))
-                        .on_hover_text("Move this app down in the list")
+                        .add_enabled(can_move_down, egui::Button::new(i18n::t("row.down")))
+                        .on_hover_text(i18n::t("row.down_hover"))
                         .clicked()
                     {
                         move_down = true;
@@ -2949,8 +3337,11 @@ fn show_destination(
                 });
                 ui.horizontal(|ui| {
                     if ui
-                        .checkbox(&mut entry.config.start_on_launch, "Start on launch")
-                        .on_hover_text("Start this app when VRC Ignition launches")
+                        .checkbox(
+                            &mut entry.config.start_on_launch,
+                            i18n::t("row.start_on_launch"),
+                        )
+                        .on_hover_text(i18n::t("row.start_on_launch_hover"))
                         .changed()
                     {
                         automation_changed = true;
@@ -2962,11 +3353,11 @@ fn show_destination(
                     .spacing([8.0, 4.0])
                     .show(ui, |ui| {
                         ui.label("");
-                        ui.label("On connect / start");
-                        ui.label("On disconnect / stop");
+                        ui.label(i18n::t("row.on_connect"));
+                        ui.label(i18n::t("row.on_disconnect"));
                         ui.end_row();
 
-                        ui.label("HMD");
+                        ui.label(i18n::t("row.hmd"));
                         if trigger_combo_cell(
                             ui,
                             (entry.id, "hmd_connect"),
@@ -3025,7 +3416,7 @@ fn show_destination(
         actions.move_down = move_down;
 
         ui.horizontal(|ui| {
-            ui.label("Folder");
+            ui.label(i18n::t("common.folder"));
             let mut selected =
                 if !entry.config.folder.is_empty() && folders.iter().any(|f| f == &entry.config.folder) {
                     entry.config.folder.clone()
@@ -3033,7 +3424,7 @@ fn show_destination(
                     String::new()
                 };
             let selected_text = if selected.is_empty() {
-                "Ungrouped".to_string()
+                i18n::t("apps.ungrouped").to_string()
             } else {
                 selected.clone()
             };
@@ -3043,7 +3434,11 @@ fn show_destination(
                 .width(140.0)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_value(&mut selected, String::new(), "Ungrouped")
+                        .selectable_value(
+                            &mut selected,
+                            String::new(),
+                            i18n::t("apps.ungrouped"),
+                        )
                         .changed()
                     {
                         picked = true;
@@ -3098,15 +3493,15 @@ fn trigger_combo_cell(
 fn automation_summary(cfg: &DestinationConfig) -> String {
     let mut parts = Vec::new();
     if cfg.start_on_launch {
-        parts.push("Start on launch".to_string());
+        parts.push(i18n::t("auto.start_on_launch").to_string());
     }
     for (label, action) in [
-        ("HMD connect", cfg.on_hmd_connect),
-        ("HMD disconnect", cfg.on_hmd_disconnect),
-        ("SteamVR start", cfg.on_steamvr_start),
-        ("SteamVR stop", cfg.on_steamvr_stop),
-        ("VRChat start", cfg.on_vrchat_start),
-        ("VRChat stop", cfg.on_vrchat_stop),
+        (i18n::t("ctx.hmd_connect"), cfg.on_hmd_connect),
+        (i18n::t("ctx.hmd_disconnect"), cfg.on_hmd_disconnect),
+        (i18n::t("ctx.steamvr_start"), cfg.on_steamvr_start),
+        (i18n::t("ctx.steamvr_stop"), cfg.on_steamvr_stop),
+        (i18n::t("ctx.vrchat_start"), cfg.on_vrchat_start),
+        (i18n::t("ctx.vrchat_exit"), cfg.on_vrchat_stop),
     ] {
         if action != TriggerAction::None {
             parts.push(format!("{label} {}", action.label()));
@@ -3231,18 +3626,18 @@ mod tests {
         cfg.on_steamvr_stop = TriggerAction::Start;
         assert_eq!(
             automation_summary(&cfg),
-            "HMD connect Start, SteamVR stop Start"
+            "HMD 接続 開始, SteamVR 終了 開始"
         );
         cfg.start_on_launch = true;
         assert_eq!(
             automation_summary(&cfg),
-            "Start on launch, HMD connect Start, SteamVR stop Start"
+            "起動時に開始, HMD 接続 開始, SteamVR 終了 開始"
         );
         cfg.on_vrchat_start = TriggerAction::Start;
         cfg.on_vrchat_stop = TriggerAction::Stop;
         assert_eq!(
             automation_summary(&cfg),
-            "Start on launch, HMD connect Start, SteamVR stop Start, VRChat start Start, VRChat stop Stop"
+            "起動時に開始, HMD 接続 開始, SteamVR 終了 開始, VRChat 開始 開始, VRChat 終了 停止"
         );
     }
 }

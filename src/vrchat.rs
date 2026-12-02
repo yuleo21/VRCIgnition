@@ -397,16 +397,16 @@ pub fn open_steam_url(url: &str) -> Result<(), String> {
     if (result as usize) > 32 {
         Ok(())
     } else {
-        Err(format!(
-            "Failed to open the Steam URL (ShellExecute code {})",
-            result as usize
+        Err(crate::i18n::tf(
+            "vrchat.steam_open_failed",
+            &[("code", &(result as usize).to_string())],
         ))
     }
 }
 
 #[cfg(not(windows))]
 pub fn open_steam_url(_url: &str) -> Result<(), String> {
-    Err("Steam protocol launch is only available on Windows".to_string())
+    Err(crate::i18n::t("vrchat.steam_windows_only").to_string())
 }
 
 #[cfg(test)]

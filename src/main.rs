@@ -3,6 +3,7 @@
 mod app;
 mod app_state;
 mod config;
+mod i18n;
 mod instance;
 mod launcher;
 mod logger;
@@ -11,6 +12,7 @@ mod platform;
 mod portowner;
 mod relay;
 mod tray;
+mod update;
 mod vrchat;
 mod watcher;
 

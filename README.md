@@ -22,7 +22,7 @@ VRChat starting and exiting are automation events too: each app can Start or Sto
 
 Closing the launcher leaves launched apps running by default. To stop them when the launcher exits, turn on "Stop launched apps when VRC Ignition exits".
 
-The settings area shows where the config file lives, with an "Open folder" button that opens that folder in Explorer.
+The settings area shows where the config file lives, with an "Open folder" button that opens that folder in Explorer. It also shows the current version with a "Check for updates" button: the app checks the GitHub Releases of this repository for a newer version (at startup when the last successful check is over 24 hours old, and on demand from that button), and when one exists it says so with a tray balloon tip and a banner in the window. "Update now" in the banner downloads the release installer, verifies it, and hands over to it — the app closes, the installer updates the installed copy and relaunches it, with no manual download step. (The checks read the Releases through the anonymous GitHub API, so they only return results once the repository's releases are public.) The interface is in Japanese; its strings live in locales/ja.json in the repository.
 
 Two Windows-only options sit next to it. "Start on Windows login" registers the app in the per-user Run key (and unregisters it when turned off); if the exe moves, the entry is updated on the next start. "Minimize to tray on close" puts an icon in the notification area: closing the window hides it there, double-clicking the icon brings it back, and the icon's menu has Show and Exit.
 
@@ -46,7 +46,7 @@ The relay listens on UDP port 9001 by default, the port VRChat sends OSC to. If 
 
 ## Install
 
-The installer is the published form: download VRCIgnition-Setup from the Releases page and run it. It installs per-user (no administrator rights) into %LOCALAPPDATA%\Programs\VRC Ignition, adds a Start Menu shortcut (a desktop shortcut is optional), and registers an uninstaller in Apps & Features. config.json lives next to the exe in the install folder. Running the installer when the app is already installed offers Repair (reinstalls the program files; settings are preserved) or Uninstall. Uninstalling removes the program files and asks whether to remove the settings as well (default: keep them).
+The installer is the published form: download VRCIgnition-Setup from the Releases page and run it. It first offers a language choice (English or Japanese, remembered for later runs and for the uninstaller). It installs per-user (no administrator rights) into %LOCALAPPDATA%\Programs\VRC Ignition, adds a Start Menu shortcut (a desktop shortcut is optional), and registers an uninstaller in Apps & Features. config.json lives next to the exe in the install folder. Running the installer when the app is already installed offers Repair (reinstalls the program files; settings are preserved) or Uninstall. Uninstalling removes the program files and asks whether to remove the settings as well (default: keep them).
 
 A source build (see Build) produces the same exe directly, with two more ways to run it:
 
@@ -55,11 +55,16 @@ A source build (see Build) produces the same exe directly, with two more ways to
 
 ## Build
 
+Requirements:
+
+- To build the app: Rust (install with rustup; the stable MSVC toolchain) and Visual Studio Build Tools with the C++ workload, which provides the MSVC linker and libraries the MSVC target needs.
+- To build the installer exe as well: NSIS (makensis). On Windows it can be installed with winget: `winget install NSIS.NSIS`.
+
 ```
 cargo build --release
 ```
 
-Produces a single exe, VRCIgnition.exe, which can be run as-is. The installer exe is built from the same tree with makensis: `makensis -DPRODUCT_VERSION=<the Cargo package version> -DINPUT_EXE=target\x86_64-pc-windows-msvc\release\VRCIgnition.exe -DOUTFILE=VRCIgnition-Setup.exe installer\VRCIgnition.nsi`. A Release publishes the Setup exe only; the plain exe is not published. The PowerShell install scripts in the repository root are the install route for builds from source. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
+Produces a single exe, VRCIgnition.exe, which can be run as-is. The installer exe is built from the same tree with makensis: `makensis -DPRODUCT_VERSION=<the Cargo package version> -DINPUT_EXE=target\x86_64-pc-windows-msvc\release\VRCIgnition.exe -DOUTFILE=VRCIgnition-Setup.exe installer\VRCIgnition.nsi`. The INPUT_EXE path in that example is the cross-build output path; after a plain `cargo build --release` on Windows the exe is at `target\release\VRCIgnition.exe` instead — pass whichever path the build produced. A Release publishes the Setup exe only; the plain exe is not published. The PowerShell install scripts in the repository root are the install route for builds from source. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
 
 ## References
 

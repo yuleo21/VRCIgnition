@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
+
 pub const DEFAULT_LISTEN_PORT: u16 = 9001;
 pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 2000;
 
@@ -17,9 +19,9 @@ pub enum TriggerAction {
 impl TriggerAction {
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "None",
-            Self::Start => "Start",
-            Self::Stop => "Stop",
+            Self::None => i18n::t("common.none"),
+            Self::Start => i18n::t("common.start"),
+            Self::Stop => i18n::t("common.stop"),
         }
     }
 }
@@ -276,6 +278,18 @@ pub struct AppConfig {
     // means automatic. Config files without this field load as empty.
     #[serde(default)]
     pub advertised_address_override: String,
+    // Self-update bookkeeping (SPEC 2.11). The last successful
+    // update check as a Unix timestamp (0 = never), the release
+    // version whose update banner the user dismissed with "Later",
+    // and the UI language chosen in the installer (empty = not set
+    // yet; the app fills it from the install record on first run).
+    // Config files without these fields load as 0 / empty / empty.
+    #[serde(default)]
+    pub last_update_check_unix: u64,
+    #[serde(default)]
+    pub dismissed_update_version: String,
+    #[serde(default)]
+    pub ui_language: String,
     pub folders: Vec<String>,
     pub destinations: Vec<DestinationConfig>,
     // VRChat launching (SPEC 2.8) and its profiles (SPEC 2.9).
@@ -393,6 +407,9 @@ impl Default for AppConfig {
             start_on_login: false,
             minimize_to_tray: false,
             advertised_address_override: String::new(),
+            last_update_check_unix: 0,
+            dismissed_update_version: String::new(),
+            ui_language: String::new(),
             folders: Vec::new(),
             destinations: Vec::new(),
             vrchat: VrchatSettings::default(),
@@ -426,11 +443,7 @@ pub struct LoadResult {
 /// does not fail silently.
 pub fn stale_listen_port_hint(listen_port: u16) -> Option<String> {
     if listen_port == 9000 {
-        Some(
-            "Listen port is 9000. VRChat sends OSC on 9001 and receives on 9000; \
-             if 9000 is a leftover from an early version, set the listen port to 9001"
-                .to_string(),
-        )
+        Some(i18n::t("log.config.stale_port").to_string())
     } else {
         None
     }
@@ -457,8 +470,9 @@ fn load_config_at(path: PathBuf) -> LoadResult {
                 let mut warning = None;
                 if config.listen_port == 0 {
                     config.listen_port = DEFAULT_LISTEN_PORT;
-                    warning = Some(format!(
-                        "Invalid listen port in config; using default ({DEFAULT_LISTEN_PORT})"
+                    warning = Some(i18n::tf(
+                        "log.config.invalid_port",
+                        &[("port", &DEFAULT_LISTEN_PORT.to_string())],
                     ));
                 }
                 if warning.is_none() {
@@ -481,15 +495,22 @@ fn load_config_at(path: PathBuf) -> LoadResult {
                 // included) with the defaults.
                 let backup = backup_broken_config(&path);
                 let backup_note = match &backup {
-                    Some(bak) => format!("; the broken file was kept as {}", bak.display()),
-                    None => "; the broken file could not be moved aside".to_string(),
+                    Some(bak) => i18n::tf(
+                        "log.config.backup_note",
+                        &[("path", &bak.display().to_string())],
+                    ),
+                    None => i18n::t("log.config.backup_failed").to_string(),
                 };
                 LoadResult {
                     config: AppConfig::default(),
                     path: path.clone(),
-                    warning: Some(format!(
-                        "Config file is corrupted; started with defaults ({}): {err}{backup_note}",
-                        path.display()
+                    warning: Some(i18n::tf(
+                        "log.config.corrupt",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("error", &err.to_string()),
+                            ("note", &backup_note),
+                        ],
                     )),
                 }
             }
@@ -502,9 +523,12 @@ fn load_config_at(path: PathBuf) -> LoadResult {
         Err(err) => LoadResult {
             config: AppConfig::default(),
             path: path.clone(),
-            warning: Some(format!(
-                "Failed to read config file; started with defaults ({}): {err}",
-                path.display()
+            warning: Some(i18n::tf(
+                "log.config.read_failed",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("error", &err.to_string()),
+                ],
             )),
         },
     }
@@ -1037,6 +1061,28 @@ mod tests {
     }
 
     #[test]
+    fn update_fields_default_and_roundtrip() {
+        let raw = r#"{"listen_port": 9001, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert_eq!(config.last_update_check_unix, 0);
+        assert_eq!(config.dismissed_update_version, "");
+        assert_eq!(config.ui_language, "");
+
+        let raw = r#"{
+            "last_update_check_unix": 1765000000,
+            "dismissed_update_version": "1.2.0",
+            "ui_language": "en"
+        }"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert_eq!(config.last_update_check_unix, 1765000000);
+        assert_eq!(config.dismissed_update_version, "1.2.0");
+        assert_eq!(config.ui_language, "en");
+        let saved = serde_json::to_string(&config).expect("serialize");
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert_eq!(reloaded, config);
+    }
+
+    #[test]
     fn destination_with_unknown_folder_still_loads() {
         let raw = r#"{
             "folders": ["Known"],
@@ -1059,18 +1105,31 @@ fn backup_broken_config(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(config)
-        .map_err(|err| format!("Failed to serialize config: {err}"))?;
+    let json = serde_json::to_string_pretty(config).map_err(|err| {
+        i18n::tf(
+            "log.config.serialize_failed",
+            &[("error", &err.to_string())],
+        )
+    })?;
     // Write to a temp file in the same directory and rename it over the
     // target, so a crash mid-write cannot leave a truncated config.
     let tmp_path = path.with_extension("json.tmp");
     std::fs::write(&tmp_path, json).map_err(|err| {
-        format!(
-            "Failed to save config file ({}): {err}",
-            tmp_path.display()
+        i18n::tf(
+            "log.config.save_failed",
+            &[
+                ("path", &tmp_path.display().to_string()),
+                ("error", &err.to_string()),
+            ],
         )
     })?;
     std::fs::rename(&tmp_path, path).map_err(|err| {
-        format!("Failed to save config file ({}): {err}", path.display())
+        i18n::tf(
+            "log.config.save_failed",
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &err.to_string()),
+            ],
+        )
     })
 }

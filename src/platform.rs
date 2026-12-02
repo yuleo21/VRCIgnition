@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use crate::i18n;
+
 #[cfg(windows)]
 pub const RUN_VALUE_NAME: &str = crate::PRODUCT_NAME;
 
@@ -25,7 +27,7 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
 #[cfg(not(windows))]
 #[allow(dead_code)]
 pub fn set_start_on_login(_enabled: bool) -> Result<(), String> {
-    Err("Start on Windows login is only available on Windows".to_string())
+    Err(i18n::t("platform.login_windows_only").to_string())
 }
 
 /// If start-on-login is on but the Run value is missing or points at a
@@ -44,13 +46,12 @@ pub fn reconcile_start_on_login(enabled: bool, logger: &crate::logger::Logger) {
         Some(current) if current == expected => {}
         _ => {
             if let Err(err) = set_run_value(true, &exe) {
-                logger.push(format!(
-                    "Start on Windows login: failed to update the registry entry: {err}"
+                logger.push(i18n::tf(
+                    "log.platform.login_update_failed",
+                    &[("error", &err)],
                 ));
             } else {
-                logger.push(
-                    "Start on Windows login: registry entry updated to the current exe path",
-                );
+                logger.push(i18n::t("log.platform.login_updated"));
             }
         }
     }
@@ -66,7 +67,9 @@ pub fn open_folder_of(file: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
-    let dir = file.parent().ok_or("Config path has no parent folder")?;
+    let dir = file
+        .parent()
+        .ok_or_else(|| i18n::t("platform.no_parent").to_string())?;
     let dir_w: Vec<u16> = OsStr::new(dir)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -86,10 +89,12 @@ pub fn open_folder_of(file: &Path) -> Result<(), String> {
     if (result as usize) > 32 {
         Ok(())
     } else {
-        Err(format!(
-            "Failed to open folder {} (ShellExecute code {})",
-            dir.display(),
-            result as usize
+        Err(i18n::tf(
+            "platform.open_folder_failed",
+            &[
+                ("path", &dir.display().to_string()),
+                ("code", &(result as usize).to_string()),
+            ],
         ))
     }
 }
@@ -97,7 +102,7 @@ pub fn open_folder_of(file: &Path) -> Result<(), String> {
 #[cfg(not(windows))]
 #[allow(dead_code)]
 pub fn open_folder_of(_file: &Path) -> Result<(), String> {
-    Err("Opening the folder is only available on Windows".to_string())
+    Err(i18n::t("platform.open_windows_only").to_string())
 }
 
 #[cfg(windows)]
@@ -128,7 +133,10 @@ fn set_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(format!("RegCreateKeyExW failed (code {status})"));
+        return Err(i18n::tf(
+            "platform.reg_create_failed",
+            &[("code", &status.to_string())],
+        ));
     }
 
     let value_name = wide(RUN_VALUE_NAME);
@@ -147,7 +155,10 @@ fn set_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
         if status == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(format!("RegSetValueExW failed (code {status})"))
+            Err(i18n::tf(
+                "platform.reg_set_failed",
+                &[("code", &status.to_string())],
+            ))
         }
     } else {
         let status = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
@@ -156,7 +167,10 @@ fn set_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
         if status == ERROR_SUCCESS || status == 2 {
             Ok(())
         } else {
-            Err(format!("RegDeleteValueW failed (code {status})"))
+            Err(i18n::tf(
+                "platform.reg_delete_failed",
+                &[("code", &status.to_string())],
+            ))
         }
     };
     unsafe { RegCloseKey(key) };
@@ -223,6 +237,79 @@ fn get_run_value() -> Option<String> {
     };
     unsafe { RegCloseKey(key) };
     value
+}
+
+/// The UI language the installer recorded for this install
+/// (HKCU Software\<Product Name>, value "Language": "en" or
+/// "ja"), or None when no installer wrote one (portable runs,
+/// script installs, installs from before installer languages
+/// existed). The app reads it only while the config has no
+/// ui_language yet (SPEC 2.12).
+#[cfg(windows)]
+pub fn installer_language() -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let key_path = wide(&format!("Software\\{}", crate::PRODUCT_NAME));
+    let mut key: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let value_name = wide("Language");
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    let value = if status == ERROR_SUCCESS && size >= 2 {
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe { RegCloseKey(key) };
+    value.filter(|v| v == "en" || v == "ja")
+}
+
+#[cfg(not(windows))]
+pub fn installer_language() -> Option<String> {
+    None
 }
 
 #[cfg(test)]

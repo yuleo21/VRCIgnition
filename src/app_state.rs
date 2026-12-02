@@ -150,7 +150,10 @@ pub fn display_advertised_ip(
 pub fn format_preset_app_id(id: &str, deleted: Option<(&str, &str)>) -> String {
     match deleted {
         Some((deleted_id, name)) if deleted_id == id => {
-            format!("{id} (deleted app \"{name}\")")
+            crate::i18n::tf(
+                "app_state.deleted_app",
+                &[("id", id), ("name", name)],
+            )
         }
         _ => id.to_string(),
     }
@@ -396,7 +399,7 @@ mod tests {
         // The snapshot's own id gains its name as a hint.
         assert_eq!(
             format_missing_preset_ids(&missing, Some(("app-2", "Foo"))),
-            "app-2 (deleted app \"Foo\"), app-9"
+            "app-2（削除したアプリ「Foo」）, app-9"
         );
     }
 
@@ -409,7 +412,7 @@ mod tests {
         );
         assert_eq!(
             format_preset_app_id("app-2", Some(("app-2", "Foo"))),
-            "app-2 (deleted app \"Foo\")"
+            "app-2（削除したアプリ「Foo」）"
         );
     }
 

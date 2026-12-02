@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 
 use crate::config::DestinationConfig;
+use crate::i18n;
 use crate::logger::Logger;
 
 /// True for files that can be spawned directly. Anything else is opened
@@ -110,7 +111,10 @@ impl ManagedProcess {
             ProcessBackend::Child(child) => match child.try_wait() {
                 Ok(Some(status)) => Some(Ok(status.to_string())),
                 Ok(None) => None,
-                Err(err) => Some(Err(format!("Failed to check process status: {err}"))),
+                Err(err) => Some(Err(i18n::tf(
+                    "log.launcher.status_check_failed",
+                    &[("error", &err.to_string())],
+                ))),
             },
             #[cfg(windows)]
             ProcessBackend::Shell(shell) => shell.poll_exit(),
@@ -225,7 +229,7 @@ impl ShellProcess {
 
         let waited = unsafe { WaitForSingleObject(self.handle(), 0) };
         if waited == WAIT_FAILED {
-            return Some(Err("Failed to check process status".to_string()));
+            return Some(Err(i18n::t("log.launcher.status_check_failed_plain").to_string()));
         }
         if waited != WAIT_OBJECT_0 {
             return None;
@@ -306,7 +310,10 @@ impl Launcher {
         for (&id, proc) in &mut self.processes {
             if let Some(result) = proc.poll_exit() {
                 let msg = match result {
-                    Ok(status) => format!("[{}] Exited ({status})", proc.name),
+                    Ok(status) => i18n::tf(
+                        "log.launcher.exited",
+                        &[("name", &proc.name), ("status", &status)],
+                    ),
                     Err(err) => format!("[{}] {err}", proc.name),
                 };
                 finished.push((id, msg));
@@ -320,15 +327,18 @@ impl Launcher {
 
     pub fn start(&mut self, id: u64, cfg: &DestinationConfig, listen_port: u16, logger: &Logger) {
         if self.processes.contains_key(&id) {
-            logger.push(format!("[{}] Already running", cfg.name));
+            logger.push(i18n::tf(
+                "log.launcher.already_running",
+                &[("name", &cfg.name)],
+            ));
             return;
         }
 
         let exe = cfg.exe_path.trim();
         if exe.is_empty() {
-            logger.push(format!(
-                "[{}] Failed to start: file path is empty",
-                cfg.name
+            logger.push(i18n::tf(
+                "log.launcher.empty_path",
+                &[("name", &cfg.name)],
             ));
             return;
         }
@@ -365,10 +375,24 @@ impl Launcher {
                     };
                     let pid = proc.pid();
                     self.processes.insert(id, proc);
-                    logger.push(format!("[{}] Started (PID: {pid}, {exe})", cfg.name));
+                    logger.push(i18n::tf(
+                        "log.launcher.started",
+                        &[
+                            ("name", &cfg.name),
+                            ("pid", &pid.to_string()),
+                            ("exe", exe),
+                        ],
+                    ));
                 }
                 Err(err) => {
-                    logger.push(format!("[{}] Failed to start ({exe}): {err}", cfg.name));
+                    logger.push(i18n::tf(
+                        "log.launcher.start_failed",
+                        &[
+                            ("name", &cfg.name),
+                            ("exe", exe),
+                            ("error", &err.to_string()),
+                        ],
+                    ));
                 }
             }
             return;
@@ -382,7 +406,10 @@ impl Launcher {
     /// uses the same job-object tree kill.
     pub fn start_vrchat(&mut self, id: u64, exe: &str, args: &[String], logger: &Logger) {
         if self.processes.contains_key(&id) {
-            logger.push("[VRChat] Already running".to_string());
+            logger.push(i18n::tf(
+                "log.launcher.already_running",
+                &[("name", "VRChat")],
+            ));
             return;
         }
         let working_dir = default_working_dir(exe);
@@ -431,7 +458,14 @@ impl Launcher {
                 };
                 let pid = proc.pid();
                 self.processes.insert(id, proc);
-                logger.push(format!("[{name}] Started (PID: {pid}, {exe})"));
+                logger.push(i18n::tf(
+                    "log.launcher.started",
+                    &[
+                        ("name", name),
+                        ("pid", &pid.to_string()),
+                        ("exe", exe),
+                    ],
+                ));
             }
             Err(err) => {
                 // ERROR_ELEVATION_REQUIRED: the file's manifest asks
@@ -454,19 +488,36 @@ impl Launcher {
                             };
                             let pid = proc.pid();
                             self.processes.insert(id, proc);
-                            logger.push(format!(
-                                "[{name}] Started with administrator rights (PID: {pid}, {exe}). This launcher cannot stop it; exit it from the app itself"
+                            logger.push(i18n::tf(
+                                "log.launcher.started_admin",
+                                &[
+                                    ("name", name),
+                                    ("pid", &pid.to_string()),
+                                    ("exe", exe),
+                                ],
                             ));
                         }
                         Err(shell_err) => {
-                            logger.push(format!(
-                                "[{name}] Failed to start ({exe}): {shell_err}"
+                            logger.push(i18n::tf(
+                                "log.launcher.start_failed",
+                                &[
+                                    ("name", name),
+                                    ("exe", exe),
+                                    ("error", &shell_err),
+                                ],
                             ));
                         }
                     }
                     return;
                 }
-                logger.push(format!("[{name}] Failed to start ({exe}): {err}"));
+                logger.push(i18n::tf(
+                    "log.launcher.start_failed",
+                    &[
+                        ("name", name),
+                        ("exe", exe),
+                        ("error", &err.to_string()),
+                    ],
+                ));
             }
         }
     }
@@ -504,25 +555,35 @@ impl Launcher {
         };
 
         if let Some(status) = proc.exited_status() {
-            logger.push(format!("[{name}] Already exited ({status})"));
+            logger.push(i18n::tf(
+                "log.launcher.already_exited",
+                &[("name", name), ("status", &status)],
+            ));
             return true;
         }
 
         match proc.kill() {
             Ok(()) => {
-                logger.push(format!("[{name}] Stopped ({})", proc.exe_path));
+                logger.push(i18n::tf(
+                    "log.launcher.stopped",
+                    &[("name", name), ("path", &proc.exe_path)],
+                ));
                 true
             }
             Err(err) => {
                 if proc.elevated {
-                    logger.push(format!(
-                        "[{name}] Failed to stop ({}): the app runs with administrator rights and this launcher cannot stop it; exit it from the app itself",
-                        proc.exe_path
+                    logger.push(i18n::tf(
+                        "log.launcher.stop_failed_admin",
+                        &[("name", name), ("path", &proc.exe_path)],
                     ));
                 } else {
-                    logger.push(format!(
-                        "[{name}] Failed to stop ({}): {err}",
-                        proc.exe_path
+                    logger.push(i18n::tf(
+                        "log.launcher.stop_failed",
+                        &[
+                            ("name", name),
+                            ("path", &proc.exe_path),
+                            ("error", &err),
+                        ],
                     ));
                 }
                 self.processes.insert(id, proc);
@@ -579,19 +640,22 @@ fn shell_start(
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
         let code = unsafe { GetLastError() };
-        return Err(format!(
-            "ShellExecuteEx failed: {}",
-            std::io::Error::from_raw_os_error(code as i32)
+        return Err(i18n::tf(
+            "log.launcher.shell_failed",
+            &[(
+                "error",
+                &std::io::Error::from_raw_os_error(code as i32).to_string(),
+            )],
         ));
     }
     if info.hProcess.is_null() {
-        return Err("the shell did not return a process handle".to_string());
+        return Err(i18n::t("log.launcher.shell_no_handle").to_string());
     }
     let pid = unsafe { GetProcessId(info.hProcess) };
     if pid == 0 {
         use windows_sys::Win32::Foundation::CloseHandle;
         unsafe { CloseHandle(info.hProcess) };
-        return Err("failed to get the started process id".to_string());
+        return Err(i18n::t("log.launcher.shell_no_pid").to_string());
     }
     Ok(ShellProcess {
         handle: info.hProcess as usize,

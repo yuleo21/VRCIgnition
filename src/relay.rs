@@ -9,6 +9,7 @@ use eframe::egui;
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch};
 
+use crate::i18n;
 use crate::logger::Logger;
 use crate::oscquery::{
     DiscoveryStage, DiscoveryState, OscQueryService, SharedDiscoveryState,
@@ -159,8 +160,10 @@ impl RelayController {
                 }
             });
         if let Err(err) = spawned {
-            self.logger
-                .push(format!("Failed to spawn target resolver thread: {err}"));
+            self.logger.push(i18n::tf(
+                "log.relay.resolver_spawn_failed",
+                &[("error", &err.to_string())],
+            ));
         }
     }
 
@@ -198,7 +201,7 @@ impl RelayController {
             return StartOutcome::Started;
         }
         if listen_port == 0 {
-            let msg = "Listen port must be between 1 and 65535".to_string();
+            let msg = i18n::t("log.relay.invalid_port").to_string();
             self.logger.push(&msg);
             return StartOutcome::Failed;
         }
@@ -214,12 +217,21 @@ impl RelayController {
                         .map(|o| is_own_process_name(&o.process_name))
                         .unwrap_or(false);
                     let msg = match &owner {
-                        Some(owner) => format!(
-                            "Listen port {listen_port} is already in use by {} (PID {}): {err}",
-                            owner.process_name, owner.pid
+                        Some(owner) => i18n::tf(
+                            "log.relay.port_in_use",
+                            &[
+                                ("port", &listen_port.to_string()),
+                                ("name", &owner.process_name),
+                                ("pid", &owner.pid.to_string()),
+                                ("error", &err.to_string()),
+                            ],
                         ),
-                        None => format!(
-                            "Listen port {listen_port} is already in use (no owning process found; possibly a Windows excluded port range): {err}"
+                        None => i18n::tf(
+                            "log.relay.port_in_use_unknown",
+                            &[
+                                ("port", &listen_port.to_string()),
+                                ("error", &err.to_string()),
+                            ],
                         ),
                     };
                     self.logger.push(&msg);
@@ -229,7 +241,13 @@ impl RelayController {
                         owner_is_self,
                     });
                 }
-                let msg = format!("Failed to bind listen port {listen_port}: {err}");
+                let msg = i18n::tf(
+                    "log.relay.bind_failed",
+                    &[
+                        ("port", &listen_port.to_string()),
+                        ("error", &err.to_string()),
+                    ],
+                );
                 self.logger.push(&msg);
                 return StartOutcome::Failed;
             }
@@ -238,8 +256,10 @@ impl RelayController {
         self.refresh_targets();
         match self.spawn_relay(recv_socket, listen_port, RelayMode::Fixed, None, None, None) {
             Ok(()) => {
-                self.logger
-                    .push(format!("Relay started (UDP port {listen_port})"));
+                self.logger.push(i18n::tf(
+                    "log.relay.started",
+                    &[("port", &listen_port.to_string())],
+                ));
                 StartOutcome::Started
             }
             Err(_) => StartOutcome::Failed,
@@ -253,15 +273,24 @@ impl RelayController {
         advertised_is_override: bool,
     ) -> Result<u16, String> {
         if self.is_running() {
-            return Err("Relay is already running".to_string());
+            return Err(i18n::t("log.relay.already_running").to_string());
         }
 
         let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
-        let recv_socket = std::net::UdpSocket::bind(bind_addr)
-            .map_err(|err| format!("Failed to bind fallback UDP port: {err}"))?;
+        let recv_socket = std::net::UdpSocket::bind(bind_addr).map_err(|err| {
+            i18n::tf(
+                "log.relay.fallback_bind_failed",
+                &[("error", &err.to_string())],
+            )
+        })?;
         let ephemeral_port = recv_socket
             .local_addr()
-            .map_err(|err| format!("Failed to read fallback UDP port: {err}"))?
+            .map_err(|err| {
+                i18n::tf(
+                    "log.relay.fallback_port_read_failed",
+                    &[("error", &err.to_string())],
+                )
+            })?
             .port();
 
         let discovery: SharedDiscoveryState = Arc::new(DiscoveryState::new());
@@ -287,8 +316,13 @@ impl RelayController {
             Some((blocked_listen_port, advertised_ip)),
         )?;
 
-        self.logger.push(format!(
-            "Relay started (OSCQuery fallback, UDP port {ephemeral_port}, HTTP port {http_port}, advertised address {advertised_ip})"
+        self.logger.push(i18n::tf(
+            "log.relay.fallback_started",
+            &[
+                ("udp", &ephemeral_port.to_string()),
+                ("http", &http_port.to_string()),
+                ("ip", &advertised_ip.to_string()),
+            ],
         ));
         Ok(ephemeral_port)
     }
@@ -304,7 +338,10 @@ impl RelayController {
     ) -> Result<(), String> {
         let send_v4 = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(
             |err| {
-                let msg = format!("Failed to initialize send socket: {err}");
+                let msg = i18n::tf(
+                    "log.relay.send_socket_failed",
+                    &[("error", &err.to_string())],
+                );
                 self.logger.push(&msg);
                 msg
             },
@@ -332,7 +369,10 @@ impl RelayController {
                 {
                     Ok(runtime) => runtime,
                     Err(err) => {
-                        logger.push(format!("Failed to initialize relay runtime: {err}"));
+                        logger.push(i18n::tf(
+                            "log.relay.runtime_failed",
+                            &[("error", &err.to_string())],
+                        ));
                         active_flag.store(false, Ordering::SeqCst);
                         return;
                     }
@@ -360,14 +400,20 @@ impl RelayController {
                             .await;
                         }
                         Err(err) => {
-                            logger.push(format!("Failed to initialize relay sockets: {err}"));
+                            logger.push(i18n::tf(
+                                "log.relay.sockets_failed",
+                                &[("error", &err.to_string())],
+                            ));
                         }
                     }
                     active_flag.store(false, Ordering::SeqCst);
                 });
             })
             .map_err(|err| {
-                let msg = format!("Failed to spawn relay thread: {err}");
+                let msg = i18n::tf(
+                    "log.relay.thread_spawn_failed",
+                    &[("error", &err.to_string())],
+                );
                 self.logger.push(&msg);
                 msg
             })?;
@@ -392,13 +438,15 @@ impl RelayController {
             }
             match running.mode {
                 RelayMode::Fixed => {
-                    self.logger
-                        .push(format!("Relay stopped (port {})", running.listen_port));
+                    self.logger.push(i18n::tf(
+                        "log.relay.stopped",
+                        &[("port", &running.listen_port.to_string())],
+                    ));
                 }
                 RelayMode::OscQueryFallback => {
-                    self.logger.push(format!(
-                        "Relay stopped (OSCQuery fallback, UDP port {})",
-                        running.listen_port
+                    self.logger.push(i18n::tf(
+                        "log.relay.stopped_fallback",
+                        &[("port", &running.listen_port.to_string())],
                     ));
                 }
             }
@@ -418,8 +466,7 @@ impl RelayController {
             if handle.is_finished() {
                 let _ = handle.join();
             } else {
-                self.logger
-                    .push("Relay thread did not stop within 1 second; continuing anyway");
+                self.logger.push(i18n::t("log.relay.thread_slow_stop"));
             }
         }
     }
@@ -557,16 +604,25 @@ fn resolve_target_ips(targets: &mut [RelayTarget]) -> Vec<String> {
                 }
                 match picked.or(first) {
                     Some(addr) => target.resolved_ip = Some(addr),
-                    None => errors.push(format!(
-                        "[{}] Failed to resolve ({}:{}): no addresses returned",
-                        target.name, target.host, target.port
+                    None => errors.push(i18n::tf(
+                        "log.relay.resolve_none",
+                        &[
+                            ("name", &target.name),
+                            ("host", &target.host),
+                            ("port", &target.port.to_string()),
+                        ],
                     )),
                 }
             }
             Err(err) => {
-                errors.push(format!(
-                    "[{}] Failed to resolve ({}:{}): {err}",
-                    target.name, target.host, target.port
+                errors.push(i18n::tf(
+                    "log.relay.resolve_failed",
+                    &[
+                        ("name", &target.name),
+                        ("host", &target.host),
+                        ("port", &target.port.to_string()),
+                        ("error", &err.to_string()),
+                    ],
                 ));
             }
         }
@@ -600,8 +656,9 @@ pub fn osc_message_no_args(address: &str) -> Vec<u8> {
 /// says the packet was sent, never that it arrived.
 pub fn send_test_packet(name: &str, host: &str, port: u16, logger: &Logger) {
     if host.trim().is_empty() || port == 0 {
-        logger.push(format!(
-            "[{name}] Test packet not sent: host or port is not set"
+        logger.push(i18n::tf(
+            "log.relay.test_not_sent",
+            &[("name", name)],
         ));
         return;
     }
@@ -622,13 +679,22 @@ pub fn send_test_packet(name: &str, host: &str, port: u16, logger: &Logger) {
     let packet = osc_message_no_args("/ping");
     match std::net::UdpSocket::bind(bind) {
         Ok(socket) => match socket.send_to(&packet, addr) {
-            Ok(_) => logger.push(format!(
-                "[{name}] Test packet sent to {addr} (UDP: sent only, delivery is not confirmed)"
+            Ok(_) => logger.push(i18n::tf(
+                "log.relay.test_sent",
+                &[("name", name), ("addr", &addr.to_string())],
             )),
-            Err(err) => logger.push(format!("[{name}] Test packet to {addr} failed: {err}")),
+            Err(err) => logger.push(i18n::tf(
+                "log.relay.test_failed",
+                &[
+                    ("name", name),
+                    ("addr", &addr.to_string()),
+                    ("error", &err.to_string()),
+                ],
+            )),
         },
-        Err(err) => logger.push(format!(
-            "[{name}] Test packet not sent: failed to open a UDP socket: {err}"
+        Err(err) => logger.push(i18n::tf(
+            "log.relay.test_socket_failed",
+            &[("name", name), ("error", &err.to_string())],
         )),
     }
 }
@@ -714,9 +780,13 @@ async fn relay_loop(
                                     && is_local_host(&target.host, local_ip)
                                 {
                                     if warned_blocked.insert(target.name.clone()) {
-                                        logger.push(format!(
-                                            "Skipping app {} ({}:{}) in OSCQuery fallback mode: it points at the listen port and would receive every packet twice",
-                                            target.name, target.host, target.port
+                                        logger.push(i18n::tf(
+                                            "log.relay.skip_blocked",
+                                            &[
+                                                ("name", &target.name),
+                                                ("host", &target.host),
+                                                ("port", &target.port.to_string()),
+                                            ],
                                         ));
                                     }
                                     continue;
@@ -757,9 +827,14 @@ async fn relay_loop(
                                     // rebuilds targets (config change or
                                     // relay start).
                                     if err_log_due(&mut last_err_log, target) {
-                                        logger.push(format!(
-                                            "[{}] Send failed ({}:{}): {err}",
-                                            target.name, target.host, target.port
+                                        logger.push(i18n::tf(
+                                            "log.relay.send_failed",
+                                            &[
+                                                ("name", &target.name),
+                                                ("host", &target.host),
+                                                ("port", &target.port.to_string()),
+                                                ("error", &err.to_string()),
+                                            ],
                                         ));
                                     }
                                 }
@@ -784,7 +859,10 @@ async fn relay_loop(
                         ) {
                             continue;
                         }
-                        logger.push(format!("UDP receive error: {err}"));
+                        logger.push(i18n::tf(
+                            "log.relay.udp_recv_error",
+                            &[("error", &err.to_string())],
+                        ));
                         break;
                     }
                 }

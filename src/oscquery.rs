@@ -23,9 +23,9 @@ pub enum DiscoveryStage {
 impl fmt::Display for DiscoveryStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::WaitingForQuery => write!(f, "Waiting for VRChat lookup"),
-            Self::TreeFetched => write!(f, "VRChat fetched the OSCQuery tree"),
-            Self::Receiving => write!(f, "Receiving packets"),
+            Self::WaitingForQuery => write!(f, "{}", crate::i18n::t("stage.waiting")),
+            Self::TreeFetched => write!(f, "{}", crate::i18n::t("stage.fetched")),
+            Self::Receiving => write!(f, "{}", crate::i18n::t("stage.receiving")),
         }
     }
 }
@@ -288,10 +288,20 @@ fn start_http_server(
     logger: Logger,
 ) -> Result<HttpServer, String> {
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .map_err(|err| format!("Failed to start OSCQuery HTTP server: {err}"))?;
+        .map_err(|err| {
+            crate::i18n::tf(
+                "log.oscquery.http_start_failed",
+                &[("error", &err.to_string())],
+            )
+        })?;
     let http_port = listener
         .local_addr()
-        .map_err(|err| format!("Failed to read OSCQuery HTTP port: {err}"))?
+        .map_err(|err| {
+            crate::i18n::tf(
+                "log.oscquery.http_port_failed",
+                &[("error", &err.to_string())],
+            )
+        })?
         .port();
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -301,7 +311,12 @@ fn start_http_server(
         .spawn(move || {
             http_loop(listener, stop_flag, state, udp_port, ip, logger);
         })
-        .map_err(|err| format!("Failed to spawn OSCQuery HTTP thread: {err}"))?;
+        .map_err(|err| {
+            crate::i18n::tf(
+                "log.oscquery.http_spawn_failed",
+                &[("error", &err.to_string())],
+            )
+        })?;
 
     Ok(HttpServer {
         port: http_port,
@@ -328,7 +343,10 @@ impl OscQueryService {
             Ok(d) => d,
             Err(err) => {
                 http.stop_and_join();
-                return Err(format!("Failed to start mDNS daemon: {err}"));
+                return Err(crate::i18n::tf(
+                    "log.oscquery.mdns_daemon_failed",
+                    &[("error", &err.to_string())],
+                ));
             }
         };
 
@@ -359,7 +377,10 @@ impl OscQueryService {
                     }
                     let _ = daemon.shutdown();
                     http.stop_and_join();
-                    return Err(format!("Failed to build mDNS service info: {err}"));
+                    return Err(crate::i18n::tf(
+                        "log.oscquery.mdns_build_failed",
+                        &[("error", &err.to_string())],
+                    ));
                 }
             };
             let fullname = info.get_fullname().to_string();
@@ -369,7 +390,10 @@ impl OscQueryService {
                 }
                 let _ = daemon.shutdown();
                 http.stop_and_join();
-                return Err(format!("Failed to register mDNS service: {err}"));
+                return Err(crate::i18n::tf(
+                    "log.oscquery.mdns_register_failed",
+                    &[("error", &err.to_string())],
+                ));
             }
             fullnames.push(fullname);
         }
@@ -422,7 +446,10 @@ fn http_loop(
                 }
                 if last_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
                     last_err_log = Some(Instant::now());
-                    logger.push(format!("OSCQuery HTTP accept error: {err}"));
+                    logger.push(crate::i18n::tf(
+                        "log.oscquery.http_accept",
+                        &[("error", &err.to_string())],
+                    ));
                 }
                 // Avoid a tight loop if the error persists.
                 thread::sleep(Duration::from_millis(50));

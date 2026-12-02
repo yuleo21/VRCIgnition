@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use eframe::egui;
 use sysinfo::System;
 
+use crate::i18n;
 use crate::logger::Logger;
 
 const VIRTUAL_DESKTOP_TCP_PORT: u16 = 38840;
@@ -118,20 +119,26 @@ fn watch_loop(
                 let via = next
                     .method
                     .map(|m| m.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                logger.push(format!("HMD connected (detected via {via})"));
+                    .unwrap_or_else(|| i18n::t("log.watcher.unknown").to_string());
+                logger.push(i18n::tf(
+                    "log.watcher.hmd_connected",
+                    &[("via", &via)],
+                ));
             } else if prev.hmd_connected && !next.hmd_connected {
                 let via = prev
                     .method
                     .map(|m| m.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                logger.push(format!("HMD disconnected (previously {via})"));
+                    .unwrap_or_else(|| i18n::t("log.watcher.unknown").to_string());
+                logger.push(i18n::tf(
+                    "log.watcher.hmd_disconnected",
+                    &[("via", &via)],
+                ));
             }
 
             if !prev.vrchat_running && next.vrchat_running {
-                logger.push("VRChat started".to_string());
+                logger.push(i18n::t("log.watcher.vrchat_started").to_string());
             } else if prev.vrchat_running && !next.vrchat_running {
-                logger.push("VRChat exited".to_string());
+                logger.push(i18n::t("log.watcher.vrchat_exited").to_string());
             }
 
             if let Some(ref ctx) = repaint_ctx {

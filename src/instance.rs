@@ -35,7 +35,7 @@ pub fn notify_already_running() {
         MessageBoxW, MB_ICONINFORMATION, MB_OK,
     };
 
-    let text: Vec<u16> = "VRC Ignition is already running."
+    let text: Vec<u16> = crate::i18n::t("instance.already_running")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -55,5 +55,5 @@ pub fn notify_already_running() {
 
 #[cfg(not(windows))]
 pub fn notify_already_running() {
-    eprintln!("VRC Ignition is already running.");
+    eprintln!("{}", crate::i18n::t("instance.already_running"));
 }
