@@ -232,12 +232,12 @@ mod tests {
     #[test]
     fn run_value_data_quotes_the_path() {
         assert_eq!(
-            run_value_data(Path::new(r"C:\tools\VRC Tool Switcher.exe")),
-            "\"C:\\tools\\VRC Tool Switcher.exe\""
+            run_value_data(Path::new(r"C:\tools\VRC Ignition.exe")),
+            "\"C:\\tools\\VRC Ignition.exe\""
         );
         assert_eq!(
-            run_value_data(Path::new(r"C:\tools\switcher.exe")),
-            "\"C:\\tools\\switcher.exe\""
+            run_value_data(Path::new(r"C:\tools\ignition.exe")),
+            "\"C:\\tools\\ignition.exe\""
         );
     }
 }

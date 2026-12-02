@@ -9,7 +9,7 @@ pub fn check_single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
-    let name: Vec<u16> = "Local\\VRCToolSwitcherSingleInstance"
+    let name: Vec<u16> = "Local\\VRCIgnitionSingleInstance"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -35,11 +35,11 @@ pub fn notify_already_running() {
         MessageBoxW, MB_ICONINFORMATION, MB_OK,
     };
 
-    let text: Vec<u16> = "VRC Tool Switcher is already running."
+    let text: Vec<u16> = "VRC Ignition is already running."
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let caption: Vec<u16> = "VRC Tool Switcher"
+    let caption: Vec<u16> = "VRC Ignition"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -55,5 +55,5 @@ pub fn notify_already_running() {
 
 #[cfg(not(windows))]
 pub fn notify_already_running() {
-    eprintln!("VRC Tool Switcher is already running.");
+    eprintln!("VRC Ignition is already running.");
 }

@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn save_config_roundtrips_and_leaves_no_temp_file() {
         let dir = std::env::temp_dir().join(format!(
-            "vrc_tool_switcher_config_test_{}",
+            "vrc_ignition_config_test_{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn corrupted_config_is_moved_aside_and_defaults_load() {
         let dir = std::env::temp_dir().join(format!(
-            "vrc_tool_switcher_corrupt_test_{}",
+            "vrc_ignition_corrupt_test_{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");

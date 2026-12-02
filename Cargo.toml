@@ -1,7 +1,11 @@
 [package]
-name = "vrc_tool_switcher"
+name = "vrc-ignition"
 version = "0.1.0"
 edition = "2021"
+
+[[bin]]
+name = "VRCIgnition"
+path = "src/main.rs"
 
 [dependencies]
 eframe = "0.29"

@@ -10,7 +10,7 @@ use mdns_sd::{ServiceDaemon, ServiceInfo};
 
 use crate::logger::Logger;
 
-const APP_NAME: &str = "VRC Tool Switcher";
+const APP_NAME: &str = "VRC Ignition";
 const MAX_REQUEST_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +220,7 @@ fn host_name() -> String {
         .collect();
     let cleaned = cleaned.trim_matches('-');
     if cleaned.is_empty() {
-        "vrc-tool-switcher".to_string()
+        "vrc-ignition".to_string()
     } else {
         cleaned.to_string()
     }

@@ -457,7 +457,7 @@ mod tests {
 
     fn seed_state(content: &str) -> bool {
         let dir = std::env::temp_dir().join(format!(
-            "vrc_tool_switcher_pico_test_{}_{}",
+            "vrc_ignition_pico_test_{}_{}",
             std::process::id(),
             content.len()
         ));

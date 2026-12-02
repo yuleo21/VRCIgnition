@@ -665,7 +665,7 @@ mod tests {
     impl ScratchDir {
         fn with_files(names: &[&str]) -> Self {
             let dir = std::env::temp_dir().join(format!(
-                "vrc-tool-switcher-vrchat-test-{}",
+                "vrc-ignition-vrchat-test-{}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);

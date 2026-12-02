@@ -1,6 +1,6 @@
-# VRC Tool Switcher
+# VRC Ignition
 
-A lightweight launcher for VRChat-related tools with OSC routing and automatic start/stop on HMD connection and SteamVR events.
+A lightweight VRChat launcher with launch presets, companion tools and OSC relay, plus automatic start/stop on HMD connection, SteamVR and VRChat events.
 
 A launcher for VRChat-related tools with OSC routing and automatic start/stop on HMD connection and SteamVR startup. Designed with minimal overhead as the primary goal.
 
@@ -20,7 +20,7 @@ Launch presets save a set of those options together with the apps to start along
 
 VRChat starting and exiting are automation events too: each app can Start or Stop when VRChat starts or exits, next to the HMD and SteamVR events in its Automation subsection.
 
-Closing the launcher leaves launched apps running by default. To stop them when the launcher exits, turn on "Stop launched apps when VRC Tool Switcher exits".
+Closing the launcher leaves launched apps running by default. To stop them when the launcher exits, turn on "Stop launched apps when VRC Ignition exits".
 
 The settings area shows where the config file lives, with an "Open folder" button that opens that folder in Explorer.
 
@@ -49,7 +49,7 @@ The relay listens on UDP port 9001 by default, the port VRChat sends OSC to. If 
 Two forms, built from the same exe:
 
 - **Standalone**: the single exe, run from any folder. Nothing is installed; settings are saved to config.json in the same folder as the exe.
-- **Installer** (VRCToolSwitcher-Setup): installs per-user (no administrator rights) into %LOCALAPPDATA%\Programs\VRC Tool Switcher, adds a Start Menu shortcut (a desktop shortcut is optional), and registers an uninstaller in Apps & Features. config.json lives next to the exe in this mode too, so behavior is the same. Running the installer when the app is already installed offers Repair (reinstalls the program files; settings are preserved) or Uninstall. Uninstalling removes the program files and asks whether to remove the settings as well (default: keep them).
+- **Installer** (VRCIgnition-Setup): installs per-user (no administrator rights) into %LOCALAPPDATA%\Programs\VRC Ignition, adds a Start Menu shortcut (a desktop shortcut is optional), and registers an uninstaller in Apps & Features. config.json lives next to the exe in this mode too, so behavior is the same. Running the installer when the app is already installed offers Repair (reinstalls the program files; settings are preserved) or Uninstall. Uninstalling removes the program files and asks whether to remove the settings as well (default: keep them).
 
 ## Build
 
@@ -57,7 +57,7 @@ Two forms, built from the same exe:
 cargo build --release
 ```
 
-Produces a single exe. The installer is built from it with NSIS: `makensis installer\VRCToolSwitcher.nsi`. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
+Produces a single exe. The installer is built from it with NSIS: `makensis installer\VRCIgnition.nsi`. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
 
 ## References
 

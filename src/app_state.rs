@@ -143,22 +143,29 @@ pub fn display_advertised_ip(
     }
 }
 
-/// Renders the missing start-set ids for the preset launch log. When
-/// one of them is the app currently held by the delete undo snapshot,
-/// its name is appended: the id alone cannot be traced back once the
-/// app is gone, but the just-deleted app is the usual suspect.
+/// Renders one start-set id for the preset logs. When the id is
+/// the app currently held by the delete undo snapshot, its name is
+/// appended: the id alone cannot be traced back once the app is
+/// gone, but the just-deleted app is the usual suspect.
+pub fn format_preset_app_id(id: &str, deleted: Option<(&str, &str)>) -> String {
+    match deleted {
+        Some((deleted_id, name)) if deleted_id == id => {
+            format!("{id} (deleted app \"{name}\")")
+        }
+        _ => id.to_string(),
+    }
+}
+
+/// Renders the missing start-set ids for the preset launch log,
+/// through `format_preset_app_id` so both preset log sites render
+/// a deleted app's id the same way.
 pub fn format_missing_preset_ids(
     missing: &[String],
     deleted: Option<(&str, &str)>,
 ) -> String {
     missing
         .iter()
-        .map(|id| match deleted {
-            Some((deleted_id, name)) if deleted_id == id => {
-                format!("{id} (deleted app \"{name}\")")
-            }
-            _ => id.clone(),
-        })
+        .map(|id| format_preset_app_id(id, deleted))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -390,6 +397,19 @@ mod tests {
         assert_eq!(
             format_missing_preset_ids(&missing, Some(("app-2", "Foo"))),
             "app-2 (deleted app \"Foo\"), app-9"
+        );
+    }
+
+    #[test]
+    fn format_preset_app_id_names_the_just_deleted_app() {
+        assert_eq!(format_preset_app_id("app-2", None), "app-2");
+        assert_eq!(
+            format_preset_app_id("app-2", Some(("app-5", "Other"))),
+            "app-2"
+        );
+        assert_eq!(
+            format_preset_app_id("app-2", Some(("app-2", "Foo"))),
+            "app-2 (deleted app \"Foo\")"
         );
     }
 

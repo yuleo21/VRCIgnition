@@ -141,7 +141,7 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
         TASKBAR_CREATED_MSG.store(id, std::sync::atomic::Ordering::SeqCst);
     }
 
-    let class_name: Vec<u16> = "VRCToolSwitcherTrayWindow"
+    let class_name: Vec<u16> = "VRCIgnitionTrayWindow"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -390,7 +390,7 @@ fn add_tray_icon(
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = TRAY_CALLBACK;
     data.hIcon = icon;
-    let tip: Vec<u16> = "VRC Tool Switcher".encode_utf16().collect();
+    let tip: Vec<u16> = "VRC Ignition".encode_utf16().collect();
     let count = tip.len().min(data.szTip.len() - 1);
     data.szTip[..count].copy_from_slice(&tip[..count]);
     unsafe { Shell_NotifyIconW(NIM_ADD, &mut data) != 0 }

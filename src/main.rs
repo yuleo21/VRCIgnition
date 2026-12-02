@@ -19,7 +19,7 @@ use eframe::egui;
 /// The product display name, in one place so a rename touches this
 /// constant, the installer script's PRODUCT_NAME define, and the
 /// places SPEC section 8 lists — not the whole tree.
-pub const PRODUCT_NAME: &str = "VRC Tool Switcher";
+pub const PRODUCT_NAME: &str = "VRC Ignition";
 
 fn main() -> eframe::Result<()> {
     if !instance::check_single_instance() {

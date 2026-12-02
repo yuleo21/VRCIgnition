@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::app_state::{
-    display_advertised_ip, effective_folder, format_missing_preset_ids, index_after_removal,
+    display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
+    index_after_removal,
     missing_preset_app_ids, move_destination, move_destination_to_folder, prune_profile_app_id,
     restore_deleted, selected_entry_ids, start_on_launch_ids,
 };
@@ -623,7 +624,7 @@ impl OscRelayApp {
             StartOutcome::PortInUse(conflict) => {
                 if conflict.owner_is_self {
                     self.logger.push(
-                        "Listen port is held by another VRC Tool Switcher instance; not starting OSCQuery fallback",
+                        "Listen port is held by another VRC Ignition instance; not starting OSCQuery fallback",
                     );
                 } else if self.auto_oscquery_fallback {
                     self.start_fallback_flow();
@@ -650,7 +651,7 @@ impl OscRelayApp {
             StartOutcome::PortInUse(conflict) => {
                 if conflict.owner_is_self {
                     self.logger.push(
-                        "Relay auto-start skipped: listen port is held by another VRC Tool Switcher instance",
+                        "Relay auto-start skipped: listen port is held by another VRC Ignition instance",
                     );
                 } else if self.auto_oscquery_fallback {
                     self.logger.push(
@@ -871,13 +872,14 @@ impl OscRelayApp {
             // The app was removed after the preset launch queued it
             // (the queue drains one app per frame). Say so instead of
             // letting the start vanish silently; when the undo
-            // snapshot holds that app, name it as well.
-            let hint = match &self.deleted_snapshot {
-                Some((cfg, _)) if cfg.id == app_id => {
-                    format!("{app_id} (deleted app \"{}\")", cfg.name)
-                }
-                _ => app_id.clone(),
-            };
+            // snapshot holds that app, name it as well. The rendering
+            // is shared with the missing start-set log through
+            // format_preset_app_id.
+            let deleted = self
+                .deleted_snapshot
+                .as_ref()
+                .map(|(cfg, _)| (cfg.id.as_str(), cfg.name.as_str()));
+            let hint = format_preset_app_id(&app_id, deleted);
             self.logger.push(format!(
                 "{context}: app {hint} in its start set was removed before it could be started"
             ));
@@ -1315,7 +1317,7 @@ impl OscRelayApp {
                 if ui
                     .checkbox(
                         &mut self.stop_apps_on_exit,
-                        "Stop launched apps when VRC Tool Switcher exits",
+                        "Stop launched apps when VRC Ignition exits",
                     )
                     .on_hover_text(
                         "Stop every app this launcher started when the app itself exits, including VRChat when this launcher started it. Off: launched apps keep running",
@@ -1330,7 +1332,7 @@ impl OscRelayApp {
                     let login_resp = ui
                         .checkbox(&mut self.start_on_login, "Start on Windows login")
                         .on_hover_text(
-                            "Register VRC Tool Switcher in the per-user Run key so it starts when you sign in",
+                            "Register VRC Ignition in the per-user Run key so it starts when you sign in",
                         );
                     if login_resp.changed() {
                         match platform::set_start_on_login(self.start_on_login) {
@@ -2948,7 +2950,7 @@ fn show_destination(
                 ui.horizontal(|ui| {
                     if ui
                         .checkbox(&mut entry.config.start_on_launch, "Start on launch")
-                        .on_hover_text("Start this app when VRC Tool Switcher launches")
+                        .on_hover_text("Start this app when VRC Ignition launches")
                         .changed()
                     {
                         automation_changed = true;
