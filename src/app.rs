@@ -908,7 +908,7 @@ impl OscRelayApp {
                         }
                     };
                     let mut text = format!(
-                        "Listen port {} is in use by {owner_text}. VRChat will also send to that app. Use OSCQuery fallback instead?",
+                        "Listen port {} is in use by {owner_text}. VRChat will also send to that app. Use OSCQuery fallback instead? Or close that app, or change Listen Port above and press Start Relay again",
                         conflict.port
                     );
                     let local_ip = self.effective_advertised_ip();

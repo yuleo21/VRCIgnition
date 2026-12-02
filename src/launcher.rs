@@ -87,6 +87,12 @@ struct ManagedProcess {
     // Always None on other platforms.
     #[cfg_attr(not(windows), allow(dead_code))]
     job: Option<usize>,
+    // True only for a process started through the error-740 retry,
+    // which runs with administrator rights. This launcher cannot
+    // terminate such a process; the stop log says so instead of
+    // reporting a plain failure. Always false on other platforms.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    elevated: bool,
 }
 
 impl ManagedProcess {
@@ -127,11 +133,15 @@ impl ManagedProcess {
 
             if unsafe { TerminateJobObject(job as HANDLE, 1) } != 0 {
                 // The whole tree is terminated; reap the main process.
-                return self.reap_main();
+                let result = self.reap_main();
+                self.close_job();
+                return result;
             }
-            // Fall through to the per-process kill.
+            // Fall through to the per-process kill. The job handle
+            // is closed below either way, so a stopped entry never
+            // keeps a stale job handle.
         }
-        match &mut self.backend {
+        let result = match &mut self.backend {
             ProcessBackend::Child(child) => {
                 child.kill().map_err(|err| err.to_string())?;
                 let _ = child.wait();
@@ -139,6 +149,21 @@ impl ManagedProcess {
             }
             #[cfg(windows)]
             ProcessBackend::Shell(shell) => shell.kill(),
+        };
+        #[cfg(windows)]
+        self.close_job();
+        result
+    }
+
+    /// Closes the job handle, if any, and forgets it. The job has no
+    /// kill-on-close limit, so closing the handle never kills the
+    /// processes in it.
+    #[cfg(windows)]
+    fn close_job(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+
+        if let Some(job) = self.job.take() {
+            unsafe { CloseHandle(job as HANDLE) };
         }
     }
 
@@ -162,13 +187,9 @@ impl ManagedProcess {
 #[cfg(windows)]
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-
-        if let Some(job) = self.job.take() {
-            // No kill-on-close limit was set on the job, so closing
-            // the handle leaves the processes running.
-            unsafe { CloseHandle(job as HANDLE) };
-        }
+        // No kill-on-close limit was set on the job, so closing
+        // the handle leaves the processes running.
+        self.close_job();
     }
 }
 
@@ -221,7 +242,6 @@ impl ShellProcess {
     }
 
     fn kill(&mut self) -> Result<(), String> {
-        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::TerminateProcess;
 
         if self.handle == 0 {
@@ -229,10 +249,10 @@ impl ShellProcess {
         }
         let result = unsafe { TerminateProcess(self.handle(), 1) };
         if result == 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe { CloseHandle(self.handle()) };
-            self.handle = 0;
-            return Err(err.to_string());
+            // The handle stays open: the process is still running
+            // (an elevated process cannot be terminated from here),
+            // and exit polling still needs the handle.
+            return Err(std::io::Error::last_os_error().to_string());
         }
         self.reap();
         Ok(())
@@ -341,6 +361,7 @@ impl Launcher {
                         exe_path: exe.to_string(),
                         backend: ProcessBackend::Shell(shell),
                         job,
+                        elevated: false,
                     };
                     let pid = proc.pid();
                     self.processes.insert(id, proc);
@@ -373,6 +394,7 @@ impl Launcher {
                     exe_path: exe.to_string(),
                     backend: ProcessBackend::Child(child),
                     job,
+                    elevated: false,
                 };
                 let pid = proc.pid();
                 self.processes.insert(id, proc);
@@ -395,6 +417,7 @@ impl Launcher {
                                 exe_path: exe.to_string(),
                                 backend: ProcessBackend::Shell(shell),
                                 job,
+                                elevated: true,
                             };
                             let pid = proc.pid();
                             self.processes.insert(id, proc);
@@ -438,25 +461,41 @@ impl Launcher {
         }
     }
 
-    pub fn stop(&mut self, id: u64, name: &str, logger: &Logger) {
+    /// Stops one tracked process. Returns true when the app ended
+    /// up stopped: terminated by this call, or already exited on
+    /// its own. Returns false when the app was not tracked, and
+    /// when the stop failed — in that case the process stays
+    /// tracked, so it is not counted as stopped anywhere and Stop
+    /// can be retried.
+    pub fn stop(&mut self, id: u64, name: &str, logger: &Logger) -> bool {
         let Some(mut proc) = self.processes.remove(&id) else {
-            return;
+            return false;
         };
 
         if let Some(status) = proc.exited_status() {
             logger.push(format!("[{name}] Already exited ({status})"));
-            return;
+            return true;
         }
 
         match proc.kill() {
             Ok(()) => {
                 logger.push(format!("[{name}] Stopped ({})", proc.exe_path));
+                true
             }
             Err(err) => {
-                logger.push(format!(
-                    "[{name}] Failed to stop ({}): {err}",
-                    proc.exe_path
-                ));
+                if proc.elevated {
+                    logger.push(format!(
+                        "[{name}] Failed to stop ({}): the app runs with administrator rights and this launcher cannot stop it; exit it from the app itself",
+                        proc.exe_path
+                    ));
+                } else {
+                    logger.push(format!(
+                        "[{name}] Failed to stop ({}): {err}",
+                        proc.exe_path
+                    ));
+                }
+                self.processes.insert(id, proc);
+                false
             }
         }
     }
@@ -740,6 +779,25 @@ mod tests {
         let original = r"C:\a b\";
         let quoted = quote_arg(original);
         assert_eq!(split_args(&quoted), vec![original.to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_reports_whether_the_app_stopped() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        // An app this launcher does not track did not stop.
+        assert!(!launcher.stop(99, "Ghost", &logger));
+
+        let cfg = DestinationConfig {
+            name: "Sleeper".to_string(),
+            exe_path: "sleep".to_string(),
+            args_template: "30".to_string(),
+            ..Default::default()
+        };
+        launcher.start(1, &cfg, 9001, &logger);
+        assert!(launcher.stop(1, "Sleeper", &logger));
+        assert!(!launcher.is_running(1));
     }
 
     #[cfg(unix)]
