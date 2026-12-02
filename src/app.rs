@@ -20,7 +20,7 @@ use crate::logger::Logger;
 use crate::platform;
 use crate::update::ReleaseInfo;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
-use crate::tray::TrayIcon;
+use crate::tray::{TrayChannel, TrayIcon};
 use crate::vrchat;
 use crate::watcher::{HmdStatus, HmdWatcher};
 
@@ -201,9 +201,23 @@ pub struct OscRelayApp {
     // Tray icon thread, present only while minimize_to_tray is on and
     // the icon was created. Runtime state only.
     tray: Option<TrayIcon>,
-    // Set by the tray thread when the user picks Exit in the tray menu,
-    // so the close handler knows this close is a real exit.
-    allow_exit: Arc<AtomicBool>,
+    // The one channel to the tray thread (Show/Exit request flags,
+    // and the main window handle the app publishes for the tray's
+    // Win32 wake). Created once here and shared with every tray
+    // spawn, so a settings toggle that restarts the tray can never
+    // split it. update() polls the flags at the top of every frame.
+    tray_channel: Arc<TrayChannel>,
+    // Latched by update() when it acts on the channel's exit flag,
+    // and by the self-update hand-off, so the close handler knows
+    // the close now reaching it is a real exit, not a hide.
+    allow_exit: AtomicBool,
+    // True while the main window is hidden into the tray: set by the
+    // close handler when it hides the window, cleared when the
+    // window is shown again (the tray Show poll, or the tray-lost
+    // recovery in update()). If the tray thread dies while this is
+    // set, update() shows the window again, so the app is never left
+    // running with no way to reach it.
+    window_hidden: AtomicBool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
     folders: Vec<String>,
@@ -455,7 +469,9 @@ impl OscRelayApp {
             start_on_login,
             minimize_to_tray,
             tray: None,
-            allow_exit: Arc::new(AtomicBool::new(false)),
+            tray_channel: Arc::new(TrayChannel::new()),
+            allow_exit: AtomicBool::new(false),
+            window_hidden: AtomicBool::new(false),
             pending_conflict: None,
             fallback_ephemeral_port: None,
             folders,
@@ -498,13 +514,33 @@ impl OscRelayApp {
             app.logger.push(i18n::t("log.app.no_apps"));
         }
 
+        // Seed the tray channel's foreground history with the
+        // window the user was on when the process started
+        // (captured in main() before this window existed; see
+        // tray.rs), so the first hide into the tray already has
+        // a hand-off candidate.
+        #[cfg(windows)]
+        crate::tray::seed_startup_foreground(&app.tray_channel, &app.logger);
+
         if app.minimize_to_tray {
-            app.tray = TrayIcon::spawn(cc.egui_ctx.clone(), Arc::clone(&app.allow_exit));
+            app.tray = TrayIcon::spawn(
+                cc.egui_ctx.clone(),
+                Arc::clone(&app.tray_channel),
+                app.logger.clone(),
+            );
             if app.tray.is_none() {
                 app.logger.push(i18n::t("log.app.tray_icon_failed"));
             }
         }
         app
+    }
+
+    /// Whether a working tray icon exists right now: one was created
+    /// and its thread is still running its message loop. A thread
+    /// that ended took the icon with it (or the shell dropped it),
+    /// so presence of the handle alone is not enough.
+    fn tray_available(&self) -> bool {
+        self.tray.as_ref().is_some_and(|tray| tray.is_alive())
     }
 
     /// Queues every app flagged "Start on launch", in list order. The
@@ -1719,7 +1755,8 @@ impl OscRelayApp {
                             if self.tray.is_none() {
                                 self.tray = TrayIcon::spawn(
                                     ctx.clone(),
-                                    Arc::clone(&self.allow_exit),
+                                    Arc::clone(&self.tray_channel),
+                                    self.logger.clone(),
                                 );
                                 if self.tray.is_none() {
                                     self.logger
@@ -1779,6 +1816,19 @@ impl OscRelayApp {
                 }
                 if let Some(status) = &self.update_status {
                     ui.label(egui::RichText::new(status.clone()).weak().small());
+                }
+                ui.separator();
+                // The permanent escape hatch: an app that can hide
+                // into the tray must always be quittable from its
+                // own window, even if the tray icon is unusable. It
+                // sets the same exit flag the tray menu sets; the
+                // poll at the top of update() turns it into a real
+                // exit on the next frame.
+                if ui.button(i18n::t("settings.quit")).clicked() {
+                    self.tray_channel
+                        .exit_requested
+                        .store(true, Ordering::SeqCst);
+                    ui.ctx().request_repaint();
                 }
             });
 
@@ -2139,23 +2189,185 @@ impl OscRelayApp {
     }
 }
 
+/// Whether a close request now reaching the app hides the window
+/// into the tray instead of exiting: only while minimize-to-tray is
+/// on, a live tray icon exists to bring the window back, and no exit
+/// has been latched (by the tray Exit poll or the self-update
+/// hand-off).
+fn close_should_hide(minimize_to_tray: bool, tray_alive: bool, allow_exit: bool) -> bool {
+    minimize_to_tray && tray_alive && !allow_exit
+}
+
+/// Whether update() should act on the tray channel's exit flag in
+/// this frame: the flag is set and the exit is not latched yet.
+/// Acting latches it, which also keeps the observation log line
+/// once-only.
+fn should_act_on_exit_request(exit_requested: bool, allow_exit: bool) -> bool {
+    exit_requested && !allow_exit
+}
+
 impl eframe::App for OscRelayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Publish the main window handle for the tray thread's Win32
+        // wake (see tray.rs): the tray shows the window and posts
+        // WM_CLOSE with plain window calls, because commands queued
+        // into the egui context from its thread are only drained when
+        // a frame runs — and a window hidden into the tray gets no
+        // frames, so nothing it queued ever landed there.
+        #[cfg(windows)]
+        {
+            use raw_window_handle::HasWindowHandle as _;
+            if let Ok(handle) = _frame.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.tray_channel
+                        .main_hwnd
+                        .store(win32.hwnd.get() as usize, Ordering::SeqCst);
+                }
+            }
+            // The foreground history for the hide hand-off is
+            // tracked by the tray thread's WinEvent hook (see
+            // tray.rs), not from here: an on-demand app runs no
+            // frames while it sits in the background, so a
+            // frame-time observation misses the switches that
+            // matter and remembers stale windows.
+        }
+
+        // Act on the tray channel. For Exit the tray thread only
+        // sets a flag (plus the Win32 wake); the acting happens
+        // here, in a running frame, through the same in-frame
+        // commands as any UI action, so it cannot be lost with an
+        // undrained queue. For Show the unhide and the foreground
+        // activation happen in the tray thread, at the moment of
+        // the click (see tray.rs); this poll only syncs the hidden
+        // state, plus the in-frame Focus as a last resort when the
+        // tray thread reports its activation was denied. This runs
+        // before the close handling below, so the exit latch is
+        // already set when this frame's close request is judged.
+        if should_act_on_exit_request(
+            self.tray_channel.exit_requested.load(Ordering::SeqCst),
+            self.allow_exit.load(Ordering::SeqCst),
+        ) {
+            self.allow_exit.store(true, Ordering::SeqCst);
+            // The tray thread runs the whole exit foreground
+            // sequence itself when the Exit is picked from the
+            // hidden state (see tray.rs): it activates the
+            // hand-off target and wakes this window with a
+            // no-flash wake, then verifies the wake landed by
+            // watching for this flag. Setting it here — in the
+            // frame that latches the exit — is the whole of the
+            // app's part in that sequence. Nothing here waits on
+            // the tray thread in return: the fix36 design had
+            // on_exit wait for a tray confirmation and deadlocked
+            // against the tray thread's own wake (see tray.rs).
+            self.tray_channel
+                .exit_latched
+                .store(true, Ordering::SeqCst);
+            let hidden = self.window_hidden.load(Ordering::SeqCst);
+            let line = i18n::tf(
+                "log.app.tray_exit_observed",
+                &[
+                    ("minimize", &self.minimize_to_tray.to_string()),
+                    ("tray", &self.tray_available().to_string()),
+                    ("hidden", &hidden.to_string()),
+                ],
+            );
+            crate::tray::debug_mirror(&self.logger, &line);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.tray_channel.show_requested.swap(false, Ordering::SeqCst) {
+            self.logger.push(i18n::t("log.app.tray_show_observed"));
+            self.window_hidden.store(false, Ordering::SeqCst);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            // The tray thread already unhid the window and tried
+            // to foreground it synchronously, at the moment of the
+            // click, and stored the outcome in the channel before
+            // setting the flag. The in-frame Focus is only the last
+            // resort for a denied activation: issued from this
+            // thread in a later frame it holds no foreground right
+            // of its own, and after a successful tray-side
+            // activation it could only race the result, so it is
+            // gated on the reported outcome.
+            let outcome = crate::tray::activation_from_code(
+                self.tray_channel
+                    .show_activation
+                    .swap(crate::tray::ACTIVATION_NONE, Ordering::SeqCst),
+            );
+            if crate::tray::in_frame_focus_needed(outcome) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        // If the tray thread ended after a successful start, the icon
+        // is gone. Drop the handle so the close handling below treats
+        // the tray as absent (closing exits as usual), log the loss,
+        // and bring the window back if it was hidden into the tray:
+        // the app must never be left running with no way to reach or
+        // quit it. Runs once; the dropped handle keeps it from
+        // repeating on later frames.
+        if self.tray.is_some() && !self.tray_available() {
+            self.tray = None;
+            self.logger.push(i18n::t("log.app.tray_lost"));
+            if self.window_hidden.load(Ordering::SeqCst) {
+                self.window_hidden.store(false, Ordering::SeqCst);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
         // With minimize-to-tray on, a window close hides the window
         // instead of exiting. A close the tray menu asked for (Exit)
-        // sets allow_exit first, so it goes through as a real exit.
-        // Without a tray icon there would be no way back, so the close
-        // only hides when the icon exists.
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.minimize_to_tray
-            && self.tray.is_some()
-            && !self.allow_exit.load(Ordering::SeqCst)
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            if !self.tray_hide_notice_logged {
-                self.tray_hide_notice_logged = true;
-                self.logger.push(i18n::t("log.app.tray_hidden"));
+        // has allow_exit latched by the poll above, so it goes
+        // through as a real exit. Without a tray icon there would be
+        // no way back, so the close only hides when the icon exists.
+        // The decision and the values that decided it are logged on
+        // every close request (they are rare: one per real close
+        // attempt), mirrored to tray-debug.txt, so a close that does
+        // not do what the user asked leaves its own evidence.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let allow_exit = self.allow_exit.load(Ordering::SeqCst);
+            let hide = close_should_hide(self.minimize_to_tray, self.tray_available(), allow_exit);
+            let line = i18n::tf(
+                "log.app.close_decision",
+                &[
+                    ("minimize", &self.minimize_to_tray.to_string()),
+                    ("tray", &self.tray_available().to_string()),
+                    ("allow", &allow_exit.to_string()),
+                    (
+                        "hidden",
+                        &self.window_hidden.load(Ordering::SeqCst).to_string(),
+                    ),
+                    (
+                        "result",
+                        if hide {
+                            i18n::t("log.app.close_result_hide")
+                        } else {
+                            i18n::t("log.app.close_result_exit")
+                        },
+                    ),
+                ],
+            );
+            crate::tray::debug_mirror(&self.logger, &line);
+            if hide {
+                // Record the focus hand-off for the tray thread
+                // (see tray.rs): the foreground goes back to the
+                // window the user was on before this one, but the
+                // activation itself runs there, after the window
+                // has actually hidden. An activation issued here,
+                // before the Visible(false) below drains, is
+                // overwritten when the hide lands and the OS runs
+                // its own foreground re-selection; all this frame
+                // does is snapshot the hook-tracked history as the
+                // pending hand-off and post the tray window a
+                // message.
+                #[cfg(windows)]
+                crate::tray::request_foreground_handoff(&self.tray_channel, &self.logger);
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.window_hidden.store(true, Ordering::SeqCst);
+                if !self.tray_hide_notice_logged {
+                    self.tray_hide_notice_logged = true;
+                    self.logger.push(i18n::t("log.app.tray_hidden"));
+                }
             }
         }
 
@@ -2778,12 +2990,21 @@ impl eframe::App for OscRelayApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The last link of the exit chain: if a future failure stops
+        // before this line, the chain broke upstream of on_exit.
+        crate::tray::debug_mirror(&self.logger, i18n::t("log.app.on_exit"));
         // Stop the relay explicitly so the OSCQuery goodbye goes out
         // here, not only when the controller drops after on_exit.
         self.relay.stop();
         if self.stop_apps_on_exit {
             self.launcher.stop_all(&self.logger);
         }
+        // No exit hand-off is waited for here: a tray Exit out
+        // of the hidden state runs its foreground sequence
+        // entirely on the tray thread, before the wake that
+        // produced this exit (see tray.rs). The fix36 design
+        // waited here for the tray thread to confirm, and the
+        // wait deadlocked against the tray thread's own wake.
         if let Some(tray) = self.tray.take() {
             tray.shutdown();
         }
@@ -3576,6 +3797,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn close_only_hides_with_minimize_a_live_tray_and_no_exit_latch() {
+        // The full truth table of the close decision: hiding is the
+        // one combination that keeps the app running, and a latched
+        // exit must win over it from every state.
+        assert!(close_should_hide(true, true, false));
+        assert!(!close_should_hide(true, true, true)); // tray Exit latched
+        assert!(!close_should_hide(true, false, false)); // tray gone: no way back
+        assert!(!close_should_hide(false, true, false)); // minimize off
+        assert!(!close_should_hide(false, false, false));
+        assert!(!close_should_hide(false, false, true));
+        assert!(!close_should_hide(false, true, true));
+        assert!(!close_should_hide(true, false, true));
+    }
+
+    #[test]
+    fn exit_request_is_acted_on_once_until_latched() {
+        assert!(should_act_on_exit_request(true, false));
+        // Latched: later frames must not re-log or re-close.
+        assert!(!should_act_on_exit_request(true, true));
+        assert!(!should_act_on_exit_request(false, false));
+        assert!(!should_act_on_exit_request(false, true));
+    }
+
+    #[test]
     fn app_name_from_path_uses_file_stem() {
         assert_eq!(
             app_name_from_path(Path::new("C:/tools/My Tool.exe")),
@@ -3713,6 +3958,48 @@ mod tests {
             "起動時に開始, HMD 接続 開始, SteamVR 終了 開始, VRChat 開始 開始, VRChat 終了 停止"
         );
     }
+
+    #[test]
+    fn jp_font_face_parses_with_full_width_kana_advance() {
+        // Uses the same candidate list and face index as the app. Skips on
+        // machines with none of the candidate fonts installed.
+        let Some((bytes, index)) = jp_font_source() else {
+            return;
+        };
+        let font = ab_glyph::FontVec::try_from_vec_and_index(bytes, index)
+            .expect("the chosen Japanese font must parse");
+        use ab_glyph::Font as _;
+        let upem = font.units_per_em().expect("font has units per em");
+        assert!(upem > 0.0);
+        let glyph = font.glyph_id('あ');
+        assert_ne!(glyph.0, 0, "font has a glyph for あ");
+        let ratio = font.h_advance_unscaled(glyph) / upem;
+        assert!(
+            (0.9..=1.1).contains(&ratio),
+            "full-width kana advance should be about 1 em, got ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn jp_font_layout_gives_full_width_rows() {
+        // Lays out five full-width kana through egui's own text layout and
+        // checks the row comes out at about five em wide.
+        let Some(definitions) = jp_font_definitions() else {
+            return;
+        };
+        let fonts = egui::epaint::text::Fonts::new(1.0, 1024, definitions);
+        let galley = fonts.layout(
+            "あああああ".to_owned(),
+            egui::FontId::proportional(14.0),
+            egui::Color32::WHITE,
+            1_000.0,
+        );
+        let width = galley.size().x;
+        assert!(
+            (60.0..=80.0).contains(&width),
+            "five kana at 14 px should lay out near 70 px wide, got {width}"
+        );
+    }
 }
 
 /// Whether a destination host refers to this machine: a loopback or
@@ -3816,38 +4103,91 @@ fn pick_file_dialog() -> Option<PathBuf> {
     None
 }
 
-fn setup_fonts(ctx: &egui::Context) {
-    let candidates = [
-        r"C:\Windows\Fonts\YuGothM.ttc",
-        r"C:\Windows\Fonts\YuGothR.ttc",
-        r"C:\Windows\Fonts\meiryo.ttc",
-        r"C:\Windows\Fonts\msgothic.ttc",
-        r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
-    ];
+/// One Japanese font candidate: a font file and the face index inside it.
+/// The Windows Japanese fonts ship as .ttc collections, and egui picks the
+/// face by index, so the index is part of the candidate. Index 0 is the
+/// plain (non-UI) face in each of these files.
+struct JpFontCandidate {
+    path: &'static str,
+    index: u32,
+}
 
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "jp_font".to_owned(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push("jp_font".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("jp_font".to_owned());
-            ctx.set_fonts(fonts);
-            break;
+const JP_FONT_CANDIDATES: &[JpFontCandidate] = &[
+    // Meiryo first: its kana fill the full em width and its strokes are
+    // heavier than Yu Gothic's, so text stays legible at egui's small
+    // default sizes, where Yu Gothic Medium renders thin and cramped
+    // (egui applies no hinting).
+    JpFontCandidate {
+        path: r"C:\Windows\Fonts\meiryo.ttc",
+        index: 0,
+    },
+    JpFontCandidate {
+        path: r"C:\Windows\Fonts\YuGothM.ttc",
+        index: 0,
+    },
+    JpFontCandidate {
+        path: r"C:\Windows\Fonts\YuGothR.ttc",
+        index: 0,
+    },
+    JpFontCandidate {
+        path: r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
+        index: 0,
+    },
+    JpFontCandidate {
+        path: r"C:\Windows\Fonts\msgothic.ttc",
+        index: 0,
+    },
+    JpFontCandidate {
+        path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        index: 0,
+    },
+    JpFontCandidate {
+        path: "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        index: 0,
+    },
+    JpFontCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        index: 0,
+    },
+    JpFontCandidate {
+        path: "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        index: 0,
+    },
+];
+
+/// Reads the first candidate font file that exists, with its face index.
+fn jp_font_source() -> Option<(Vec<u8>, u32)> {
+    for candidate in JP_FONT_CANDIDATES {
+        if let Ok(bytes) = std::fs::read(candidate.path) {
+            return Some((bytes, candidate.index));
         }
+    }
+    None
+}
+
+fn jp_font_definitions() -> Option<egui::FontDefinitions> {
+    let (bytes, index) = jp_font_source()?;
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = index;
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("jp_font".to_owned(), data.into());
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("jp_font".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push("jp_font".to_owned());
+    Some(fonts)
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    if let Some(fonts) = jp_font_definitions() {
+        ctx.set_fonts(fonts);
     }
 }

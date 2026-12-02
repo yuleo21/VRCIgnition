@@ -12,6 +12,12 @@ eframe = "0.29"
 tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Already in the tree through epaint; used directly by the font tests to
+# check the parsed face of the loaded Japanese font.
+ab_glyph = "0.2"
+# Already in the tree through eframe; used directly to read the main
+# window's HWND from eframe::Frame for the tray thread's wake.
+raw-window-handle = "0.6"
 # default-features pulls in "multithread" (rayon) for parallel process
 # refresh; the watcher and port-owner lookups do not need it.
 sysinfo = { version = "0.30", default-features = false }
@@ -20,6 +26,7 @@ mdns-sd = "0.11"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.59.0", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinHttp",
@@ -30,7 +37,9 @@ windows-sys = { version = "=0.59.0", features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

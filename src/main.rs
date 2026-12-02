@@ -29,6 +29,12 @@ fn main() -> eframe::Result<()> {
         instance::notify_already_running();
         return Ok(());
     }
+    // Capture the window the user is on now, before this process
+    // creates its own window, as the tray focus hand-off's first
+    // candidate (see tray.rs). At tray start the app's window may
+    // already be the foreground, so this cannot wait until then.
+    #[cfg(windows)]
+    tray::capture_startup_foreground();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(PRODUCT_NAME)
