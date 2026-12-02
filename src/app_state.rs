@@ -3,7 +3,7 @@
 //! so they are unit-tested here without the UI.
 
 use crate::app::DestinationEntry;
-use crate::config::DestinationConfig;
+use crate::config::{DestinationConfig, VrchatProfile};
 
 /// The folder a destination is displayed under. A stored name that is
 /// not in the folder list counts as ungrouped.
@@ -84,6 +84,83 @@ pub fn selected_entry_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
         .filter(|d| d.selected)
         .map(|d| d.id)
         .collect()
+}
+
+/// An index into a list after the element at `removed` was taken
+/// out: an index past the gap shifts down by one, the removed index
+/// itself becomes None, and earlier indexes are unchanged.
+pub fn index_after_removal(index: Option<usize>, removed: usize) -> Option<usize> {
+    match index {
+        Some(i) if i == removed => None,
+        Some(i) if i > removed => Some(i - 1),
+        other => other,
+    }
+}
+
+/// Removes one app id from every profile's start set. Used when a
+/// deleted app's undo snapshot is replaced by a newer delete: the
+/// replaced app can no longer be restored, so its profile
+/// references end at that moment instead of lingering until a save
+/// prunes them (a new app could be handed the freed id in between
+/// and silently join the profiles). Returns how many references
+/// were removed.
+pub fn prune_profile_app_id(profiles: &mut [VrchatProfile], app_id: &str) -> usize {
+    let mut removed = 0;
+    for profile in profiles.iter_mut() {
+        let before = profile.app_ids.len();
+        profile.app_ids.retain(|id| id != app_id);
+        removed += before - profile.app_ids.len();
+    }
+    removed
+}
+
+/// The ids in a preset's start set that no longer name a registered
+/// app, in the preset's order. Saved presets are pruned to existing
+/// apps, so a stale id shows up only between an app's removal and
+/// the next save, or in a hand-edited config; a preset launch logs
+/// these instead of dropping them silently.
+pub fn missing_preset_app_ids(app_ids: &[String], existing_ids: &[String]) -> Vec<String> {
+    app_ids
+        .iter()
+        .filter(|id| !existing_ids.contains(id))
+        .cloned()
+        .collect()
+}
+
+/// The advertised address the GUI's warnings work from: the override
+/// text itself when it already parses as an IPv4 address (a string
+/// parse only, so an edit that has not lost focus yet still shows
+/// its own value), otherwise the cached resolution. Resolving an
+/// empty or invalid override probes the network, so that stays on
+/// the cache's refresh points and never happens here.
+pub fn display_advertised_ip(
+    override_text: &str,
+    cached: std::net::Ipv4Addr,
+) -> std::net::Ipv4Addr {
+    match override_text.trim().parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip,
+        Err(_) => cached,
+    }
+}
+
+/// Renders the missing start-set ids for the preset launch log. When
+/// one of them is the app currently held by the delete undo snapshot,
+/// its name is appended: the id alone cannot be traced back once the
+/// app is gone, but the just-deleted app is the usual suspect.
+pub fn format_missing_preset_ids(
+    missing: &[String],
+    deleted: Option<(&str, &str)>,
+) -> String {
+    missing
+        .iter()
+        .map(|id| match deleted {
+            Some((deleted_id, name)) if deleted_id == id => {
+                format!("{id} (deleted app \"{name}\")")
+            }
+            _ => id.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Ids of the apps flagged "Start on launch", in list order.
@@ -227,6 +304,93 @@ mod tests {
         restore_deleted(&mut entries, DestinationConfig::default(), 7, 42);
         let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![1, 42]);
+    }
+
+    #[test]
+    fn index_after_removal_shifts_only_later_indexes() {
+        assert_eq!(index_after_removal(None, 1), None);
+        assert_eq!(index_after_removal(Some(0), 1), Some(0));
+        assert_eq!(index_after_removal(Some(1), 1), None);
+        assert_eq!(index_after_removal(Some(2), 1), Some(1));
+        assert_eq!(index_after_removal(Some(3), 0), Some(2));
+    }
+
+    #[test]
+    fn prune_profile_app_id_removes_from_all_profiles() {
+        let mut profiles = vec![
+            VrchatProfile {
+                name: "One".to_string(),
+                app_ids: vec!["app-1".to_string(), "app-2".to_string()],
+                ..Default::default()
+            },
+            VrchatProfile {
+                name: "Two".to_string(),
+                app_ids: vec!["app-2".to_string()],
+                ..Default::default()
+            },
+            VrchatProfile {
+                name: "Three".to_string(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(prune_profile_app_id(&mut profiles, "app-2"), 2);
+        assert_eq!(profiles[0].app_ids, vec!["app-1".to_string()]);
+        assert!(profiles[1].app_ids.is_empty());
+        // An id no profile references removes nothing.
+        assert_eq!(prune_profile_app_id(&mut profiles, "app-9"), 0);
+    }
+
+    #[test]
+    fn missing_preset_app_ids_reports_only_gone_ids_in_order() {
+        let existing = vec!["app-1".to_string(), "app-3".to_string()];
+        let app_ids = vec![
+            "app-1".to_string(),
+            "app-2".to_string(),
+            "app-3".to_string(),
+            "app-9".to_string(),
+        ];
+        assert_eq!(
+            missing_preset_app_ids(&app_ids, &existing),
+            vec!["app-2".to_string(), "app-9".to_string()]
+        );
+        // Nothing missing, and an empty start set, both report none.
+        assert!(missing_preset_app_ids(&existing, &existing).is_empty());
+        assert!(missing_preset_app_ids(&[], &existing).is_empty());
+    }
+
+    #[test]
+    fn display_advertised_ip_prefers_a_parseable_override() {
+        let cached: std::net::Ipv4Addr = "192.168.1.10".parse().unwrap();
+        // A valid override wins even before the cache is refreshed,
+        // and surrounding whitespace is fine.
+        assert_eq!(
+            display_advertised_ip("192.168.1.50", cached).to_string(),
+            "192.168.1.50"
+        );
+        assert_eq!(
+            display_advertised_ip("  192.168.1.50 ", cached).to_string(),
+            "192.168.1.50"
+        );
+        // Empty and unparseable text fall back to the cache.
+        assert_eq!(display_advertised_ip("", cached), cached);
+        assert_eq!(display_advertised_ip("not-an-ip", cached), cached);
+    }
+
+    #[test]
+    fn format_missing_preset_ids_names_the_just_deleted_app() {
+        let missing = vec!["app-2".to_string(), "app-9".to_string()];
+        // No snapshot: plain ids.
+        assert_eq!(format_missing_preset_ids(&missing, None), "app-2, app-9");
+        // A snapshot for another app changes nothing.
+        assert_eq!(
+            format_missing_preset_ids(&missing, Some(("app-5", "Other"))),
+            "app-2, app-9"
+        );
+        // The snapshot's own id gains its name as a hint.
+        assert_eq!(
+            format_missing_preset_ids(&missing, Some(("app-2", "Foo"))),
+            "app-2 (deleted app \"Foo\"), app-9"
+        );
     }
 
     #[test]

@@ -40,6 +40,12 @@ impl fmt::Display for DetectionMethod {
 pub struct HmdStatus {
     pub hmd_connected: bool,
     pub steamvr_running: bool,
+    // VRChat.exe process presence. Like the other fields it reports
+    // the true state from the first poll on: process presence needs
+    // no history, so an already-running VRChat reads as running at
+    // startup and the app's trigger evaluation treats that exactly
+    // like the HMD and SteamVR sources (one start transition).
+    pub vrchat_running: bool,
     pub method: Option<DetectionMethod>,
 }
 
@@ -122,6 +128,12 @@ fn watch_loop(
                 logger.push(format!("HMD disconnected (previously {via})"));
             }
 
+            if !prev.vrchat_running && next.vrchat_running {
+                logger.push("VRChat started".to_string());
+            } else if prev.vrchat_running && !next.vrchat_running {
+                logger.push("VRChat exited".to_string());
+            }
+
             if let Some(ref ctx) = repaint_ctx {
                 ctx.request_repaint();
             }
@@ -150,6 +162,7 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
 
     let mut oculus = false;
     let mut steamvr_running = false;
+    let mut vrchat_running = false;
     let mut vd_pids = Vec::new();
 
     for (pid, proc_info) in sys.processes() {
@@ -159,6 +172,9 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         }
         if process_matches(name, "vrcompositor") {
             steamvr_running = true;
+        }
+        if is_vrchat_process(name) {
+            vrchat_running = true;
         }
         if process_matches(name, "VirtualDesktop.Streamer") {
             vd_pids.push(pid.as_u32());
@@ -185,8 +201,16 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
     HmdStatus {
         hmd_connected: method.is_some(),
         steamvr_running,
+        vrchat_running,
         method,
     }
+}
+
+/// Whether a process name is the VRChat client itself. The install
+/// helper (VRChat Installation Helper) and the crash handler are
+/// different executables and do not match.
+fn is_vrchat_process(proc_name: &str) -> bool {
+    process_matches(proc_name, "VRChat")
 }
 
 fn process_matches(proc_name: &str, expected: &str) -> bool {
@@ -445,6 +469,27 @@ mod tests {
         let connected = tailer.connected;
         let _ = std::fs::remove_dir_all(&dir);
         connected
+    }
+
+    #[test]
+    fn vrchat_process_name_matching() {
+        assert!(is_vrchat_process("VRChat"));
+        assert!(is_vrchat_process("VRChat.exe"));
+        assert!(is_vrchat_process("vrchat.EXE"));
+        assert!(!is_vrchat_process("VRChat Installation Helper.exe"));
+        assert!(!is_vrchat_process("VRChatHelper"));
+        assert!(!is_vrchat_process("vrcompositor"));
+        assert!(!is_vrchat_process(""));
+    }
+
+    #[test]
+    fn vrchat_seed_state_is_not_running() {
+        // The app seeds its previous-state flags from the default
+        // (not running) and the watcher reports the true state from
+        // the first poll, so an already-running VRChat produces
+        // exactly one start transition — the same seeding semantics
+        // as the HMD and SteamVR trigger sources.
+        assert!(!HmdStatus::default().vrchat_running);
     }
 
     #[test]

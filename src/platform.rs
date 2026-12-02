@@ -4,7 +4,7 @@
 use std::path::Path;
 
 #[cfg(windows)]
-pub const RUN_VALUE_NAME: &str = "VRC Tool Switcher";
+pub const RUN_VALUE_NAME: &str = crate::PRODUCT_NAME;
 
 /// The Run value data for an exe path: the path in double quotes, so a
 /// path containing spaces still starts correctly at login.

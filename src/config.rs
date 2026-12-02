@@ -46,6 +46,11 @@ fn default_name() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DestinationConfig {
+    // Stable identity used by VRChat launch profiles to reference this
+    // app. Empty in config files written before profiles existed; the
+    // app assigns one at load (see AppConfig::assign_missing_ids).
+    #[serde(default)]
+    pub id: String,
     #[serde(default = "default_name")]
     pub name: String,
     #[serde(default = "default_host")]
@@ -75,6 +80,10 @@ pub struct DestinationConfig {
     pub on_steamvr_start: TriggerAction,
     #[serde(default)]
     pub on_steamvr_stop: TriggerAction,
+    #[serde(default)]
+    pub on_vrchat_start: TriggerAction,
+    #[serde(default)]
+    pub on_vrchat_stop: TriggerAction,
     // Off unless the user enables it. Config files without this field
     // load as false, and new entries start with it off.
     #[serde(default)]
@@ -113,6 +122,7 @@ impl DestinationConfig {
 impl Default for DestinationConfig {
     fn default() -> Self {
         Self {
+            id: String::new(),
             name: "App".to_string(),
             host: "127.0.0.1".to_string(),
             port: 9001,
@@ -127,11 +137,114 @@ impl Default for DestinationConfig {
             on_hmd_disconnect: TriggerAction::None,
             on_steamvr_start: TriggerAction::None,
             on_steamvr_stop: TriggerAction::None,
+            on_vrchat_start: TriggerAction::None,
+            on_vrchat_stop: TriggerAction::None,
             start_on_launch: false,
             start_on_hmd_connect: false,
             stop_on_hmd_disconnect: false,
             start_on_steamvr_start: false,
             stop_on_steamvr_stop: false,
+        }
+    }
+}
+
+/// One VRChat launch setup: the documented launch options from SPEC
+/// section 2.8 as individual selections. Every field defaults to
+/// "not set", which builds no argument, so config files written
+/// before VRChat launching existed load as an empty setup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VrchatArgs {
+    // --no-vr
+    pub desktop_mode: bool,
+    // --fps=X (0 removes the cap in desktop mode)
+    pub fps: Option<u32>,
+    // --profile=X (0 is the default profile)
+    pub profile: Option<u32>,
+    // --osc=inPort:outIP:outPort
+    pub osc_override: bool,
+    pub osc_in_port: u16,
+    pub osc_out_ip: String,
+    pub osc_out_port: u16,
+    // --process-priority=X and --main-thread-priority=X (-2..=2)
+    pub process_priority: Option<i32>,
+    pub main_thread_priority: Option<i32>,
+    // Debug toggles
+    pub debug_gui: bool,
+    pub sdk_log_levels: bool,
+    pub udon_debug_logging: bool,
+    // --midi=deviceName (empty means not set)
+    pub midi_device: String,
+    // Creator toggles
+    pub watch_worlds: bool,
+    pub watch_avatars: bool,
+    // Unity player options: -screen-width N, -screen-height N,
+    // -screen-fullscreen 0/1
+    pub screen_width: Option<u32>,
+    pub screen_height: Option<u32>,
+    pub fullscreen: Option<bool>,
+    // A vrchat://launch link or a bare world ID (wrld_...), joined
+    // as a vrchat://launch?id= argument. Empty means not set.
+    pub world_link: String,
+    // Free-text extra launch options, split like app arguments.
+    pub extra_args: String,
+}
+
+impl Default for VrchatArgs {
+    fn default() -> Self {
+        Self {
+            desktop_mode: false,
+            fps: None,
+            profile: None,
+            osc_override: false,
+            osc_in_port: 9000,
+            osc_out_ip: "127.0.0.1".to_string(),
+            osc_out_port: 9001,
+            process_priority: None,
+            main_thread_priority: None,
+            debug_gui: false,
+            sdk_log_levels: false,
+            udon_debug_logging: false,
+            midi_device: String::new(),
+            watch_worlds: false,
+            watch_avatars: false,
+            screen_width: None,
+            screen_height: None,
+            fullscreen: None,
+            world_link: String::new(),
+            extra_args: String::new(),
+        }
+    }
+}
+
+/// The manual ("custom") VRChat setup edited in the VRChat panel,
+/// plus the VRChat.exe path override. An empty override means the
+/// exe is auto-detected through Steam.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct VrchatSettings {
+    pub exe_path_override: String,
+    pub args: VrchatArgs,
+}
+
+/// A named VRChat launch profile: one argument setup plus the set of
+/// registered apps (by DestinationConfig::id) to start with it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VrchatProfile {
+    pub name: String,
+    pub args: VrchatArgs,
+    pub app_ids: Vec<String>,
+    pub is_default: bool,
+}
+
+impl Default for VrchatProfile {
+    fn default() -> Self {
+        Self {
+            name: "Profile".to_string(),
+            args: VrchatArgs::default(),
+            app_ids: Vec::new(),
+            is_default: false,
         }
     }
 }
@@ -165,6 +278,11 @@ pub struct AppConfig {
     pub advertised_address_override: String,
     pub folders: Vec<String>,
     pub destinations: Vec<DestinationConfig>,
+    // VRChat launching (SPEC 2.8) and its profiles (SPEC 2.9).
+    // Config files without these fields load with the manual setup
+    // empty and no profiles.
+    pub vrchat: VrchatSettings,
+    pub vrchat_profiles: Vec<VrchatProfile>,
 }
 
 impl AppConfig {
@@ -202,6 +320,52 @@ impl AppConfig {
         true
     }
 
+    /// Gives every destination that lacks one a stable id
+    /// ("app-1", "app-2", ...), skipping ids already in use. Ids are
+    /// how VRChat launch profiles reference apps; config files
+    /// written before profiles existed have none. A duplicated id
+    /// (only possible in a hand-edited config, for example an entry
+    /// copied and pasted) counts as missing from its second
+    /// occurrence on: two apps sharing one id would link their
+    /// profile checkboxes together. Returns how many ids were
+    /// assigned.
+    pub fn assign_missing_ids(&mut self) -> usize {
+        let mut assigned = 0;
+        let mut seen: Vec<String> = Vec::new();
+        for idx in 0..self.destinations.len() {
+            let id = self.destinations[idx].id.trim().to_string();
+            if !id.is_empty() && !seen.contains(&id) {
+                seen.push(id);
+                continue;
+            }
+            let fresh = fresh_destination_id(&self.destinations);
+            self.destinations[idx].id = fresh.clone();
+            seen.push(fresh);
+            assigned += 1;
+        }
+        assigned
+    }
+
+    /// Keeps only the first default VRChat launch profile. The UI
+    /// sets the flag exclusively, but a hand-edited config can mark
+    /// several; the panel would silently launch the first. Returns
+    /// true when any flag was cleared.
+    pub fn normalize_profile_defaults(&mut self) -> bool {
+        let mut seen_default = false;
+        let mut changed = false;
+        for profile in &mut self.vrchat_profiles {
+            if profile.is_default {
+                if seen_default {
+                    profile.is_default = false;
+                    changed = true;
+                } else {
+                    seen_default = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Removes a folder. Its destinations are kept and become ungrouped.
     /// Returns false when the folder does not exist.
     pub fn remove_folder(&mut self, name: &str) -> bool {
@@ -231,7 +395,21 @@ impl Default for AppConfig {
             advertised_address_override: String::new(),
             folders: Vec::new(),
             destinations: Vec::new(),
+            vrchat: VrchatSettings::default(),
+            vrchat_profiles: Vec::new(),
         }
+    }
+}
+
+/// The next free "app-N" id for a list of destinations.
+pub fn fresh_destination_id(destinations: &[DestinationConfig]) -> String {
+    let mut n = 1_u32;
+    loop {
+        let candidate = format!("app-{n}");
+        if destinations.iter().all(|d| d.id != candidate) {
+            return candidate;
+        }
+        n += 1;
     }
 }
 
@@ -691,6 +869,171 @@ mod tests {
         let saved = serde_json::to_string(&config).expect("serialize");
         let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
         assert_eq!(reloaded.advertised_address_override, "192.168.1.20");
+    }
+
+    #[test]
+    fn old_config_without_vrchat_fields_loads_empty() {
+        let raw = r#"{"listen_port": 9001, "destinations": [{"name": "App"}]}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert_eq!(config.vrchat, VrchatSettings::default());
+        assert!(config.vrchat_profiles.is_empty());
+        assert_eq!(config.destinations[0].on_vrchat_start, TriggerAction::None);
+        assert_eq!(config.destinations[0].on_vrchat_stop, TriggerAction::None);
+        assert_eq!(config.destinations[0].id, "");
+    }
+
+    #[test]
+    fn vrchat_settings_and_profiles_roundtrip() {
+        let raw = r#"{
+            "vrchat": {
+                "exe_path_override": "D:\\Games\\VRChat.exe",
+                "args": { "desktop_mode": true, "fps": 60, "osc_override": true, "extra_args": "--verbose" }
+            },
+            "vrchat_profiles": [{
+                "name": "Desktop",
+                "args": { "desktop_mode": true, "process_priority": 2 },
+                "app_ids": ["app-1"],
+                "is_default": true
+            }],
+            "destinations": [{"name": "App", "id": "app-1", "on_vrchat_start": "Start"}]
+        }"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert_eq!(config.vrchat.exe_path_override, "D:\\Games\\VRChat.exe");
+        assert!(config.vrchat.args.desktop_mode);
+        assert_eq!(config.vrchat.args.fps, Some(60));
+        assert!(config.vrchat.args.osc_override);
+        // Untouched OSC fields keep their documented defaults.
+        assert_eq!(config.vrchat.args.osc_in_port, 9000);
+        assert_eq!(config.vrchat.args.osc_out_ip, "127.0.0.1");
+        assert_eq!(config.vrchat.args.osc_out_port, 9001);
+        assert_eq!(config.vrchat_profiles.len(), 1);
+        let profile = &config.vrchat_profiles[0];
+        assert_eq!(profile.name, "Desktop");
+        assert_eq!(profile.args.process_priority, Some(2));
+        assert_eq!(profile.app_ids, vec!["app-1".to_string()]);
+        assert!(profile.is_default);
+        assert_eq!(config.destinations[0].on_vrchat_start, TriggerAction::Start);
+
+        let saved = serde_json::to_string(&config).expect("serialize");
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert_eq!(reloaded, config);
+    }
+
+    #[test]
+    fn assign_missing_ids_fills_only_empty_ids() {
+        let mut config = AppConfig {
+            destinations: vec![
+                DestinationConfig {
+                    name: "A".to_string(),
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "B".to_string(),
+                    id: "app-2".to_string(),
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "C".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(config.assign_missing_ids(), 2);
+        let ids: Vec<&str> = config
+            .destinations
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        // app-2 was taken, so the fresh ids skip it and stay unique.
+        assert_eq!(ids, vec!["app-1", "app-2", "app-3"]);
+        // A second pass assigns nothing.
+        assert_eq!(config.assign_missing_ids(), 0);
+    }
+
+    #[test]
+    fn assign_missing_ids_reassigns_duplicates() {
+        // A hand-edited config with an entry copied and pasted: the
+        // second "app-1" must not survive, or both apps would share
+        // one profile reference.
+        let mut config = AppConfig {
+            destinations: vec![
+                DestinationConfig {
+                    name: "A".to_string(),
+                    id: "app-1".to_string(),
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "B".to_string(),
+                    id: "app-1".to_string(),
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "C".to_string(),
+                    id: "custom".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(config.assign_missing_ids(), 1);
+        let ids: Vec<&str> = config
+            .destinations
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        // The first occurrence keeps the id; the duplicate is
+        // reassigned the next free one; unrelated ids are untouched.
+        assert_eq!(ids, vec!["app-1", "app-2", "custom"]);
+        assert_eq!(config.assign_missing_ids(), 0);
+    }
+
+    #[test]
+    fn normalize_profile_defaults_keeps_only_the_first() {
+        let mut config = AppConfig {
+            vrchat_profiles: vec![
+                VrchatProfile {
+                    name: "One".to_string(),
+                    is_default: true,
+                    ..Default::default()
+                },
+                VrchatProfile {
+                    name: "Two".to_string(),
+                    is_default: true,
+                    ..Default::default()
+                },
+                VrchatProfile {
+                    name: "Three".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(config.normalize_profile_defaults());
+        let flags: Vec<bool> = config
+            .vrchat_profiles
+            .iter()
+            .map(|p| p.is_default)
+            .collect();
+        assert_eq!(flags, vec![true, false, false]);
+        // Already normalized: nothing changes.
+        assert!(!config.normalize_profile_defaults());
+    }
+
+    #[test]
+    fn fresh_destination_id_skips_used_numbers() {
+        let destinations = vec![
+            DestinationConfig {
+                id: "app-1".to_string(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                id: "custom".to_string(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(fresh_destination_id(&destinations), "app-2");
+        assert_eq!(fresh_destination_id(&[]), "app-1");
     }
 
     #[test]

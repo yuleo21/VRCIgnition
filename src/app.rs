@@ -6,16 +6,134 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::app_state::{
-    effective_folder, move_destination, move_destination_to_folder, restore_deleted,
-    selected_entry_ids, start_on_launch_ids,
+    display_advertised_ip, effective_folder, format_missing_preset_ids, index_after_removal,
+    missing_preset_app_ids, move_destination, move_destination_to_folder, prune_profile_app_id,
+    restore_deleted, selected_entry_ids, start_on_launch_ids,
 };
-use crate::config::{self, AppConfig, DestinationConfig, TriggerAction};
+use crate::config::{
+    self, AppConfig, DestinationConfig, TriggerAction, VrchatArgs, VrchatProfile, VrchatSettings,
+};
 use crate::launcher::Launcher;
 use crate::logger::Logger;
 use crate::platform;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::tray::TrayIcon;
+use crate::vrchat;
 use crate::watcher::{HmdStatus, HmdWatcher};
+
+/// Launcher tracking id for VRChat itself. Registered apps use small
+/// sequential ids, so u64::MAX can never collide with one.
+const VRCHAT_ENTRY_ID: u64 = u64::MAX;
+
+/// Runtime text buffers for the numeric fields of one VrchatArgs.
+/// String fields and toggles edit the args directly; numbers go
+/// through buffers so a half-typed value does not fight the user.
+/// The editor is the live copy of the args while it exists; it is
+/// written back to the config structs when the config is assembled.
+struct VrchatArgsEditor {
+    args: VrchatArgs,
+    fps_text: String,
+    profile_text: String,
+    osc_in_text: String,
+    osc_out_text: String,
+    width_text: String,
+    height_text: String,
+}
+
+impl VrchatArgsEditor {
+    fn from_args(args: VrchatArgs) -> Self {
+        Self {
+            fps_text: args.fps.map(|v| v.to_string()).unwrap_or_default(),
+            profile_text: args.profile.map(|v| v.to_string()).unwrap_or_default(),
+            osc_in_text: args.osc_in_port.to_string(),
+            osc_out_text: args.osc_out_port.to_string(),
+            width_text: args.screen_width.map(|v| v.to_string()).unwrap_or_default(),
+            height_text: args.screen_height.map(|v| v.to_string()).unwrap_or_default(),
+            args,
+        }
+    }
+
+    /// Parses the numeric buffers back into the args. A port buffer
+    /// that does not parse as a nonzero port keeps the last value.
+    fn sync_numbers(&mut self) {
+        self.args.fps = parse_opt_u32(&self.fps_text);
+        self.args.profile = parse_opt_u32(&self.profile_text);
+        if let Ok(p) = self.osc_in_text.trim().parse::<u16>() {
+            if p > 0 {
+                self.args.osc_in_port = p;
+            }
+        }
+        if let Ok(p) = self.osc_out_text.trim().parse::<u16>() {
+            if p > 0 {
+                self.args.osc_out_port = p;
+            }
+        }
+        self.args.screen_width = parse_opt_u32(&self.width_text);
+        self.args.screen_height = parse_opt_u32(&self.height_text);
+    }
+
+    /// Labels of the numeric fields whose buffer does not parse.
+    /// Such a field is ignored when the arguments are built (an
+    /// optional field falls back to unset; a port keeps its last
+    /// value), so the editor marks it instead of letting the text
+    /// and the effective value diverge silently.
+    fn invalid_number_fields(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !opt_u32_text_valid(&self.fps_text) {
+            out.push("FPS cap");
+        }
+        if !opt_u32_text_valid(&self.profile_text) {
+            out.push("Client profile");
+        }
+        // The port fields only take part when custom OSC ports are
+        // on; while off they are disabled and unused, so an old
+        // invalid buffer there is not worth a note.
+        if self.args.osc_override && !port_text_valid(&self.osc_in_text) {
+            out.push("VRChat receive port");
+        }
+        if self.args.osc_override && !port_text_valid(&self.osc_out_text) {
+            out.push("VRChat send port");
+        }
+        if !opt_u32_text_valid(&self.width_text) {
+            out.push("Screen width");
+        }
+        if !opt_u32_text_valid(&self.height_text) {
+            out.push("Screen height");
+        }
+        out
+    }
+}
+
+fn parse_opt_u32(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok()
+}
+
+/// The relay values the VRChat OSC options are checked against
+/// while editing: a custom send port that differs from the listen
+/// port, or a send address that is not this computer, means the
+/// relay receives nothing, which otherwise fails silently.
+/// `local_ip` is resolved only when an editor on screen has custom
+/// OSC ports on; it is None otherwise and the check cannot fire.
+struct OscCheckContext {
+    listen_port: u16,
+    local_ip: Option<std::net::Ipv4Addr>,
+}
+
+/// An optional number field is valid blank (unset) or a plain
+/// unsigned number. Anything else — full-width digits, units, a
+/// sign — does not parse and the field is ignored.
+fn opt_u32_text_valid(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty() || trimmed.parse::<u32>().is_ok()
+}
+
+/// A port field must hold a nonzero port number; anything else
+/// keeps the last value instead of the typed one.
+fn port_text_valid(text: &str) -> bool {
+    text.trim()
+        .parse::<u16>()
+        .is_ok_and(|p| p > 0)
+}
 
 pub(crate) struct DestinationEntry {
     pub(crate) id: u64,
@@ -65,6 +183,14 @@ pub struct OscRelayApp {
     last_row_rects: Vec<(u64, egui::Rect)>,
     auto_oscquery_fallback: bool,
     advertised_address_override: String,
+    // The advertised address resolved from the override, cached.
+    // Resolving the automatic address probes the routing table
+    // through a UDP socket, and the panel renders every frame, so
+    // the value is resolved at startup, when the override field
+    // loses focus, and at relay start — never per frame. Only the
+    // GUI warnings read it; the fallback start resolves fresh for
+    // its own run.
+    cached_advertised_ip: std::net::Ipv4Addr,
     auto_start_relay: bool,
     stop_apps_on_exit: bool,
     start_on_login: bool,
@@ -92,6 +218,11 @@ pub struct OscRelayApp {
     // Start-on-launch apps still waiting to be started. Drained one per
     // frame so a slow launch cannot stall the UI for the rest of them.
     pending_launch_ids: std::collections::VecDeque<u64>,
+    // Apps of a launched profile still waiting to be started, with
+    // the profile's log context. Drained one per frame through the
+    // same staggering as the start-on-launch queue, so a profile
+    // with several shell-association apps cannot stall the UI.
+    pending_profile_start_ids: std::collections::VecDeque<(String, String)>,
     // (host, port) of the destinations the relay target list was last
     // built from. Edits that cannot change forwarding (names, files,
     // arguments, folders, order) leave the list alone, so a hostname
@@ -104,6 +235,27 @@ pub struct OscRelayApp {
     // been received by then; drives the one-time no-packets hint.
     relay_start_mark: Option<(Instant, u64)>,
     relay_rx_hint_done: bool,
+    // VRChat launching (SPEC 2.8): the manual setup's exe override
+    // and argument editor. The editor holds the live manual args.
+    vrchat_exe_override: String,
+    vrchat_editor: VrchatArgsEditor,
+    // The exe the next launch will use, from the last detection
+    // (startup, override edit, or launch). None means the steam://
+    // protocol fallback.
+    detected_vrchat_exe: Option<PathBuf>,
+    // Whether the override path names no existing file, from the
+    // same detection. Cached with it: the panel renders every frame
+    // and must not stat the path per frame (an override on a network
+    // share or a spun-down disk would stall the UI on every mouse
+    // move).
+    vrchat_override_missing: bool,
+    last_vrchat_running: bool,
+    // VRChat launch profiles (SPEC 2.9) and their runtime UI state.
+    vrchat_profiles: Vec<VrchatProfile>,
+    selected_profile: Option<usize>,
+    profile_editor: Option<VrchatArgsEditor>,
+    renaming_profile: Option<usize>,
+    profile_rename_buffer: String,
 }
 
 enum PendingFolderAction {
@@ -113,6 +265,17 @@ enum PendingFolderAction {
     StopAll(String),
 }
 
+enum PendingProfileAction {
+    New,
+    Select(usize),
+    Launch(usize),
+    Duplicate(usize),
+    Delete(usize),
+    SetDefault(usize),
+    RenameStart(usize),
+    RenameOk(usize),
+}
+
 impl OscRelayApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
@@ -120,13 +283,31 @@ impl OscRelayApp {
         let logger = Logger::new();
         logger.set_egui_ctx(cc.egui_ctx.clone());
 
-        let loaded = config::load_config();
-        if let Some(warning) = loaded.warning {
-            logger.push(warning);
+        let mut loaded = config::load_config();
+        if let Some(warning) = &loaded.warning {
+            logger.push(warning.clone());
         }
+
+        // Profiles reference apps by id; configs written before
+        // profiles existed have none, so assign them now and save
+        // once at startup (the debounced save below).
+        let ids_assigned = loaded.config.assign_missing_ids();
+        // A hand-edited config can mark several profiles default;
+        // only the first may stay default (the panel launches the
+        // first, so keeping the rest would mislead).
+        let defaults_normalized = loaded.config.normalize_profile_defaults();
+        let vrchat_settings = std::mem::take(&mut loaded.config.vrchat);
+        let vrchat_profiles = std::mem::take(&mut loaded.config.vrchat_profiles);
+        let detected_vrchat_exe = vrchat::detect_vrchat_exe(&vrchat_settings.exe_path_override);
+        let vrchat_override_missing = {
+            let trimmed = vrchat_settings.exe_path_override.trim();
+            !trimmed.is_empty() && !Path::new(trimmed).is_file()
+        };
 
         let auto_oscquery_fallback = loaded.config.auto_oscquery_fallback;
         let advertised_address_override = loaded.config.advertised_address_override.clone();
+        let cached_advertised_ip =
+            crate::oscquery::resolve_advertised(&advertised_address_override).ip;
         let auto_start_relay = loaded.config.auto_start_relay;
         let stop_apps_on_exit = loaded.config.stop_apps_on_exit;
         let start_on_login = loaded.config.start_on_login;
@@ -184,6 +365,7 @@ impl OscRelayApp {
             last_row_rects: Vec::new(),
             auto_oscquery_fallback,
             advertised_address_override,
+            cached_advertised_ip,
             auto_start_relay,
             stop_apps_on_exit,
             start_on_login,
@@ -200,11 +382,26 @@ impl OscRelayApp {
             deleted_snapshot: None,
             launch_actions_pending: true,
             pending_launch_ids: std::collections::VecDeque::new(),
+            pending_profile_start_ids: std::collections::VecDeque::new(),
             synced_target_keys,
             tray_hide_notice_logged: false,
             relay_start_mark: None,
             relay_rx_hint_done: false,
+            vrchat_exe_override: vrchat_settings.exe_path_override.clone(),
+            vrchat_editor: VrchatArgsEditor::from_args(vrchat_settings.args.clone()),
+            detected_vrchat_exe,
+            vrchat_override_missing,
+            last_vrchat_running: false,
+            vrchat_profiles,
+            selected_profile: None,
+            profile_editor: None,
+            renaming_profile: None,
+            profile_rename_buffer: String::new(),
         };
+
+        if ids_assigned > 0 || defaults_normalized {
+            app.mark_config_dirty();
+        }
 
         if app.destinations.is_empty() {
             app.logger.push(
@@ -292,8 +489,25 @@ impl OscRelayApp {
         self.relay.update_targets(targets);
     }
 
-    fn save_current_config(&self) {
-        let cfg = AppConfig {
+    /// Assembles the full config from the live state. The VRChat
+    /// argument editors hold the live args, so they are read here;
+    /// profile app lists are pruned to apps that still exist, so a
+    /// deleted app leaves its profiles when the config is saved
+    /// (the runtime lists are not mutated, so an undo in the same
+    /// run still restores the reference if it is saved after).
+    fn config_snapshot(&self) -> AppConfig {
+        let mut profiles = self.vrchat_profiles.clone();
+        if let (Some(idx), Some(editor)) = (self.selected_profile, &self.profile_editor) {
+            if let Some(profile) = profiles.get_mut(idx) {
+                profile.args = editor.args.clone();
+            }
+        }
+        for profile in &mut profiles {
+            profile
+                .app_ids
+                .retain(|id| self.destinations.iter().any(|d| &d.config.id == id));
+        }
+        AppConfig {
             listen_port: self.listen_port,
             watch_interval_ms: self.watch_interval_ms,
             auto_oscquery_fallback: self.auto_oscquery_fallback,
@@ -304,7 +518,16 @@ impl OscRelayApp {
             minimize_to_tray: self.minimize_to_tray,
             folders: self.folders.clone(),
             destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
-        };
+            vrchat: VrchatSettings {
+                exe_path_override: self.vrchat_exe_override.clone(),
+                args: self.vrchat_editor.args.clone(),
+            },
+            vrchat_profiles: profiles,
+        }
+    }
+
+    fn save_current_config(&self) {
+        let cfg = self.config_snapshot();
         if let Err(err) = config::save_config(&self.config_path, &cfg) {
             self.logger.push(err);
         }
@@ -326,18 +549,9 @@ impl OscRelayApp {
     /// helpers share one implementation. On success the folder list and the
     /// destinations' folder fields are written back.
     fn apply_folder_op(&mut self, op: impl FnOnce(&mut AppConfig) -> bool) -> bool {
-        let mut cfg = AppConfig {
-            listen_port: self.listen_port,
-            watch_interval_ms: self.watch_interval_ms,
-            auto_oscquery_fallback: self.auto_oscquery_fallback,
-            advertised_address_override: self.advertised_address_override.clone(),
-            auto_start_relay: self.auto_start_relay,
-            stop_apps_on_exit: self.stop_apps_on_exit,
-            start_on_login: self.start_on_login,
-            minimize_to_tray: self.minimize_to_tray,
-            folders: std::mem::take(&mut self.folders),
-            destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
-        };
+        let mut cfg = self.config_snapshot();
+        cfg.folders = std::mem::take(&mut self.folders);
+        cfg.destinations = self.destinations.iter().map(|d| d.config.clone()).collect();
         let ok = op(&mut cfg);
         if ok {
             self.folders = cfg.folders;
@@ -350,11 +564,23 @@ impl OscRelayApp {
         ok
     }
 
-    /// The address the OSCQuery fallback advertises: the override
-    /// when it parses as IPv4, otherwise the automatic one. Silent;
-    /// the fallback start logs an invalid override once.
+    /// The address the GUI's warnings work from: the override text
+    /// itself when it parses as IPv4 (so an edit that has not lost
+    /// focus yet still shows its own value), otherwise the cached
+    /// resolution. Display only; the fallback start resolves fresh
+    /// and logs an invalid override once.
     fn effective_advertised_ip(&self) -> std::net::Ipv4Addr {
-        crate::oscquery::resolve_advertised(&self.advertised_address_override).ip
+        display_advertised_ip(&self.advertised_address_override, self.cached_advertised_ip)
+    }
+
+    /// Re-resolves the cached advertised address. The refresh points
+    /// are startup, the override field losing focus, a relay start,
+    /// and a fallback start (which stores its own fresh resolution);
+    /// resolving can probe the network, so it never runs per frame
+    /// or per keystroke.
+    fn refresh_advertised_ip(&mut self) {
+        self.cached_advertised_ip =
+            crate::oscquery::resolve_advertised(&self.advertised_address_override).ip;
     }
 
     fn destination_points_at_listen_port(
@@ -387,6 +613,7 @@ impl OscRelayApp {
     }
 
     fn start_relay_flow(&mut self) {
+        self.refresh_advertised_ip();
         match self.relay.start(self.listen_port) {
             StartOutcome::Started => {
                 self.pending_conflict = None;
@@ -444,6 +671,10 @@ impl OscRelayApp {
 
     fn start_fallback_flow(&mut self) {
         let resolved = crate::oscquery::resolve_advertised(&self.advertised_address_override);
+        // The fallback start is one of the cache's refresh points:
+        // store this fresh resolution so later warnings read the
+        // address this run actually advertises.
+        self.cached_advertised_ip = resolved.ip;
         if let Some(text) = &resolved.invalid {
             self.logger.push(format!(
                 "Advertised address override \"{text}\" is not a valid IPv4 address; using the automatic address for this fallback"
@@ -498,10 +729,268 @@ impl OscRelayApp {
         if cfg.port == 0 {
             cfg.port = self.next_available_port();
         }
+        if cfg.id.trim().is_empty() {
+            let mut existing: Vec<DestinationConfig> =
+                self.destinations.iter().map(|d| d.config.clone()).collect();
+            // The undo snapshot keeps its id; do not hand that id to
+            // a new app, or a later undo would restore a duplicate.
+            if let Some((snapshot, _)) = &self.deleted_snapshot {
+                existing.push(snapshot.clone());
+            }
+            cfg.id = config::fresh_destination_id(&existing);
+        }
         let id = self.alloc_id();
         self.destinations.push(DestinationEntry::from_config(id, cfg));
         self.sync_relay_targets();
         self.mark_config_dirty();
+    }
+
+    /// Re-runs the VRChat launch-target detection and refreshes the
+    /// cached override-missing flag with it. Called at startup, when
+    /// the override is edited, and at each launch — never per frame.
+    fn refresh_vrchat_detection(&mut self) {
+        self.detected_vrchat_exe = vrchat::detect_vrchat_exe(&self.vrchat_exe_override);
+        let trimmed = self.vrchat_exe_override.trim();
+        self.vrchat_override_missing =
+            !trimmed.is_empty() && !Path::new(trimmed).is_file();
+    }
+
+    /// Launches VRChat with one argument setup. When VRChat is
+    /// already running (whoever started it), the launch is skipped:
+    /// options cannot be applied to a running instance. A tracked
+    /// launch uses the detected exe; when no exe was found, the
+    /// steam:// protocol is used and the launch is not tracked.
+    fn launch_vrchat_with(&mut self, args: &VrchatArgs, context: &str) {
+        if self.watcher.status().vrchat_running {
+            self.logger.push(format!(
+                "{context}: VRChat is already running; launch skipped (launch options do not apply to a running instance)"
+            ));
+            return;
+        }
+        let arg_vec = vrchat::build_vrchat_args(args);
+        // Redetect in case VRChat was installed or moved since the
+        // last detection.
+        self.refresh_vrchat_detection();
+        match &self.detected_vrchat_exe {
+            Some(exe) => {
+                let exe_str = exe.to_string_lossy().to_string();
+                self.launcher
+                    .start_vrchat(VRCHAT_ENTRY_ID, &exe_str, &arg_vec, &self.logger);
+            }
+            None => {
+                let url = vrchat::steam_launch_url(&arg_vec);
+                match vrchat::open_steam_url(&url) {
+                    Ok(()) => self.logger.push(format!(
+                        "{context}: VRChat.exe was not found, so VRChat was launched through Steam. This launch is not tracked: use VRChat's own exit to close it"
+                    )),
+                    Err(err) => self.logger
+                        .push(format!("{context}: failed to launch VRChat: {err}")),
+                }
+            }
+        }
+    }
+
+    /// Launches one preset: queues its apps (skipping ones already
+    /// running), then launches VRChat with the preset's arguments.
+    /// The launch is logged under the preset's name, and start-set
+    /// ids that no longer name an app are logged as skipped.
+    /// The apps start one per frame through the same queue as the
+    /// start-on-launch apps, so a preset with several
+    /// shell-association apps cannot stall the UI; VRChat launches
+    /// right away, in parallel with the queued starts.
+    fn launch_profile(&mut self, idx: usize) {
+        let Some(profile) = self.vrchat_profiles.get(idx).cloned() else {
+            return;
+        };
+        // The editor holds the selected profile's live args.
+        let args = if self.selected_profile == Some(idx) {
+            self.profile_editor
+                .as_ref()
+                .map(|editor| editor.args.clone())
+                .unwrap_or_else(|| profile.args.clone())
+        } else {
+            profile.args.clone()
+        };
+        let context = format!("Preset {}", profile.name);
+        self.logger.push(format!("{context}: launching"));
+        // Start-set ids that no longer name an app are logged, not
+        // dropped silently: they can linger between an app's removal
+        // and the next save, or come from a hand-edited config.
+        let existing_ids: Vec<String> = self
+            .destinations
+            .iter()
+            .map(|d| d.config.id.clone())
+            .collect();
+        let missing = missing_preset_app_ids(&profile.app_ids, &existing_ids);
+        if !missing.is_empty() {
+            // When a missing id is the app the undo snapshot holds,
+            // name it: the id alone cannot be traced back to an app
+            // that is no longer on screen.
+            let deleted = self
+                .deleted_snapshot
+                .as_ref()
+                .map(|(cfg, _)| (cfg.id.as_str(), cfg.name.as_str()));
+            self.logger.push(format!(
+                "{context}: {} app(s) in its start set no longer exist and were skipped: {}",
+                missing.len(),
+                format_missing_preset_ids(&missing, deleted)
+            ));
+        }
+        for app_id in &profile.app_ids {
+            if let Some(entry) = self.destinations.iter().find(|d| &d.config.id == app_id) {
+                self.pending_profile_start_ids
+                    .push_back((entry.config.id.clone(), context.clone()));
+            }
+        }
+        if self.watcher.status().vrchat_running {
+            self.logger.push(format!(
+                "{context}: its apps are starting; VRChat launch skipped because VRChat is already running (launch options do not apply to a running instance)"
+            ));
+            return;
+        }
+        self.launch_vrchat_with(&args, &context);
+    }
+
+    /// Starts the next queued preset app that is not already
+    /// running. Returns true while more apps are still queued.
+    fn start_next_profile_app(&mut self) -> bool {
+        let Some((app_id, context)) = self.pending_profile_start_ids.pop_front() else {
+            return false;
+        };
+        // Look up by config id, not the queued runtime id: an app
+        // deleted and restored through undo before its frame comes
+        // back with a new runtime id and must still start.
+        let current_id = self
+            .destinations
+            .iter()
+            .find(|d| d.config.id == app_id)
+            .map(|d| d.id);
+        if let Some(entry_id) = current_id {
+            self.apply_trigger_action(entry_id, TriggerAction::Start, Some(&context));
+        } else {
+            // The app was removed after the preset launch queued it
+            // (the queue drains one app per frame). Say so instead of
+            // letting the start vanish silently; when the undo
+            // snapshot holds that app, name it as well.
+            let hint = match &self.deleted_snapshot {
+                Some((cfg, _)) if cfg.id == app_id => {
+                    format!("{app_id} (deleted app \"{}\")", cfg.name)
+                }
+                _ => app_id.clone(),
+            };
+            self.logger.push(format!(
+                "{context}: app {hint} in its start set was removed before it could be started"
+            ));
+        }
+        !self.pending_profile_start_ids.is_empty()
+    }
+
+    fn apply_profile_action(&mut self, action: PendingProfileAction) {
+        match action {
+            PendingProfileAction::New => {
+                let name = format!("Preset {}", self.vrchat_profiles.len() + 1);
+                self.vrchat_profiles.push(VrchatProfile {
+                    name,
+                    args: self.vrchat_editor.args.clone(),
+                    app_ids: Vec::new(),
+                    is_default: false,
+                });
+                let idx = self.vrchat_profiles.len() - 1;
+                self.select_profile(Some(idx));
+                self.mark_config_dirty();
+            }
+            PendingProfileAction::Select(idx) => {
+                self.select_profile(Some(idx));
+            }
+            PendingProfileAction::Launch(idx) => {
+                self.launch_profile(idx);
+            }
+            PendingProfileAction::Duplicate(idx) => {
+                if let Some(mut copy) = self.vrchat_profiles.get(idx).cloned() {
+                    // The editor holds the selected profile's live args.
+                    if self.selected_profile == Some(idx) {
+                        if let Some(editor) = &self.profile_editor {
+                            copy.args = editor.args.clone();
+                        }
+                    }
+                    copy.name = format!("{} copy", copy.name);
+                    copy.is_default = false;
+                    self.vrchat_profiles.push(copy);
+                    let new_idx = self.vrchat_profiles.len() - 1;
+                    self.select_profile(Some(new_idx));
+                    self.mark_config_dirty();
+                }
+            }
+            PendingProfileAction::Delete(idx) => {
+                if idx < self.vrchat_profiles.len() {
+                    // Sync the editor into the selected profile while
+                    // the indexes are still valid, then remove and
+                    // rebuild the selection without another write-back
+                    // (indexes shift in the removal).
+                    if let (Some(sel), Some(editor)) =
+                        (self.selected_profile, &self.profile_editor)
+                    {
+                        if let Some(profile) = self.vrchat_profiles.get_mut(sel) {
+                            profile.args = editor.args.clone();
+                        }
+                    }
+                    let removed = self.vrchat_profiles.remove(idx);
+                    self.logger.push(format!("Preset {} deleted", removed.name));
+                    self.selected_profile = index_after_removal(self.selected_profile, idx);
+                    // The rename target shifts with the list too:
+                    // without this, deleting an earlier preset while
+                    // renaming a later one renames the wrong preset.
+                    self.renaming_profile = index_after_removal(self.renaming_profile, idx);
+                    self.profile_editor = self
+                        .selected_profile
+                        .and_then(|i| self.vrchat_profiles.get(i))
+                        .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
+                    self.mark_config_dirty();
+                }
+            }
+            PendingProfileAction::SetDefault(idx) => {
+                for (i, profile) in self.vrchat_profiles.iter_mut().enumerate() {
+                    profile.is_default = i == idx;
+                }
+                self.mark_config_dirty();
+            }
+            PendingProfileAction::RenameStart(idx) => {
+                if let Some(profile) = self.vrchat_profiles.get(idx) {
+                    self.profile_rename_buffer = profile.name.clone();
+                    self.renaming_profile = Some(idx);
+                }
+            }
+            PendingProfileAction::RenameOk(idx) => {
+                let new_name = self.profile_rename_buffer.trim().to_string();
+                if new_name.is_empty() {
+                    // Stay in edit mode so the name can be fixed,
+                    // like folder rename.
+                    self.logger
+                        .push("Preset rename rejected: the name is empty".to_string());
+                } else if let Some(profile) = self.vrchat_profiles.get_mut(idx) {
+                    profile.name = new_name;
+                    self.renaming_profile = None;
+                    self.mark_config_dirty();
+                }
+            }
+        }
+    }
+
+    /// Selects a profile and rebuilds its argument editor from the
+    /// stored args. Any unsaved editor state of the previous
+    /// selection is already in the config snapshot path, so callers
+    /// sync before switching (the editor writes back on change).
+    fn select_profile(&mut self, idx: Option<usize>) {
+        // Write the outgoing editor's args back before switching.
+        if let (Some(old), Some(editor)) = (self.selected_profile, &self.profile_editor) {
+            if let Some(profile) = self.vrchat_profiles.get_mut(old) {
+                profile.args = editor.args.clone();
+            }
+        }
+        self.selected_profile = idx;
+        self.profile_editor = idx
+            .and_then(|i| self.vrchat_profiles.get(i))
+            .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
     }
 
     fn handle_dropped_files(
@@ -765,6 +1254,14 @@ impl OscRelayApp {
                 } else {
                     ui.colored_label(egui::Color32::GRAY, "Not running");
                 }
+
+                ui.separator();
+                ui.label("VRChat:");
+                if hmd_status.vrchat_running {
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                } else {
+                    ui.colored_label(egui::Color32::GRAY, "Not running");
+                }
             });
 
             ui.horizontal(|ui| {
@@ -808,6 +1305,9 @@ impl OscRelayApp {
                         if resp.changed() {
                             self.mark_config_dirty();
                         }
+                        if resp.lost_focus() {
+                            self.refresh_advertised_ip();
+                        }
                     });
                 });
 
@@ -818,7 +1318,7 @@ impl OscRelayApp {
                         "Stop launched apps when VRC Tool Switcher exits",
                     )
                     .on_hover_text(
-                        "Stop every app this launcher started when the app itself exits. Off: launched apps keep running",
+                        "Stop every app this launcher started when the app itself exits, including VRChat when this launcher started it. Off: launched apps keep running",
                     )
                     .changed()
                 {
@@ -976,6 +1476,232 @@ impl OscRelayApp {
                 });
             });
     }
+
+    /// The VRChat section at the top of the central panel: status,
+    /// launch buttons, the exe path, the custom launch options, and
+    /// the launch profiles. Button presses are deferred through the
+    /// pending flags and actions, like the rest of the panel.
+    #[allow(clippy::too_many_arguments)]
+    fn show_vrchat_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        hmd_status: HmdStatus,
+        config_dirty: &mut bool,
+        profile_actions: &mut Vec<PendingProfileAction>,
+        launch_manual: &mut bool,
+        stop_vrchat: &mut bool,
+        launch_default_profile: &mut bool,
+    ) {
+        let tracked = self.launcher.is_running(VRCHAT_ENTRY_ID);
+        ui.horizontal(|ui| {
+            ui.strong("VRChat");
+            if hmd_status.vrchat_running {
+                ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Running");
+                if !tracked {
+                    ui.label(egui::RichText::new("(not started by this launcher)").weak());
+                }
+            } else {
+                ui.colored_label(egui::Color32::GRAY, "Not running");
+            }
+            if ui
+                .button("Launch VRChat")
+                .on_hover_text("Start VRChat with the custom launch options below")
+                .clicked()
+            {
+                *launch_manual = true;
+            }
+            if ui
+                .add_enabled(tracked, egui::Button::new("Stop VRChat"))
+                .on_hover_text(
+                    "Stop the VRChat this launcher started. A VRChat started any other way is closed from VRChat itself",
+                )
+                .clicked()
+            {
+                *stop_vrchat = true;
+            }
+            if self.vrchat_profiles.iter().any(|p| p.is_default) {
+                if ui
+                    .button("Launch default preset")
+                    .on_hover_text("Start the default preset's apps and VRChat with its options")
+                    .clicked()
+                {
+                    *launch_default_profile = true;
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("VRChat launcher");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.vrchat_exe_override)
+                    .desired_width(430.0)
+                    .hint_text("Auto-detected from Steam"),
+            );
+            let resp = resp.on_hover_text(
+                "Path to the file that starts VRChat. Blank means auto-detection through the Steam install (registry and library folders). Detection prefers launch.exe, the Easy Anti-Cheat bootstrapper Steam itself runs; a path naming VRChat.exe uses the launch.exe in its folder when one is there, because VRChat.exe started directly runs in offline testing mode. A path that does not exist falls back to auto-detection",
+            );
+            if resp.changed() {
+                *config_dirty = true;
+            }
+            if resp.lost_focus() {
+                self.refresh_vrchat_detection();
+            }
+            if ui.button("Browse").clicked() {
+                if let Some(path) = pick_file_dialog() {
+                    self.vrchat_exe_override = path.to_string_lossy().to_string();
+                    self.refresh_vrchat_detection();
+                    *config_dirty = true;
+                }
+            }
+        });
+        let override_missing = self.vrchat_override_missing;
+        match &self.detected_vrchat_exe {
+            Some(exe) => {
+                let mut text = format!("Launch target: {}", exe.display());
+                if override_missing {
+                    text.push_str(" (the path above was not found, so the detected one is used)");
+                }
+                ui.label(egui::RichText::new(text).weak().small());
+            }
+            None => {
+                let mut text = "Launch target: Steam (no VRChat install found; launches through the steam:// protocol and is not tracked)".to_string();
+                if override_missing {
+                    text.push_str(" The path above was not found either");
+                }
+                ui.label(egui::RichText::new(text).weak().small());
+            }
+        }
+
+        // The OSC mismatch check needs this machine's LAN address,
+        // but only when an editor on screen can actually mismatch.
+        let osc_check = OscCheckContext {
+            listen_port: self.listen_port,
+            local_ip: if self.vrchat_editor.args.osc_override
+                || self
+                    .profile_editor
+                    .as_ref()
+                    .is_some_and(|e| e.args.osc_override)
+            {
+                Some(self.effective_advertised_ip())
+            } else {
+                None
+            },
+        };
+
+        egui::CollapsingHeader::new("Custom launch options")
+            .id_salt("vrchat_custom_options")
+            .default_open(false)
+            .show(ui, |ui| {
+                if show_vrchat_args_editor(ui, &mut self.vrchat_editor, "custom", &osc_check) {
+                    *config_dirty = true;
+                }
+            });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("Launch presets");
+            if ui
+                .button("New preset")
+                .on_hover_text(
+                    "Create a preset from the current custom launch options, then pick the apps it starts",
+                )
+                .clicked()
+            {
+                profile_actions.push(PendingProfileAction::New);
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "A preset is a copy of the launch options at creation time. Later changes to the custom setup or to a preset do not affect each other.",
+            )
+            .weak()
+            .small(),
+        );
+        if self.vrchat_profiles.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "No presets. A preset saves a set of launch options plus the apps to start together with VRChat.",
+                )
+                .weak(),
+            );
+        }
+        for idx in 0..self.vrchat_profiles.len() {
+            let selected = self.selected_profile == Some(idx);
+            let is_default = self.vrchat_profiles[idx].is_default;
+            ui.horizontal(|ui| {
+                if self.renaming_profile == Some(idx) {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile_rename_buffer)
+                            .desired_width(160.0),
+                    );
+                    if ui.button("OK").clicked() {
+                        profile_actions.push(PendingProfileAction::RenameOk(idx));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.renaming_profile = None;
+                    }
+                } else {
+                    let mut label = self.vrchat_profiles[idx].name.clone();
+                    if is_default {
+                        label.push_str(" (default)");
+                    }
+                    if ui
+                        .selectable_label(selected, label)
+                        .on_hover_text("Select this preset to edit its options and apps")
+                        .clicked()
+                    {
+                        profile_actions.push(PendingProfileAction::Select(idx));
+                    }
+                    if ui.button("Launch").clicked() {
+                        profile_actions.push(PendingProfileAction::Launch(idx));
+                    }
+                    if !is_default {
+                        if ui.button("Set default").clicked() {
+                            profile_actions.push(PendingProfileAction::SetDefault(idx));
+                        }
+                    }
+                    if ui.button("Duplicate").clicked() {
+                        profile_actions.push(PendingProfileAction::Duplicate(idx));
+                    }
+                    if ui.button("Rename").clicked() {
+                        profile_actions.push(PendingProfileAction::RenameStart(idx));
+                    }
+                    if ui.button("Delete").clicked() {
+                        profile_actions.push(PendingProfileAction::Delete(idx));
+                    }
+                }
+            });
+            if selected {
+                ui.indent(("profile_body", idx), |ui| {
+                    if let Some(editor) = &mut self.profile_editor {
+                        if show_vrchat_args_editor(ui, editor, "profile", &osc_check) {
+                            *config_dirty = true;
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.label("Apps to start with this preset:");
+                    if self.destinations.is_empty() {
+                        ui.label(egui::RichText::new("No apps registered.").weak());
+                    }
+                    for dest_idx in 0..self.destinations.len() {
+                        let dest_id = self.destinations[dest_idx].config.id.clone();
+                        let dest_name = self.destinations[dest_idx].config.name.clone();
+                        let profile = &mut self.vrchat_profiles[idx];
+                        let mut checked = profile.app_ids.iter().any(|id| id == &dest_id);
+                        if ui.checkbox(&mut checked, dest_name).changed() {
+                            if checked {
+                                profile.app_ids.push(dest_id);
+                            } else {
+                                profile.app_ids.retain(|id| id != &dest_id);
+                            }
+                            *config_dirty = true;
+                        }
+                    }
+                });
+            }
+        }
+        ui.separator();
+    }
 }
 
 impl eframe::App for OscRelayApp {
@@ -1016,6 +1742,9 @@ impl eframe::App for OscRelayApp {
         if self.start_next_launch_app() {
             ctx.request_repaint();
         }
+        if self.start_next_profile_app() {
+            ctx.request_repaint();
+        }
 
         self.launcher.poll_exits(&self.logger);
 
@@ -1050,6 +1779,16 @@ impl eframe::App for OscRelayApp {
             |c| c.on_steamvr_stop,
         );
         self.last_steamvr_running = hmd_status.steamvr_running;
+
+        self.handle_trigger_transition(
+            self.last_vrchat_running,
+            hmd_status.vrchat_running,
+            "VRChat start",
+            "VRChat exit",
+            |c| c.on_vrchat_start,
+            |c| c.on_vrchat_stop,
+        );
+        self.last_vrchat_running = hmd_status.vrchat_running;
 
         // One hint per relay run when nothing arrives for a while:
         // the usual cause is OSC being off in VRChat, which otherwise
@@ -1114,6 +1853,10 @@ impl eframe::App for OscRelayApp {
         self.show_log_panel(ctx);
 
         let mut config_dirty = false;
+        let mut profile_actions: Vec<PendingProfileAction> = Vec::new();
+        let mut launch_manual = false;
+        let mut stop_vrchat = false;
+        let mut launch_default_profile = false;
         let mut remove_idx: Option<usize> = None;
         let mut start_idx: Option<usize> = None;
         let mut stop_idx: Option<usize> = None;
@@ -1131,68 +1874,83 @@ impl eframe::App for OscRelayApp {
         let mut current_row_rects = Vec::with_capacity(self.destinations.len());
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Apps");
-                if ui.button("Add App").clicked() {
-                    self.add_app_from_dialog();
-                }
-                if self.deleted_snapshot.is_some() {
-                    if ui
-                        .button("Undo delete")
-                        .on_hover_text("Restore the last deleted app")
-                        .clicked()
-                    {
-                        undo_delete = true;
-                    }
-                }
-                if is_hovering_files {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(90, 170, 255),
-                        "Drop on a row to set the file / drop on empty area to add new",
-                    );
-                } else {
-                    ui.label(egui::RichText::new("Drag & drop a file to register").weak());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Folder");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_folder_text)
-                        .desired_width(120.0)
-                        .hint_text("Folder name"),
+            // One scroll area for the whole central panel: the VRChat
+            // section, the list headers, and the app list scroll together,
+            // so at short window heights the list is not squeezed to
+            // nothing by the sections above it. The list keeps its
+            // push_id so its widgets keep their ids.
+            egui::ScrollArea::vertical()
+                .id_salt("central_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                self.show_vrchat_panel(
+                    ui,
+                    hmd_status,
+                    &mut config_dirty,
+                    &mut profile_actions,
+                    &mut launch_manual,
+                    &mut stop_vrchat,
+                    &mut launch_default_profile,
                 );
-                if ui.button("Create Folder").clicked() {
-                    let name = self.new_folder_text.trim().to_string();
-                    if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
-                        self.new_folder_text.clear();
-                        config_dirty = true;
-                    } else {
-                        self.logger
-                            .push("Folder not added: name is empty or already exists");
+                ui.horizontal(|ui| {
+                    ui.strong("Apps");
+                    if ui.button("Add App").clicked() {
+                        self.add_app_from_dialog();
                     }
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Start selected").clicked() {
-                    start_selected = true;
-                }
-                if ui.button("Stop selected").clicked() {
-                    stop_selected = true;
-                }
+                    if self.deleted_snapshot.is_some() {
+                        if ui
+                            .button("Undo delete")
+                            .on_hover_text("Restore the last deleted app")
+                            .clicked()
+                        {
+                            undo_delete = true;
+                        }
+                    }
+                    if is_hovering_files {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(90, 170, 255),
+                            "Drop on a row to set the file / drop on empty area to add new",
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("Drag & drop a file to register").weak());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Folder");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_folder_text)
+                            .desired_width(120.0)
+                            .hint_text("Folder name"),
+                    );
+                    if ui.button("Create Folder").clicked() {
+                        let name = self.new_folder_text.trim().to_string();
+                        if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
+                            self.new_folder_text.clear();
+                            config_dirty = true;
+                        } else {
+                            self.logger
+                                .push("Folder not added: name is empty or already exists");
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Start selected").clicked() {
+                        start_selected = true;
+                    }
+                    if ui.button("Stop selected").clicked() {
+                        stop_selected = true;
+                    }
+                    ui.separator();
+                    if ui.button("Select all").clicked() {
+                        select_all = true;
+                    }
+                    if ui.button("Clear selection").clicked() {
+                        clear_selection = true;
+                    }
+                });
                 ui.separator();
-                if ui.button("Select all").clicked() {
-                    select_all = true;
-                }
-                if ui.button("Clear selection").clicked() {
-                    clear_selection = true;
-                }
-            });
-            ui.separator();
 
-            ui.push_id("dest_scroll", |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                ui.push_id("dest_scroll", |ui| {
                         if self.destinations.is_empty() {
                             ui.add_space(12.0);
                             ui.label(
@@ -1370,11 +2128,30 @@ impl eframe::App for OscRelayApp {
                             }
                             ui.add_space(4.0);
                         }
-                    });
+                });
             });
         });
 
         self.last_row_rects = current_row_rects;
+
+        for action in profile_actions {
+            self.apply_profile_action(action);
+        }
+        if launch_manual {
+            let args = self.vrchat_editor.args.clone();
+            self.launch_vrchat_with(&args, "VRChat launch");
+        }
+        if stop_vrchat {
+            self.launcher.stop(VRCHAT_ENTRY_ID, "VRChat", &self.logger);
+        }
+        if launch_default_profile {
+            match self.vrchat_profiles.iter().position(|p| p.is_default) {
+                Some(idx) => self.launch_profile(idx),
+                None => self.logger.push(
+                    "Launch default preset: no default preset is set, so nothing was launched",
+                ),
+            }
+        }
 
         if let Some(idx) = start_idx {
             let entry = &self.destinations[idx];
@@ -1402,8 +2179,17 @@ impl eframe::App for OscRelayApp {
                     .stop(entry.id, &entry.config.name, &self.logger);
             }
             // Keep the deleted app so "Undo delete" can restore it. A
-            // second delete replaces the snapshot.
-            self.deleted_snapshot = Some((entry.config.clone(), idx));
+            // second delete replaces the snapshot; the replaced app
+            // can no longer be restored, so its profile references
+            // end here, in the runtime lists too. Without this they
+            // would linger until the next save pruned them, and a
+            // new app handed the freed id in between would silently
+            // join the replaced app's presets.
+            if let Some((replaced, _)) =
+                self.deleted_snapshot.replace((entry.config.clone(), idx))
+            {
+                prune_profile_app_id(&mut self.vrchat_profiles, &replaced.id);
+            }
             config_dirty = true;
         }
 
@@ -1565,6 +2351,348 @@ impl eframe::App for OscRelayApp {
         // Do not lose changes still waiting out the save debounce.
         self.flush_config_save();
     }
+}
+
+/// The launch-option controls for one VrchatArgs, shared by the
+/// custom setup and the preset editor. Every control maps to one
+/// documented VRChat launch option (SPEC 2.8). Returns true when
+/// anything changed. A numeric field whose text does not parse is
+/// shown in red and named in a note below the controls: it is
+/// ignored when the arguments are built, instead of the text and
+/// the effective value diverging silently.
+fn show_vrchat_args_editor(
+    ui: &mut egui::Ui,
+    editor: &mut VrchatArgsEditor,
+    id_prefix: &str,
+    osc_check: &OscCheckContext,
+) -> bool {
+    let mut changed = false;
+    let invalid_color = egui::Color32::from_rgb(255, 110, 110);
+    let field_color = |valid: bool| -> Option<egui::Color32> {
+        if valid {
+            None
+        } else {
+            Some(invalid_color)
+        }
+    };
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut editor.args.desktop_mode, "Desktop mode")
+            .on_hover_text("Forces desktop mode (--no-vr)")
+            .changed()
+        {
+            changed = true;
+        }
+        ui.separator();
+        ui.label("FPS cap");
+        let fps_color = field_color(opt_u32_text_valid(&editor.fps_text));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.fps_text)
+                .desired_width(48.0)
+                .hint_text("Default")
+                .text_color_opt(fps_color),
+        );
+        let resp = resp.on_hover_text(
+            "--fps=X overrides the FPS cap. 0 removes the cap in desktop mode. Blank uses VRChat's default (90 on desktop, the headset's refresh rate in VR)",
+        );
+        if resp.changed() {
+            editor.sync_numbers();
+            changed = true;
+        }
+        ui.separator();
+        ui.label("Client profile");
+        let profile_color = field_color(opt_u32_text_valid(&editor.profile_text));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.profile_text)
+                .desired_width(32.0)
+                .hint_text("0")
+                .text_color_opt(profile_color),
+        );
+        let resp = resp.on_hover_text(
+            "--profile=X launches with a different user profile, each with its own credentials. 0 is the default profile",
+        );
+        if resp.changed() {
+            editor.sync_numbers();
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut editor.args.osc_override, "Custom OSC ports")
+            .on_hover_text(
+                "--osc=inPort:outIP:outPort changes where VRChat listens for OSC and where it sends OSC to",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.add_enabled_ui(editor.args.osc_override, |ui| {
+            ui.label("VRChat receives on port");
+            let osc_in_color = field_color(port_text_valid(&editor.osc_in_text));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut editor.osc_in_text)
+                    .desired_width(56.0)
+                    .text_color_opt(osc_in_color),
+            );
+            if resp.changed() {
+                editor.sync_numbers();
+                changed = true;
+            }
+            if resp.lost_focus() {
+                // An unparsable port keeps the last value; show that
+                // value again instead of the ignored text (the same
+                // reformatting the listen port field does).
+                editor.osc_in_text = editor.args.osc_in_port.to_string();
+            }
+            ui.label("VRChat sends to");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut editor.args.osc_out_ip)
+                        .desired_width(104.0),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label("port");
+            let osc_out_color = field_color(port_text_valid(&editor.osc_out_text));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut editor.osc_out_text)
+                    .desired_width(56.0)
+                    .text_color_opt(osc_out_color),
+            );
+            if resp.changed() {
+                editor.sync_numbers();
+                changed = true;
+            }
+            if resp.lost_focus() {
+                editor.osc_out_text = editor.args.osc_out_port.to_string();
+            }
+        });
+    });
+
+    ui.horizontal(|ui| {
+        ui.label("Process priority");
+        if priority_combo(ui, &format!("{id_prefix}_process_priority"), &mut editor.args.process_priority) {
+            changed = true;
+        }
+        ui.separator();
+        ui.label("Main thread priority");
+        if priority_combo(
+            ui,
+            &format!("{id_prefix}_main_thread_priority"),
+            &mut editor.args.main_thread_priority,
+        ) {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut editor.args.debug_gui, "Debug GUI")
+            .on_hover_text("Enables the debug menu shortcuts (--enable-debug-gui)")
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(&mut editor.args.sdk_log_levels, "SDK log levels")
+            .on_hover_text(
+                "Enables a large amount of additional logging (--enable-sdk-log-levels). Logs get very large and performance may drop; do not leave it on",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(&mut editor.args.udon_debug_logging, "Udon debug logging")
+            .on_hover_text(
+                "Enables Udon heap and stack dumps (--enable-udon-debug-logging). Logs can get large in Udon worlds; do not leave it on",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label("MIDI device");
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.args.midi_device)
+                .desired_width(150.0)
+                .hint_text("Optional"),
+        );
+        let resp = resp.on_hover_text(
+            "--midi=deviceName makes VRChat search for a connected MIDI device whose name contains this text (partial match, case-insensitive)",
+        );
+        if resp.changed() {
+            changed = true;
+        }
+        ui.separator();
+        if ui
+            .checkbox(&mut editor.args.watch_worlds, "Watch worlds")
+            .on_hover_text(
+                "Watches the SDK world build folder and joins new local worlds automatically (--watch-worlds)",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(&mut editor.args.watch_avatars, "Watch avatars")
+            .on_hover_text(
+                "Watches the SDK test avatar folder and switches to updated test avatars automatically (--watch-avatars)",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label("Screen width");
+        let width_color = field_color(opt_u32_text_valid(&editor.width_text));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.width_text)
+                .desired_width(56.0)
+                .hint_text("Default")
+                .text_color_opt(width_color),
+        );
+        if resp.changed() {
+            editor.sync_numbers();
+            changed = true;
+        }
+        ui.label("Screen height");
+        let height_color = field_color(opt_u32_text_valid(&editor.height_text));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.height_text)
+                .desired_width(56.0)
+                .hint_text("Default")
+                .text_color_opt(height_color),
+        );
+        if resp.changed() {
+            editor.sync_numbers();
+            changed = true;
+        }
+        ui.label("Fullscreen");
+        if fullscreen_combo(ui, &format!("{id_prefix}_fullscreen"), &mut editor.args.fullscreen) {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label("World");
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.args.world_link)
+                .desired_width(430.0)
+                .hint_text("vrchat://launch?id=wrld_... or a world ID"),
+        );
+        let resp = resp.on_hover_text(
+            "Join this world on launch. A full vrchat://launch link is used as pasted; a bare world ID (wrld_...) is wrapped into one; a vrchat.com launch URL copied from the website is converted into one",
+        );
+        if resp.changed() {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label("Extra");
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.args.extra_args)
+                .desired_width(430.0)
+                .hint_text("Extra launch options (free text)"),
+        );
+        let resp = resp.on_hover_text(
+            "Any other launch options, written out in full. Split the Windows way (double quotes group words), like app arguments",
+        );
+        if resp.changed() {
+            changed = true;
+        }
+    });
+
+    let invalid = editor.invalid_number_fields();
+    if !invalid.is_empty() {
+        ui.colored_label(
+            invalid_color,
+            format!(
+                "Invalid number in {}: the field is ignored",
+                invalid.join(", ")
+            ),
+        );
+    }
+
+    // With custom OSC ports, VRChat sends to the configured address;
+    // unless that is this computer at the relay's listen port, the
+    // relay receives nothing and the failure is silent. Say so here,
+    // where the mismatch is being typed.
+    if editor.args.osc_override {
+        if let Some(local_ip) = osc_check.local_ip {
+            let out_ip = editor.args.osc_out_ip.trim();
+            if editor.args.osc_out_port != osc_check.listen_port
+                || !points_at_local_host(out_ip, local_ip)
+            {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 170, 60),
+                    format!(
+                        "VRChat sends OSC to {out_ip}:{}, but the relay listens on port {}: the relay will receive nothing unless the send port matches the listen port and the address is this computer",
+                        editor.args.osc_out_port, osc_check.listen_port
+                    ),
+                );
+            }
+        }
+    }
+
+    changed
+}
+
+fn priority_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<i32>) -> bool {
+    let mut changed = false;
+    let text = match value {
+        None => "Default".to_string(),
+        Some(v) => v.to_string(),
+    };
+    let resp = egui::ComboBox::from_id_salt(salt)
+        .selected_text(text)
+        .width(84.0)
+        .show_ui(ui, |ui| {
+            if ui.selectable_value(value, None, "Default").changed() {
+                changed = true;
+            }
+            for v in -2..=2_i32 {
+                if ui.selectable_value(value, Some(v), v.to_string()).changed() {
+                    changed = true;
+                }
+            }
+        });
+    resp.response.on_hover_text(
+        "Priority level from -2 (lowest) to 2 (highest). Setting priorities by hand can degrade performance or make the system unresponsive; leave at Default unless you know you need it",
+    );
+    changed
+}
+
+fn fullscreen_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<bool>) -> bool {
+    let mut changed = false;
+    let text = match value {
+        None => "Default",
+        Some(true) => "Fullscreen",
+        Some(false) => "Windowed",
+    };
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(text)
+        .width(96.0)
+        .show_ui(ui, |ui| {
+            if ui.selectable_value(value, None, "Default").changed() {
+                changed = true;
+            }
+            if ui.selectable_value(value, Some(true), "Fullscreen").changed() {
+                changed = true;
+            }
+            if ui.selectable_value(value, Some(false), "Windowed").changed() {
+                changed = true;
+            }
+        });
+    changed
 }
 
 #[derive(Default)]
@@ -1789,7 +2917,7 @@ fn show_destination(
         let header = if summary.is_empty() {
             // Name the feature while nothing is set yet, so the
             // collapsed section is not a bare "Automation".
-            "Automation (auto start/stop on HMD and SteamVR events)".to_string()
+            "Automation (auto start/stop on HMD, SteamVR and VRChat events)".to_string()
         } else {
             format!("Automation: {summary}")
         };
@@ -1865,6 +2993,23 @@ fn show_destination(
                             ui,
                             (entry.id, "steamvr_stop"),
                             &mut entry.config.on_steamvr_stop,
+                        ) {
+                            automation_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("VRChat");
+                        if trigger_combo_cell(
+                            ui,
+                            (entry.id, "vrchat_start"),
+                            &mut entry.config.on_vrchat_start,
+                        ) {
+                            automation_changed = true;
+                        }
+                        if trigger_combo_cell(
+                            ui,
+                            (entry.id, "vrchat_stop"),
+                            &mut entry.config.on_vrchat_stop,
                         ) {
                             automation_changed = true;
                         }
@@ -1958,6 +3103,8 @@ fn automation_summary(cfg: &DestinationConfig) -> String {
         ("HMD disconnect", cfg.on_hmd_disconnect),
         ("SteamVR start", cfg.on_steamvr_start),
         ("SteamVR stop", cfg.on_steamvr_stop),
+        ("VRChat start", cfg.on_vrchat_start),
+        ("VRChat stop", cfg.on_vrchat_stop),
     ] {
         if action != TriggerAction::None {
             parts.push(format!("{label} {}", action.label()));
@@ -2088,6 +3235,12 @@ mod tests {
         assert_eq!(
             automation_summary(&cfg),
             "Start on launch, HMD connect Start, SteamVR stop Start"
+        );
+        cfg.on_vrchat_start = TriggerAction::Start;
+        cfg.on_vrchat_stop = TriggerAction::Stop;
+        assert_eq!(
+            automation_summary(&cfg),
+            "Start on launch, HMD connect Start, SteamVR stop Start, VRChat start Start, VRChat stop Stop"
         );
     }
 }

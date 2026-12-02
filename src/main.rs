@@ -11,9 +11,15 @@ mod platform;
 mod portowner;
 mod relay;
 mod tray;
+mod vrchat;
 mod watcher;
 
 use eframe::egui;
+
+/// The product display name, in one place so a rename touches this
+/// constant, the installer script's PRODUCT_NAME define, and the
+/// places SPEC section 8 lists — not the whole tree.
+pub const PRODUCT_NAME: &str = "VRC Tool Switcher";
 
 fn main() -> eframe::Result<()> {
     if !instance::check_single_instance() {
@@ -22,7 +28,7 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VRC Tool Switcher")
+            .with_title(PRODUCT_NAME)
             .with_inner_size([960.0, 640.0])
             // The app rows are a fixed set of controls next to an
             // expanding name field; below about 960 px the row's tail
@@ -33,7 +39,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "VRC Tool Switcher",
+        PRODUCT_NAME,
         options,
         Box::new(|cc| Ok(Box::new(app::OscRelayApp::new(cc)))),
     )

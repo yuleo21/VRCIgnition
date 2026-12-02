@@ -374,8 +374,41 @@ impl Launcher {
             return;
         }
 
+        self.spawn_direct(id, &cfg.name.clone(), exe, &args, working_dir, logger);
+    }
+
+    /// Starts VRChat.exe directly with a prebuilt argument list. The
+    /// process is tracked under `id` like any launched app, so Stop
+    /// uses the same job-object tree kill.
+    pub fn start_vrchat(&mut self, id: u64, exe: &str, args: &[String], logger: &Logger) {
+        if self.processes.contains_key(&id) {
+            logger.push("[VRChat] Already running".to_string());
+            return;
+        }
+        let working_dir = default_working_dir(exe);
+        self.spawn_direct(
+            id,
+            "VRChat",
+            exe,
+            args,
+            working_dir.as_deref(),
+            logger,
+        );
+    }
+
+    /// Spawns an exe directly (no shell association) and tracks it.
+    /// Shared by app starts and the VRChat start.
+    fn spawn_direct(
+        &mut self,
+        id: u64,
+        name: &str,
+        exe: &str,
+        args: &[String],
+        working_dir: Option<&str>,
+        logger: &Logger,
+    ) {
         let mut cmd = Command::new(exe);
-        cmd.args(&args);
+        cmd.args(args);
         if let Some(wd) = working_dir {
             cmd.current_dir(wd);
         }
@@ -390,7 +423,7 @@ impl Launcher {
                 #[cfg(not(windows))]
                 let job = None;
                 let proc = ManagedProcess {
-                    name: cfg.name.clone(),
+                    name: name.to_string(),
                     exe_path: exe.to_string(),
                     backend: ProcessBackend::Child(child),
                     job,
@@ -398,7 +431,7 @@ impl Launcher {
                 };
                 let pid = proc.pid();
                 self.processes.insert(id, proc);
-                logger.push(format!("[{}] Started (PID: {pid}, {exe})", cfg.name));
+                logger.push(format!("[{name}] Started (PID: {pid}, {exe})"));
             }
             Err(err) => {
                 // ERROR_ELEVATION_REQUIRED: the file's manifest asks
@@ -409,11 +442,11 @@ impl Launcher {
                 // terminate it.
                 #[cfg(windows)]
                 if err.raw_os_error() == Some(740) {
-                    match shell_start(exe, &args, working_dir) {
+                    match shell_start(exe, args, working_dir) {
                         Ok(shell) => {
                             let job = job_for_process(shell.handle());
                             let proc = ManagedProcess {
-                                name: cfg.name.clone(),
+                                name: name.to_string(),
                                 exe_path: exe.to_string(),
                                 backend: ProcessBackend::Shell(shell),
                                 job,
@@ -422,20 +455,18 @@ impl Launcher {
                             let pid = proc.pid();
                             self.processes.insert(id, proc);
                             logger.push(format!(
-                                "[{}] Started with administrator rights (PID: {pid}, {exe}). This launcher cannot stop it; exit it from the app itself",
-                                cfg.name
+                                "[{name}] Started with administrator rights (PID: {pid}, {exe}). This launcher cannot stop it; exit it from the app itself"
                             ));
                         }
                         Err(shell_err) => {
                             logger.push(format!(
-                                "[{}] Failed to start ({exe}): {shell_err}",
-                                cfg.name
+                                "[{name}] Failed to start ({exe}): {shell_err}"
                             ));
                         }
                     }
                     return;
                 }
-                logger.push(format!("[{}] Failed to start ({exe}): {err}", cfg.name));
+                logger.push(format!("[{name}] Failed to start ({exe}): {err}"));
             }
         }
     }
@@ -582,7 +613,8 @@ fn default_working_dir(exe: &str) -> Option<String> {
 
 const SRC_IP: &str = "127.0.0.1";
 
-/// Splits the template and expands OscRaw-compatible and legacy placeholders.
+/// Splits the template and expands the placeholders defined in SPEC
+/// section 2.3, plus the legacy aliases.
 pub fn build_args(template: &str, host: &str, port: u16, listen_port: u16) -> Vec<String> {
     let rcv_port = port.to_string();
     let src_port = listen_port.to_string();
@@ -625,7 +657,7 @@ fn replace_placeholders(input: &str, replacements: &[(&str, &str)]) -> String {
 /// backslashes before a quote yields half as many literal backslashes,
 /// and the quote is a literal character when the run is odd, or a
 /// grouping toggle when it is even.
-fn split_args(template: &str) -> Vec<String> {
+pub(crate) fn split_args(template: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
