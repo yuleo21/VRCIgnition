@@ -305,6 +305,18 @@ enum UpdateEvent {
     DownloadBadInstaller,
 }
 
+/// The state after a failed installer download (SPEC 2.11): back
+/// to the offer when the release info is still in hand — it is,
+/// in the Downloading state — so Update now retries the download
+/// directly instead of forcing a fresh check first. Any other
+/// state is left as it is.
+fn after_download_failure(state: UpdateState) -> UpdateState {
+    match state {
+        UpdateState::Downloading { info, .. } => UpdateState::Available(info),
+        other => other,
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -744,6 +756,9 @@ impl OscRelayApp {
         };
         let ctx = ctx.clone();
         let dest = std::env::temp_dir().join(&info.installer_name);
+        // Kept outside the worker closure: if the thread cannot
+        // even start, the offer returns with this copy (SPEC 2.11).
+        let retry_info = info.clone();
         let spawned = std::thread::Builder::new()
             .name("update-download".to_string())
             .spawn(move || {
@@ -771,7 +786,10 @@ impl OscRelayApp {
                 ctx.request_repaint();
             });
         if let Err(err) = spawned {
-            self.update_state = UpdateState::Idle;
+            // The release info is already in hand and the failure
+            // is transient, so the offer stays: Update now retries
+            // the download directly (SPEC 2.11).
+            self.update_state = UpdateState::Available(retry_info);
             self.update_rx = None;
             self.logger.push(i18n::tf(
                 "log.update.thread_spawn_failed",
@@ -896,11 +914,20 @@ impl OscRelayApp {
                 }
                 UpdateEvent::DownloadFailed(err) => {
                     self.update_rx = None;
-                    self.update_state = UpdateState::Idle;
+                    // Back to the offer (see after_download_failure):
+                    // the failure is transient and the release info
+                    // is already in hand. The failed status stays
+                    // next to the button so the reason remains
+                    // visible behind the returning banner.
+                    let state =
+                        std::mem::replace(&mut self.update_state, UpdateState::Idle);
+                    self.update_state = after_download_failure(state);
                     self.logger.push(i18n::tf(
                         "log.update.download_failed",
                         &[("error", &err)],
                     ));
+                    self.update_status =
+                        Some(i18n::t("update.status_failed").to_string());
                 }
                 UpdateEvent::DownloadBadInstaller => {
                     self.update_rx = None;
@@ -3615,6 +3642,39 @@ mod tests {
         assert_eq!(cfg.exe_path, "C:/tools/My Tool.exe");
         assert_eq!(cfg.port, 9007);
         assert!(!cfg.use_osc);
+    }
+
+    #[test]
+    fn download_failure_returns_to_the_offer_with_the_same_release() {
+        let info = ReleaseInfo {
+            version: "1.2.0".to_string(),
+            installer_name: "VRCIgnition-Setup-1.2.0.exe".to_string(),
+            installer_url: "https://example.invalid/dl".to_string(),
+            installer_size: Some(42),
+        };
+        let state = after_download_failure(UpdateState::Downloading {
+            info: info.clone(),
+            done: 10,
+            total: Some(42),
+        });
+        match state {
+            UpdateState::Available(back) => {
+                assert_eq!(back.version, info.version);
+                assert_eq!(back.installer_name, info.installer_name);
+                assert_eq!(back.installer_url, info.installer_url);
+                assert_eq!(back.installer_size, info.installer_size);
+            }
+            _ => panic!("a failed download must return to the offer"),
+        }
+        // Outside a download there is nothing to restore.
+        assert!(matches!(
+            after_download_failure(UpdateState::Idle),
+            UpdateState::Idle
+        ));
+        assert!(matches!(
+            after_download_failure(UpdateState::Checking),
+            UpdateState::Checking
+        ));
     }
 
     #[test]
