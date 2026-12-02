@@ -46,3 +46,13 @@ cargo build --release
 ```
 
 Produces a single exe. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
+
+## References
+
+The design and behavior of this tool were based on the works below.
+
+- OscRaw (//if, "Osushiro") — the relay and launcher behavior was designed with OscRaw's behavior as a reference; nothing from OscRaw itself is used. https://commentedout-if.booth.pm/items/5108127
+- "Connection detection methods for PCVR software" by en129 (Zenn article) — the source of the HMD connection detection methods in use: process presence for Oculus and SteamVR, the Virtual Desktop streamer TCP connection, and the PICO Connect log tailing. https://zenn.dev/en129/articles/a53e02b89de487
+- VRChat OSC documentation — the port layout this tool follows (VRChat sends OSC on UDP 9001 and receives on 9000) and the OSC enable setting in VRChat that the relay hints point at. (No URL recorded in this repository.)
+- OSCQuery protocol — the discovery protocol behind the fallback receive mode: mDNS advertisement plus a small HTTP tree that VRChat reads to find the app. (No URL recorded in this repository.)
+- OSC 1.0 specification — the wire format of the test packet the app can send (address pattern, type tag string, 4-byte alignment). (No URL recorded in this repository.)

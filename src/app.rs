@@ -2131,7 +2131,7 @@ fn app_name_from_path(path: &Path) -> String {
 
 /// Whether an entry's name was left as the software set it, rather
 /// than typed by the user: empty, a default name ("App", or the
-/// pre-v7 "Destination"), or the stem of the file the entry
+/// pre-revision-7 "Destination"), or the stem of the file the entry
 /// currently points at. Untouched names follow the file when it is
 /// replaced; a name the user chose is kept.
 fn name_is_untouched(name: &str, current_exe_path: &str) -> bool {
