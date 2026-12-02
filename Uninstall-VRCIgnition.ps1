@@ -1,0 +1,34 @@
+﻿# Removes the per-user VRC Ignition install from %LOCALAPPDATA%\Programs\VRC Ignition.
+# Asks before deleting the folder, because config.json (your settings) is inside it.
+# Run with -Force to skip the prompt.
+param([switch]$Force)
+
+$ErrorActionPreference = 'Stop'
+$installDir = Join-Path $env:LOCALAPPDATA 'Programs\VRC Ignition'
+
+if (Get-Process -Name 'VRCIgnition' -ErrorAction SilentlyContinue) {
+    throw 'VRC Ignition is running. Exit it first, then run this script again.'
+}
+
+if (-not $Force) {
+    $answer = Read-Host "Delete $installDir including config.json (your settings)? [y/N]"
+    if ($answer -ne 'y' -and $answer -ne 'Y') {
+        Write-Host 'Cancelled. Nothing was removed.'
+        return
+    }
+}
+
+$shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\VRC Ignition.lnk'
+if (Test-Path $shortcut) { Remove-Item $shortcut -Force }
+
+$regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\VRCIgnition'
+if (Test-Path $regPath) { Remove-Item $regPath -Recurse -Force }
+
+$runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$runValue = Get-ItemProperty -Path $runPath -Name 'VRC Ignition' -ErrorAction SilentlyContinue
+if ($runValue -and $runValue.'VRC Ignition' -like "*$installDir*") {
+    Remove-ItemProperty -Path $runPath -Name 'VRC Ignition'
+}
+
+if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+Write-Host 'VRC Ignition was uninstalled.'
