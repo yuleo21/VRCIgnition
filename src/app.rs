@@ -770,9 +770,14 @@ impl OscRelayApp {
                 let _ = tx.send(event);
                 ctx.request_repaint();
             });
-        if spawned.is_err() {
+        if let Err(err) = spawned {
             self.update_state = UpdateState::Idle;
             self.update_rx = None;
+            self.logger.push(i18n::tf(
+                "log.update.thread_spawn_failed",
+                &[("error", &err.to_string())],
+            ));
+            self.update_status = Some(i18n::t("update.status_failed").to_string());
         }
     }
 
@@ -1545,8 +1550,14 @@ impl OscRelayApp {
                 }
 
                 ui.separator();
-                ui.label(format!("RX: {}", self.relay.stats().rx()));
-                ui.label(format!("TX: {}", self.relay.stats().tx()));
+                ui.label(i18n::tf(
+                    "top.rx",
+                    &[("count", &self.relay.stats().rx().to_string())],
+                ));
+                ui.label(i18n::tf(
+                    "top.tx",
+                    &[("count", &self.relay.stats().tx().to_string())],
+                ));
 
                 ui.separator();
                 ui.label(i18n::t("top.hmd"));
@@ -1728,7 +1739,9 @@ impl OscRelayApp {
                 );
                 let checking = matches!(
                     self.update_state,
-                    UpdateState::Checking | UpdateState::Downloading { .. }
+                    UpdateState::Checking
+                        | UpdateState::Downloading { .. }
+                        | UpdateState::Launching
                 );
                 if ui
                     .add_enabled(!checking, egui::Button::new(i18n::t("update.check_button")))

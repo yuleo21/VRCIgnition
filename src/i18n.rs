@@ -12,6 +12,13 @@
 //! for; a unit test asserts the shipped locale file contains all
 //! of them (and nothing the list does not know), so the table and
 //! the code cannot drift apart unnoticed.
+//!
+//! Convention the tests rely on: keys are string literals passed
+//! directly to `t` / `tf` (as `i18n::t("...")` / `i18n::tf("...")`),
+//! and `tf` arguments are written inline as `&[("name", ...)]`.
+//! The source scan in the tests finds call sites by that shape; a
+//! key passed through a variable, or a call through an aliased
+//! import, would escape the scan, so do not write those.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -225,6 +232,7 @@ pub const KEYS: &[&str] = &[
     "log.update.download_failed",
     "log.update.found",
     "log.update.launch_failed",
+    "log.update.thread_spawn_failed",
     "log.update.up_to_date",
     "log.watcher.hmd_connected",
     "log.watcher.hmd_disconnected",
@@ -291,8 +299,10 @@ pub const KEYS: &[&str] = &[
     "top.listen_port_hover",
     "top.retry_fixed_port",
     "top.running_fallback",
+    "top.rx",
     "top.start_relay",
     "top.stop_relay",
+    "top.tx",
     "tray.exit",
     "tray.show",
     "update.available",
@@ -436,24 +446,136 @@ mod tests {
     }
 
     /// Every key passed to t()/tf() anywhere in src/ must exist
-    /// in the Japanese locale. The scan reads the crate sources
-    /// from disk, so it only runs in the repo checkout (cargo
-    /// test), which is where key drift would be introduced.
+    /// in the Japanese locale, and every tf() call site must pass
+    /// exactly the placeholder names its locale string uses. The
+    /// scan reads the crate sources from disk (recursively, so a
+    /// module in a subdirectory is covered), so it only runs in
+    /// the repo checkout (cargo test), which is where key drift
+    /// would be introduced. It finds call sites by their shape —
+    /// see the convention in the module docs.
     #[test]
     fn keys_used_in_code_exist_in_locale() {
+        use std::collections::BTreeSet;
+
+        fn key_shape(key: &str) -> bool {
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
+        }
+
+        /// The `{name}` placeholders a locale string uses.
+        fn json_placeholders(text: &str) -> BTreeSet<String> {
+            let mut out = BTreeSet::new();
+            let mut rest = text;
+            while let Some(open) = rest.find('{') {
+                rest = &rest[open + 1..];
+                let Some(close) = rest.find('}') else { break };
+                let name = &rest[..close];
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    out.insert(name.to_string());
+                }
+                rest = &rest[close + 1..];
+            }
+            out
+        }
+
+        /// The placeholder names a tf() call site passes: the
+        /// first element of each `("name", ...)` tuple inside the
+        /// `&[ ... ]` argument list that follows the key. Returns
+        /// None when no readable list follows (a shape the module
+        /// convention rules out).
+        fn tf_placeholder_names(after_key: &str) -> Option<BTreeSet<String>> {
+            let start = after_key.find("&[")?;
+            if start > 200 {
+                return None;
+            }
+            let text = &after_key[start + 2..];
+            // Find the ']' that closes the list, skipping string
+            // literals and counting nested brackets.
+            let mut depth = 1usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut end = None;
+            for (i, c) in text.char_indices() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => in_string = true,
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let span = &text[..end?];
+            let mut names = BTreeSet::new();
+            let mut rest = span;
+            while let Some(open) = rest.find('(') {
+                rest = &rest[open + 1..];
+                let after = rest.trim_start();
+                let Some(stripped) = after.strip_prefix('"') else {
+                    continue;
+                };
+                let Some(close) = stripped.find('"') else {
+                    continue;
+                };
+                let name = &stripped[..close];
+                // A tuple's first element is followed by a comma;
+                // anything else is a nested call's argument, not
+                // a placeholder name.
+                if stripped[close + 1..].trim_start().starts_with(',')
+                    && !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    names.insert(name.to_string());
+                }
+            }
+            Some(names)
+        }
+
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("src dir") {
+                let path = entry.expect("src entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    // This file itself is skipped: it contains the
+                    // needle literals, which would read as fake keys.
+                    && path.file_name().is_some_and(|n| n != "i18n.rs")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(!files.is_empty(), "scan found no sources; the scan is broken");
+
         let mut used: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&src_dir).expect("src dir") {
-            let path = entry.expect("src entry").path();
-            if path.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
-            // This file itself is skipped: it contains the needle
-            // literals, which would read as fake keys.
-            if path.file_name().is_some_and(|n| n == "i18n.rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("read source");
+        let mut tf_sites: Vec<(String, BTreeSet<String>, std::path::PathBuf)> = Vec::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("read source");
             // Calls are often wrapped as `i18n::tf(\n "key", ...)`,
             // so allow whitespace between the paren and the quote.
             for needle in ["::tf(", "::t("] {
@@ -464,11 +586,19 @@ mod tests {
                     if let Some(stripped) = after.strip_prefix('"') {
                         if let Some(end) = stripped.find('"') {
                             let key = &stripped[..end];
-                            if key
-                                .chars()
-                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
-                            {
+                            if key_shape(key) {
                                 used.push(key.to_string());
+                                if needle == "::tf(" {
+                                    let names = tf_placeholder_names(&stripped[end + 1..])
+                                        .unwrap_or_else(|| {
+                                            panic!(
+                                                "tf call for {key} in {} has no readable \
+                                                 &[ ... ] argument list",
+                                                path.display()
+                                            )
+                                        });
+                                    tf_sites.push((key.to_string(), names, path.clone()));
+                                }
                             }
                         }
                     }
@@ -476,12 +606,21 @@ mod tests {
             }
         }
         assert!(!used.is_empty(), "scan found no keys; the scan is broken");
+        assert!(!tf_sites.is_empty(), "scan found no tf calls; the scan is broken");
         let map: HashMap<String, String> =
             serde_json::from_str(LOCALES[0].json).expect("locale parses");
         for key in &used {
             assert!(
                 map.contains_key(key.as_str()),
                 "key used in code is missing from ja.json: {key}"
+            );
+        }
+        for (key, names, path) in &tf_sites {
+            let expected = json_placeholders(&map[key.as_str()]);
+            assert_eq!(
+                *names, expected,
+                "tf placeholders for {key} in {} differ from ja.json",
+                path.display()
             );
         }
     }
