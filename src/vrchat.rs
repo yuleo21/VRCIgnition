@@ -304,11 +304,7 @@ fn steam_path() -> Option<PathBuf> {
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
     };
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let key_path = wide("Software\\Valve\\Steam");
+    let key_path = crate::platform::wide("Software\\Valve\\Steam");
     let mut key: HKEY = std::ptr::null_mut();
     let status = unsafe {
         RegOpenKeyExW(
@@ -322,7 +318,7 @@ fn steam_path() -> Option<PathBuf> {
     if status != ERROR_SUCCESS {
         return None;
     }
-    let value_name = wide("SteamPath");
+    let value_name = crate::platform::wide("SteamPath");
     let mut size: u32 = 0;
     let status = unsafe {
         RegQueryValueExW(
@@ -379,7 +375,7 @@ pub fn open_steam_url(url: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
-    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let verb = crate::platform::wide("open");
     let url_w: Vec<u16> = OsStr::new(url)
         .encode_wide()
         .chain(std::iter::once(0))

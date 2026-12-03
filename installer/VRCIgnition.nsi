@@ -321,7 +321,7 @@ Section /o "$(SEC_DESKTOP_NAME)" SecDesktop
 SectionEnd
 
 LangString MSG_RUNNING ${LANG_ENGLISH} "${PRODUCT_NAME} is running. Close it first (it may be in the system tray), then run this again."
-LangString MSG_RUNNING ${LANG_JAPANESE} "${PRODUCT_NAME} が起動中です。先に終了してから（システムトレイに入っていることがあります）、もう一度実行してください。"
+LangString MSG_RUNNING ${LANG_JAPANESE} "${PRODUCT_NAME} が起動中です。先に終了してから（トレイに入っていることがあります）、もう一度実行してください。"
 LangString MSG_UPDATE_STILL_RUNNING ${LANG_ENGLISH} "${PRODUCT_NAME} did not exit. Close it, then run the update again."
 LangString MSG_UPDATE_STILL_RUNNING ${LANG_JAPANESE} "${PRODUCT_NAME} が終了しませんでした。終了してから、もう一度更新してください。"
 LangString CHOICE_INSTALLED_IN ${LANG_ENGLISH} "${PRODUCT_NAME} is already installed in:"
@@ -329,7 +329,7 @@ LangString CHOICE_INSTALLED_IN ${LANG_JAPANESE} "${PRODUCT_NAME} は次のフォ
 LangString CHOICE_REPAIR ${LANG_ENGLISH} "Repair - reinstall the program files (settings are kept)"
 LangString CHOICE_REPAIR ${LANG_JAPANESE} "修復 - プログラムファイルを再インストールします（設定は保持されます）"
 LangString CHOICE_UNINSTALL ${LANG_ENGLISH} "Uninstall - remove ${PRODUCT_NAME} from this computer"
-LangString CHOICE_UNINSTALL ${LANG_JAPANESE} "アンインストール - ${PRODUCT_NAME} をこのコンピューターから削除します"
+LangString CHOICE_UNINSTALL ${LANG_JAPANESE} "アンインストール - ${PRODUCT_NAME} をこのコンピュータから削除します"
 LangString MSG_NO_UNINSTALLER ${LANG_ENGLISH} "The uninstaller was not found in $ExistingInstallDir, so the existing install cannot be removed here. Setup will continue with an install over it."
 LangString MSG_NO_UNINSTALLER ${LANG_JAPANESE} "$ExistingInstallDir にアンインストーラが見つからないため、既存のインストールをここでは削除できません。代わりに上書きインストールを続けます。"
 LangString MSG_REMOVE_SETTINGS ${LANG_ENGLISH} "Also remove the settings (config.json) from $INSTDIR? Choose No to keep them."

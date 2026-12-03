@@ -8,6 +8,15 @@ use crate::i18n;
 #[cfg(windows)]
 pub const RUN_VALUE_NAME: &str = crate::PRODUCT_NAME;
 
+/// A NUL-terminated UTF-16 copy of `s`, the shape most Win32
+/// wide-string parameters take. The one shared copy of this
+/// conversion: the registry, shell and WinHTTP callers across
+/// the crate all need exactly it.
+#[cfg(windows)]
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// The Run value data for an exe path: the path in double quotes, so a
 /// path containing spaces still starts correctly at login.
 // Only called on Windows; kept for the unit tests on other platforms.
@@ -74,7 +83,7 @@ pub fn open_folder_of(file: &Path) -> Result<(), String> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let verb = wide("open");
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -112,10 +121,6 @@ fn set_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         KEY_SET_VALUE, REG_SZ,
     };
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     let key_path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let mut key: HKEY = std::ptr::null_mut();
@@ -184,10 +189,6 @@ fn get_run_value() -> Option<String> {
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
     };
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
     let key_path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let mut key: HKEY = std::ptr::null_mut();
     let status = unsafe {
@@ -251,10 +252,6 @@ pub fn installer_language() -> Option<String> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
     };
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     let key_path = wide(&format!("Software\\{}", crate::PRODUCT_NAME));
     let mut key: HKEY = std::ptr::null_mut();

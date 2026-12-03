@@ -42,6 +42,11 @@ pub struct PendingTrigger {
     pub source: TriggerSource,
     pub action: TriggerAction,
     pub context: String,
+    /// The configured delay, kept beside the deadline so the
+    /// scheduling log can name it exactly: deriving it back from
+    /// the deadline against a fresh clock reading loses a second
+    /// whenever the reading lands past a whole-second boundary.
+    pub delay_secs: u32,
     pub deadline: Duration,
 }
 
@@ -87,6 +92,7 @@ impl TriggerScheduler {
                 source,
                 action,
                 context: context.to_string(),
+                delay_secs,
                 deadline: now + Duration::from_secs(u64::from(delay_secs)),
             };
             if delay_secs == 0 {
@@ -180,6 +186,27 @@ mod tests {
         assert_eq!(scheduler.next_delay(at(0)), None);
         // A taken entry does not come due twice.
         assert!(scheduler.take_due(at(200)).is_empty());
+    }
+
+    #[test]
+    fn scheduled_entry_keeps_its_configured_delay() {
+        // Regression test for the scheduling log: it names the
+        // entry's delay, so the entry must carry the configured
+        // value itself. Deriving it from the deadline against a
+        // later clock reading truncated a 30-second delay to 29
+        // in the log (the deadline itself was always right).
+        let mut scheduler = TriggerScheduler::new();
+        let outcome = scheduler.on_transition(
+            TriggerSource::Hmd,
+            "HMD connect",
+            [(1, TriggerAction::Start, 30), (2, TriggerAction::Stop, 1)],
+            at(100),
+        );
+        assert_eq!(outcome.scheduled.len(), 2);
+        assert_eq!(outcome.scheduled[0].delay_secs, 30);
+        assert_eq!(outcome.scheduled[0].deadline, at(130));
+        assert_eq!(outcome.scheduled[1].delay_secs, 1);
+        assert_eq!(outcome.scheduled[1].deadline, at(101));
     }
 
     #[test]

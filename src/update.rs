@@ -258,9 +258,7 @@ impl Drop for HttpRequest {
 }
 
 #[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+use crate::platform::wide;
 
 /// Splits an https URL into (host, port, path with query).
 #[cfg(windows)]
@@ -401,7 +399,7 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
     if status != 200 {
         return Err(format!("request failed with HTTP status {status}"));
     }
-    read_body(&request, &mut |_, _| {})
+    read_body(&request)
 }
 
 /// Opens a download: returns the HTTP status, the total length
@@ -463,10 +461,7 @@ fn read_chunk(request: &HttpRequest) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn read_body(
-    request: &HttpRequest,
-    progress: &mut dyn FnMut(u64, Option<u64>),
-) -> Result<Vec<u8>, String> {
+fn read_body(request: &HttpRequest) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     loop {
         let chunk = read_chunk(request)?;
@@ -474,7 +469,6 @@ fn read_body(
             break;
         }
         body.extend_from_slice(&chunk);
-        progress(body.len() as u64, None);
     }
     Ok(body)
 }

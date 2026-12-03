@@ -1,198 +1,101 @@
 //! Notification-area (tray) icon, hand-rolled on windows-sys.
 //!
-//! A dedicated thread owns a hidden top-level window (never shown) and
-//! blocks in GetMessageW. It never polls. A top-level window is used
-//! instead of a message-only window so the window can become the
-//! foreground window, which the tray menu needs for reliable dismissal.
+//! A dedicated thread owns a hidden top-level window (never shown)
+//! and blocks in GetMessageW; it never polls. A top-level window is
+//! used instead of a message-only window so the window can become
+//! the foreground window, which the tray menu needs for reliable
+//! dismissal.
 //!
-//! Show/Exit are NOT sent to the app as egui viewport commands. A
-//! command queued into the context from this thread is only drained
-//! when a frame runs, and a window hidden into the tray gets no
-//! frames: every pass trigger eframe has for an idle app ends in
-//! winit's request_redraw on the hidden window, which produces no
-//! paint and no pass. On the owner's machine the menu decoded fine
-//! yet neither Show nor Exit ever landed, while the in-window Quit
-//! button (issued inside a running frame) worked — the commands sat
-//! in the queue, undrained. So this thread only sets flags in the
-//! shared TrayChannel and wakes the window with plain Win32: for
-//! Show, ShowWindow on the main window (the unhide itself, no frame
-//! needed); for Exit, a posted WM_CLOSE — the same message the title
-//! bar's close button sends — plus a show as the wake, because a
-//! visible window paints and runs frames again (when the window is
-//! hidden, that show is an off-screen, no-activate one issued
-//! asynchronously — see exit_from_hidden and the exit hand-off
-//! paragraph below). The app polls the
-//! flags at the top of update() and acts on them itself, in a
-//! running frame, and its close handler consults the exit latch the
-//! poll sets, so a tray Exit is not mistaken for a window close
-//! (which would hide the window again instead of exiting).
+//! Delivery: Show and Exit are NOT sent to the app as egui viewport
+//! commands. A command queued into the context from this thread is
+//! only drained when a frame runs, and a window hidden into the
+//! tray runs no frames, so a queued command can sit undrained
+//! forever. This thread therefore only sets flags in the shared
+//! TrayChannel and wakes the window with plain Win32 (ShowWindow
+//! for Show; a posted WM_CLOSE plus a show for Exit — see
+//! exit_from_hidden for the hidden case). The app polls the flags
+//! at the top of update() and acts on them itself, in a running
+//! frame.
 //!
-//! Showing also has to foreground the window, and that part cannot
-//! wait for a frame either. On the owner's machine the fix30 build
-//! showed the window but the foreground landed on a window that had
-//! been active two activations earlier: a bare ShowWindow never
-//! activates a window for a background process, the one
-//! SetForegroundWindow the wake attempted was unchecked, and the
-//! app's in-frame Focus — issued by the UI thread in a later frame,
-//! after the click's foreground right was gone — could not repair
-//! it. So the tray thread now activates the main window itself,
-//! synchronously, at the moment of the user's pick or click, while
-//! the input-derived right exists: ShowWindow, BringWindowToTop,
-//! SetForegroundWindow, and when the direct call is denied, the
-//! documented AttachThreadInput fallback that borrows the current
-//! foreground thread's input queue for one more attempt. The
-//! outcome is reported through the channel; the app's poll then
-//! only syncs its hidden state and re-issues the in-frame Focus
-//! solely when the tray thread reports the activation did not
-//! land, so the two actors never fight over the foreground.
+//! Showing also foregrounds the window, and that cannot wait for a
+//! frame either: a background process holds no foreground right of
+//! its own once the click's moment has passed. The tray thread
+//! activates the main window itself, synchronously, at the moment
+//! of the pick or click: ShowWindow, BringWindowToTop,
+//! SetForegroundWindow verified by read-back, and on denial the
+//! documented AttachThreadInput fallback. The outcome is stored in
+//! the channel; the app's in-frame Focus runs only as a last resort
+//! when the tray thread reports the activation did not land.
 //!
-//! Hiding into the tray has the mirror-image problem: when the
-//! foreground window is hidden and the app names no successor,
-//! the OS falls back through the z-order, which on the owner's
-//! machine landed on the window that had been active two
-//! activations earlier instead of the one he was using right
-//! before VRC Ignition. fix32 remembered the last foreign
-//! foreground window by polling GetForegroundWindow (every frame
-//! in update(), and at tray callbacks) and activated it from the
-//! close handler, before the queued Visible(false) drained; the
-//! real-machine log then showed a mechanically perfect hand-off
-//! (SetForegroundWindow true, read-back matching) still landing
-//! on the wrong window. An external review (Gemini) named the
-//! two stacked causes, and the design now follows it. The
-//! polling memory is stale by construction: an on-demand app
-//! runs no frames while it sits in the background, so switches
-//! that happen then are never observed, and the memory can hold
-//! a window from several activations ago. And an activation
-//! issued before the hide is undone when the window actually
-//! hides and the OS runs its own foreground re-selection. So
-//! the memory now comes from a WinEvent hook: this thread,
-//! which already pumps messages for its hidden window, installs
-//! an out-of-context EVENT_SYSTEM_FOREGROUND hook whose callback
-//! only records the new foreign foreground window into a short
-//! history in the channel (the hook is the single writer, so no
-//! frame-time observation can overwrite a fresher event with a
-//! stale one). And the activation moved after the hide: at the
-//! hide decision the app only snapshots the history as a
-//! pending hand-off and posts this thread a message; the tray
-//! thread waits until the main window is actually hidden, then
-//! activates the snapshot's newest live entry with the same
-//! two-route routine as a Show, and guards the landing from
-//! its message loop (the guard is described at the end of this
-//! comment).
+//! Hiding into the tray hands the foreground back explicitly —
+//! left to the OS, the fallback through the z-order lands on
+//! whatever window happens to be next, not the one the user was
+//! working in. The tray thread installs an out-of-context
+//! EVENT_SYSTEM_FOREGROUND hook (this thread's message loop is
+//! what delivers its callbacks; the callback only validates and
+//! records) and keeps a short history of recent foreign foreground
+//! windows, admitted by judge_foreground — the Alt-Tab criteria
+//! plus a shell class denylist, with this process's own windows
+//! rejected by process id. When the main window itself becomes the
+//! foreground, the history's head is pinned as the return target;
+//! main() also captures the foreground once before the app window
+//! exists, and the app seeds the history with it. A hand-off is
+//! recorded only when the main window holds the foreground at the
+//! hide decision (we_hold_foreground): a background close has no
+//! foreground to hand back. The app snapshots the pin and the
+//! history into the channel and posts this thread a message; once
+//! the window is actually invisible, this thread activates the
+//! first candidate that is still live and eligible, preferring a
+//! non-minimized one (SetForegroundWindow does not restore a
+//! minimized window), without changing the target's show state. A
+//! completed hand-off is guarded for three seconds (guard_reaction):
+//! a programmatic switch away from the target is re-asserted, at
+//! most five times, while a switch backed by fresh user input
+//! (150 ms from GetLastInputInfo) is the user's own and ends the
+//! guard at once.
 //!
-//! The first real-machine run of that design still landed
-//! wrong, and a second external review (two reviewers, agreeing)
-//! named why: the history itself was polluted and the target
-//! was read at the wrong moment. Clicking the tray icon
-//! momentarily foregrounds a shell window (the taskbar, the
-//! notification overflow), and the hook — which excluded only
-//! our own two handles — recorded it as the newest foreign
-//! window; the hand-off then succeeded, mechanically, to the
-//! taskbar. And even a clean history is read at hide time, when
-//! it names whatever happens to be newest then, not the window
-//! the user came from. So the history now only admits windows
-//! that pass the Alt-Tab eligibility test (see judge_foreground:
-//! not our process, visible, not cloaked, no owner, not a bare
-//! tool window, and not a denylisted shell class), normalized
-//! to their root owner window; and the target is pinned at
-//! activation: when the hook sees OUR main window become the
-//! foreground, it copies the history's head — the window the
-//! user came from — into a pinned target that the hide uses
-//! first, falling back to the live history, and that is cleared
-//! once a hand-off has consumed it. A startup capture in main()
-//! seeds the history with the window the user was on before
-//! this process created its own, so the first hide after a
-//! launch has a candidate too.
+//! A tray Exit picked while the window is hidden runs its whole
+//! foreground sequence in this thread (exit_from_hidden): end any
+//! running guard, snapshot the candidates from the channel (the
+//! pin is consumed, then the history), activate the winner before
+//! the window is shown at all, then wake the app without
+//! presenting or activating its window — the window is moved
+//! off-screen (to -32000, -32000, where Windows parks minimized
+//! windows; no geometry is persisted anywhere, so the move cannot
+//! leak into the next launch) and shown with ShowWindowAsync and
+//! SW_SHOWNOACTIVATE, followed by the posted WM_CLOSE. A show is
+//! required because a frame (the pass that latches the exit) runs
+//! only on RedrawRequested, which ends in a paint request an
+//! invisible window never receives; nothing in that chain reads
+//! the window's position or activation state. This thread then
+//! polls the channel's exit_latched flag — set by the app in the
+//! frame that latches the exit — for up to a second, holding no
+//! lock; if the latch never comes, it restores the window's
+//! position and falls back to the plain show wake, so delivery is
+//! never worse than the historical behavior. The app never waits
+//! on this thread in return: no synchronous cross-thread call on
+//! the exit path may wait on a thread that is itself waiting.
 //!
-//! The hand-off then landed — the log proved it, read-back and
-//! all — and was stolen anyway: seconds later, with no user
-//! input at all, another app (a browser in one run, a chat
-//! client in another) was the foreground. The old settle watch
-//! had ended by then; whether the thief is the OS re-selection
-//! landing late or the app activating itself, it strikes after
-//! the hand-off completes. So the settle watch is now the first
-//! phase of a guard that runs for up to three seconds after the
-//! hand-off: the tray thread watches every foreground switch
-//! (the same WinEvent hook, plus a 100 ms timer that enforces
-//! the deadline, catches anything the hook missed, and notices
-//! the main window coming back) and runs each one through one
-//! reaction rule. A switch to the target is fine; the main
-//! window coming back ends the guard; a switch within ~150 ms
-//! of the last user input (GetLastInputInfo) is the user
-//! taking the foreground himself, and the guard yields;
-//! anything else is a programmatic theft, and the target is
-//! re-asserted through the same two-route routine, at most
-//! five times.
+//! Registration: the icon's behavior version is pinned to
+//! NOTIFYICON_VERSION_4 with NIM_SETVERSION right after NIM_ADD,
+//! and a failed version call counts as a failed registration (the
+//! icon the add created is removed again, so no ghost icon stays
+//! in the shell). Callbacks are nevertheless decoded by a helper
+//! that accepts both the version 4 layout and the legacy one, so a
+//! pin that does not take effect on some machine cannot silently
+//! swallow or misplace every callback. When Explorer restarts, the
+//! shell's TaskbarCreated broadcast re-registers the icon; a failed
+//! re-registration is retried once after a short delay, and the
+//! outcome is reported through the channel's icon_registered flag.
+//! The app counts the tray as available only while the thread runs
+//! AND the icon is registered (tray_is_available); losing either
+//! disengages minimize-to-tray and re-shows a hidden window, so
+//! the app is never left running with no way back.
 //!
-//! The hide was only half of the owner's flow, though: he
-//! closes into the tray and later picks Exit, and the exit
-//! itself undid the landing. When the process ends, its
-//! window — shown again by the exit wake, and the foreground
-//! — is destroyed, and Windows re-selects the foreground by
-//! its own rules; the fix35 log proved the hide hand-off held
-//! (the guard saw no theft; the only switch was the owner's
-//! own tray click) and the foreground still ended on the
-//! window from two activations ago once the app was gone.
-//!
-//! The first exit hand-off design (fix36) never ran at all,
-//! and the log proved why: in every Exit session, the wake's
-//! own log line — written after its ShowWindow returns — is
-//! missing, while every app-side line is present and the
-//! window's flash was seen. The tray thread was still inside
-//! wake_main_window's cross-thread ShowWindow, in the tray
-//! callback's dispatch, when the process died: a cross-thread
-//! show's synchronous exchange needs the owning thread to keep
-//! processing window messages, and the owning thread was
-//! parked in on_exit's confirmation wait — a sleep poll that
-//! processes none — waiting (bounded) for the tray thread to
-//! confirm a hand-off whose request message sat undispatched
-//! in this thread's queue. A circular wait, broken only by
-//! the wait's bound, after the exit was already committed.
-//! Two rules follow: this thread makes no synchronous window
-//! call into the main window on the exit path, and the exit
-//! sequence contains no app-to-tray round trip the app waits
-//! on. So a tray Exit picked while the window is hidden now
-//! runs entirely here, in the menu pick's own dispatch (see
-//! exit_from_hidden): this thread ends any running guard,
-//! snapshots the same candidates the hide hand-off uses (pin
-//! first, then history) straight from the channel, activates
-//! the first live, still-eligible entry with the same
-//! two-route routine — while the menu interaction's foreground
-//! right is fresh and before the main window is shown at all —
-//! and only then wakes the app, in a form that can neither
-//! block this thread, nor activate the window, nor present it
-//! to the user: the window is moved off-screen and shown with
-//! ShowWindowAsync and SW_SHOWNOACTIVATE, so it becomes
-//! visible to the window manager (which is all the pass chain
-//! needs — a pass runs only on RedrawRequested, and an
-//! invisible window gets no WM_PAINT for request_redraw to
-//! deliver) while staying outside every monitor and out of
-//! the foreground. The app confirms by latching a channel
-//! flag in its exit poll, which this thread polls without
-//! holding any lock; if the latch never comes, the wake falls
-//! back to the plain show, restored to the window's real
-//! position, so delivery is never worse than before. Because
-//! the exit wake never takes the foreground, the activation
-//! stands: the window is destroyed while it is not the
-//! foreground — the one case in which the OS runs no
-//! re-selection. An exit with the window visible (the Quit
-//! button, or Exit picked while the window is up) is out of
-//! scope and keeps the standard OS behavior.
-//!
-//! The icon's behavior version is pinned to NOTIFYICON_VERSION_4 with
-//! NIM_SETVERSION right after registration. Even so, callbacks are
-//! decoded by a helper that accepts BOTH the version 4 layout (event
-//! in the low word of lParam, anchor coordinates in wParam) and the
-//! legacy layout (lParam is the mouse message itself, wParam is the
-//! icon id): on a machine where the pin does not take effect, a
-//! version-4-only decoder would silently drop or misplace every
-//! callback, and two static audits cannot tell the layouts apart
-//! from here. A failed registration is logged to the app log; the
-//! rest of the tray's operation is not logged. The diagnostic
-//! logging this module carried while the tray behavior was being
-//! fixed on the owner's machine (a debug file next to the exe,
-//! per-event foreground lines, step-by-step hand-off, guard and
-//! exit lines) was removed once the behavior was confirmed.
+//! Logging: the tray writes nothing in ordinary operation. The app
+//! log keeps only its failure lines (a failed registration, a
+//! failed window creation, a failed hook install, and the exit
+//! wake's fallback), all localized.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
@@ -212,7 +115,15 @@ use std::thread::JoinHandle;
 /// activation_code) before setting `show_requested`, so the app's
 /// poll knows whether its in-frame Focus is still needed.
 /// `tray_hwnd` is published by the tray thread (its hidden window,
-/// 0 = no tray yet). `foreground_history` is the short history of
+/// 0 = no tray yet). `icon_registered` is the tray thread's report
+/// that the shell actually holds the icon: set on every successful
+/// registration (the startup add and a TaskbarCreated re-add
+/// alike), cleared when the icon is removed or a re-registration
+/// finally fails, and reset by every spawn — the app counts the
+/// tray as available only while the thread runs AND this is set
+/// (see tray_is_available), because a thread that survives an
+/// Explorer restart without its icon would otherwise still read
+/// as a working tray. `foreground_history` is the short history of
 /// recent foreign foreground windows (newest first), written only
 /// by the tray thread's EVENT_SYSTEM_FOREGROUND hook callback and
 /// read by the app when it snapshots a pending hand-off at a hide
@@ -249,6 +160,10 @@ pub struct TrayChannel {
     // the app still creates the channel everywhere.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub tray_hwnd: AtomicUsize,
+    // Written by the tray thread (and reset by each spawn) on
+    // Windows; the app reads it in its availability check.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub icon_registered: AtomicBool,
     // Written only by the tray thread's hook callback on Windows;
     // the history type itself is platform-independent.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -267,12 +182,25 @@ impl TrayChannel {
             show_activation: AtomicUsize::new(ACTIVATION_NONE),
             main_hwnd: AtomicUsize::new(0),
             tray_hwnd: AtomicUsize::new(0),
+            icon_registered: AtomicBool::new(false),
             foreground_history: std::sync::Mutex::new(ForegroundHistory::new()),
             pinned_target: std::sync::Mutex::new(None),
             pending_handoff: std::sync::Mutex::new(None),
             exit_latched: AtomicBool::new(false),
         }
     }
+}
+
+/// Whether the tray counts as available to hide the window into:
+/// the tray thread must be running AND the shell must actually
+/// hold the icon. Thread liveness alone is not enough — after an
+/// Explorer restart the thread survives, and if the icon's
+/// re-registration failed there is nothing to click and no way
+/// back from a hidden window, so that state must read as absent
+/// and take the same tray-lost path as a dead thread.
+#[allow(dead_code)] // Used by the app's availability check; tests cover it everywhere.
+pub(crate) fn tray_is_available(thread_alive: bool, icon_registered: bool) -> bool {
+    thread_alive && icon_registered
 }
 
 /// A focus hand-off snapshot, taken by the app in the frame that
@@ -492,19 +420,6 @@ pub(crate) fn in_frame_focus_needed(outcome: ActivationOutcome) -> bool {
     outcome != ActivationOutcome::Foreground
 }
 
-/// Whether a foreground window handle is a window that is not one
-/// of ours: not null, not the main window, not the hidden tray
-/// window. A handle that equals an unknown one of ours (still 0)
-/// cannot be told apart from a real foreign window, but 0 itself
-/// is never a window, so the null check is the one that matters.
-/// The history's admission test is judge_foreground (the process
-/// id is the own-window rule there); this remains for the startup
-/// seed's quick check and its test.
-#[allow(dead_code)] // Used by the foreground tracking; tests cover it everywhere.
-pub(crate) fn is_foreign_foreground(fg: usize, main_hwnd: usize, tray_hwnd: usize) -> bool {
-    fg != 0 && fg != main_hwnd && fg != tray_hwnd
-}
-
 /// The facts the history's admission test judges, gathered from
 /// one foreground window (already normalized to its root owner
 /// window) by the thin Win32 layer. Kept as plain data so the
@@ -637,8 +552,8 @@ impl ForegroundHistory {
     /// window already in the history moves to the front instead
     /// of appearing twice; the oldest entries fall off the cap.
     /// Null is never a window and is never recorded (the hook
-    /// callback filters with is_foreign_foreground first, so this
-    /// is a second line of defense).
+    /// callback admits only what judge_foreground accepts, so
+    /// this is a second line of defense).
     pub fn record(&mut self, hwnd: usize) {
         if hwnd == 0 {
             return;
@@ -683,25 +598,6 @@ pub(crate) fn handoff_candidates(pinned: Option<usize>, history: &[usize]) -> Ve
         }
     }
     candidates
-}
-
-/// The window a hand-off activates: the first candidate (see
-/// handoff_candidates) that still counts as a target. The
-/// caller validates each candidate — IsWindow plus a fresh
-/// eligibility judgment — and passes the check in as the
-/// predicate, so a pinned window that closed (or became
-/// ineligible) since the pin falls back to the history, and
-/// nothing valid means no hand-off and the OS keeps its
-/// default.
-#[allow(dead_code)] // Used by the Windows hand-off; tests cover it everywhere.
-pub(crate) fn select_handoff_target(
-    pinned: Option<usize>,
-    history: &[usize],
-    is_valid: impl Fn(usize) -> bool,
-) -> Option<usize> {
-    handoff_candidates(pinned, history)
-        .into_iter()
-        .find(|&hwnd| is_valid(hwnd))
 }
 
 /// How long the tray thread guards a completed hand-off. The
@@ -831,6 +727,22 @@ pub(crate) fn guard_reaction(
     GuardReaction::Reassert
 }
 
+/// Whether a hide may record a focus hand-off at all: the
+/// window being hidden must be the one holding the foreground.
+/// A close can also reach a background window — the taskbar
+/// thumbnail's close button is the common case — and hiding a
+/// window that is not the foreground moves nothing on screen,
+/// so raising the remembered window would tear the foreground
+/// away from the window the user is actually working in. The
+/// inputs are the current foreground window normalized to its
+/// root owner, and the main window's handle (0 while
+/// unpublished, which never holds the foreground for this
+/// purpose).
+#[allow(dead_code)] // Used by the Windows hide handler; tests cover it everywhere.
+pub(crate) fn we_hold_foreground(foreground_root: usize, main_hwnd: usize) -> bool {
+    main_hwnd != 0 && foreground_root == main_hwnd
+}
+
 /// Records a pending focus hand-off for the tray thread and
 /// posts it the hand-off message. Called from the app's close
 /// handler in the frame that decided to hide. A hand-off is
@@ -842,33 +754,12 @@ pub(crate) fn guard_reaction(
 /// hook-tracked history into the channel: the activation
 /// itself runs in the tray thread, after the queued
 /// Visible(false) has drained and the window is actually
-/// hidden (see perform_handoff), because
-/// an activation issued before the hide is overwritten when the
-/// hide lands and the OS runs its own foreground re-selection —
-/// the fix32 design did it here and the real-machine log showed
-/// a perfect-looking hand-off landing on the wrong window. The
-/// snapshot (not the live values) is what the tray thread works
-/// from: the hide itself fires a foreground event, to whatever
-/// window the OS picks, and that event must not become the
-/// target.
-/// Whether a hide may record a focus hand-off at all: the
-/// window being hidden must be the one holding the foreground.
-/// A close can also reach a background window — the taskbar
-/// thumbnail's close button is the common case — and hiding a
-/// window that is not the foreground moves nothing on screen,
-/// so raising the remembered window would tear the foreground
-/// away from the window the user is actually working in. The
-/// fix32 hand-off had this precondition; the hook-based
-/// rebuild dropped it, and the revision 34 review put it
-/// back. The inputs are the current foreground
-/// window normalized to its root owner, and the main window's
-/// handle (0 while unpublished, which never holds the
-/// foreground for this purpose).
-#[allow(dead_code)] // Used by the Windows hide handler; tests cover it everywhere.
-pub(crate) fn we_hold_foreground(foreground_root: usize, main_hwnd: usize) -> bool {
-    main_hwnd != 0 && foreground_root == main_hwnd
-}
-
+/// hidden (see perform_handoff), because an activation issued
+/// before the hide is overwritten when the hide lands and the
+/// OS runs its own foreground re-selection. The snapshot (not
+/// the live values) is what the tray thread works from: the
+/// hide itself fires a foreground event, to whatever window
+/// the OS picks, and that event must not become the target.
 #[cfg(windows)]
 pub(crate) fn request_foreground_handoff(channel: &TrayChannel) {
     use windows_sys::Win32::Foundation::HWND;
@@ -968,6 +859,13 @@ impl TrayIcon {
         use std::sync::mpsc;
 
         let (ready_tx, ready_rx) = mpsc::channel::<usize>();
+        // A previous tray's registration report must not carry
+        // into this spawn: the new thread sets the flag only when
+        // its own registration actually lands, and until then the
+        // tray reads as unavailable.
+        channel
+            .icon_registered
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let shared = Box::new(TrayShared {
             ctx,
             channel,
@@ -1062,7 +960,10 @@ static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 /// The tray icon handle (HICON as usize), set by the tray thread once
 /// the icon is created. The window proc needs it to re-register the
 /// icon after an Explorer restart; the thread keeps owning the handle
-/// and destroys it when it ends.
+/// and destroys it when it ends. At teardown the thread clears the
+/// static only while it still names its own icon (a restarted tray
+/// may already have published its own — see the teardown in
+/// tray_thread).
 #[cfg(windows)]
 static TRAY_ICON_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1070,9 +971,11 @@ static TRAY_ICON_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// as a raw pointer (the same Box the tray window's GWLP_USERDATA
 /// holds). The callback is a plain function with no context of
 /// its own, so the tray thread publishes the pointer here before
-/// installing the hook and clears it after removing the hook;
-/// the Box outlives both (it is dropped after the message loop
-/// ends, which is after the unhook).
+/// installing the hook and clears it after removing the hook —
+/// only while the value is still its own pointer, so a restarted
+/// tray's registration is never cleared by its predecessor's
+/// teardown; the Box outlives both (it is dropped after the
+/// message loop ends, which is after the unhook).
 #[cfg(windows)]
 static FOREGROUND_HOOK_SHARED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -1311,6 +1214,16 @@ const MSG_TRAY_GUARD_CHECK: u32 = 0x8000 + 4; // WM_APP + 4
 /// hook missed (see guard_on_timer).
 #[cfg(windows)]
 const GUARD_TIMER_ID: usize = 1;
+/// The tray window's one-shot timer for the single retry of a
+/// failed TaskbarCreated re-registration (see tray_wnd_proc).
+#[cfg(windows)]
+const TRAY_REREGISTER_TIMER_ID: usize = 2;
+/// How long after a failed re-registration the one retry runs:
+/// long enough for a restarting Explorer to be ready to accept
+/// icons again, short enough that an icon that stays missing is
+/// reported to the app promptly.
+#[cfg(windows)]
+const TRAY_REREGISTER_DELAY_MS: u32 = 500;
 #[cfg(windows)]
 const GUARD_TIMER_MS: u32 = 100;
 #[cfg(windows)]
@@ -1334,22 +1247,19 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     }
 
     // Register the shell's TaskbarCreated broadcast once, before the
-    // window exists, so no early broadcast is missed.
+    // window exists, so no early broadcast is missed. The registered
+    // id is the same for the same name process-wide, so a restarted
+    // tray thread stores the identical value again — this static
+    // needs no ownership care (unlike the two below).
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
 
-        let name: Vec<u16> = "TaskbarCreated"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let name = crate::platform::wide("TaskbarCreated");
         let id = unsafe { RegisterWindowMessageW(name.as_ptr()) };
         TASKBAR_CREATED_MSG.store(id, std::sync::atomic::Ordering::SeqCst);
     }
 
-    let class_name: Vec<u16> = "VRCIgnitionTrayWindow"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let class_name = crate::platform::wide("VRCIgnitionTrayWindow");
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1390,9 +1300,10 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     if hwnd.is_null() {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         let shared = unsafe { &*(shared_ptr as *const TrayShared) };
-        shared
-            .logger
-            .push(format!("tray: hidden window creation failed (error {err})"));
+        shared.logger.push(crate::i18n::tf(
+            "log.tray.window_failed",
+            &[("error", &err.to_string())],
+        ));
         let _ = ready.send(0);
         // Reclaim the shared state.
         unsafe { drop(Box::from_raw(shared_ptr as *mut TrayShared)) };
@@ -1414,7 +1325,12 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     // with the shell, and is destroyed when the thread ends.
     let icon = create_app_icon();
     TRAY_ICON_HANDLE.store(icon as usize, std::sync::atomic::Ordering::SeqCst);
-    if !add_tray_icon(hwnd, icon, Some(&shared_ref.logger), "startup") {
+    if !add_tray_icon(
+        hwnd,
+        icon,
+        Some(&shared_ref.logger),
+        crate::i18n::t("log.tray.context_startup"),
+    ) {
         let _ = ready.send(0);
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
@@ -1425,6 +1341,12 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
         }
         return;
     }
+    // Report the registration to the app before the ready signal:
+    // once spawn returns, the availability check may already run.
+    shared_ref
+        .channel
+        .icon_registered
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     // The foreground history's only writer: an out-of-context
     // WinEvent hook for foreground changes, installed on this
     // thread, whose message loop below is what delivers the
@@ -1447,8 +1369,9 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     };
     if fg_hook.is_null() {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        shared_ref.logger.push(format!(
-            "tray: foreground hook install failed (error {err}); no foreground history"
+        shared_ref.logger.push(crate::i18n::tf(
+            "log.tray.hook_failed",
+            &[("error", &err.to_string())],
         ));
     }
     let _ = ready.send(hwnd as usize);
@@ -1467,8 +1390,30 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     if !fg_hook.is_null() {
         unsafe { windows_sys::Win32::UI::Accessibility::UnhookWinEvent(fg_hook) };
     }
-    FOREGROUND_HOOK_SHARED.store(0, std::sync::atomic::Ordering::SeqCst);
+    // Clear the process-wide statics only while they still name
+    // THIS thread's values. Shutdown does not join this thread
+    // (it may sit in the menu's modal loop), so a toggle that
+    // restarts the tray can have the next thread's registration
+    // published before this thread reaches its teardown; an
+    // unconditional clear here would zero the new registration
+    // and leave the new tray's hook reading no shared state.
+    let _ = FOREGROUND_HOOK_SHARED.compare_exchange(
+        shared_ptr,
+        0,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let _ = TRAY_ICON_HANDLE.compare_exchange(
+        icon as usize,
+        0,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     remove_tray_icon(hwnd);
+    shared_ref
+        .channel
+        .icon_registered
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         if !icon.is_null() {
             windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
@@ -1500,8 +1445,42 @@ fn tray_wnd_proc(
         let icon = TRAY_ICON_HANDLE.load(std::sync::atomic::Ordering::SeqCst)
             as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
         if !icon.is_null() {
-            let logger = unsafe { shared_ptr.as_ref() }.map(|shared| &shared.logger);
-            add_tray_icon(hwnd, icon, logger, "TaskbarCreated");
+            if let Some(shared) = unsafe { shared_ptr.as_ref() } {
+                if add_tray_icon(
+                    hwnd,
+                    icon,
+                    Some(&shared.logger),
+                    crate::i18n::t("log.tray.context_taskbar"),
+                ) {
+                    shared
+                        .channel
+                        .icon_registered
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    // A retry armed by an earlier failed broadcast
+                    // is moot now that the icon is back.
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(
+                            hwnd,
+                            TRAY_REREGISTER_TIMER_ID,
+                        )
+                    };
+                } else {
+                    // A shell that is still coming up can refuse
+                    // the add: arm the one retry (the timer arm
+                    // below). The registration flag keeps its value
+                    // until the retry decides — clearing it here
+                    // would make the app declare the tray lost and
+                    // shut this thread down before the retry runs.
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(
+                            hwnd,
+                            TRAY_REREGISTER_TIMER_ID,
+                            TRAY_REREGISTER_DELAY_MS,
+                            None,
+                        )
+                    };
+                }
+            }
         }
         return 0;
     }
@@ -1569,8 +1548,49 @@ fn tray_wnd_proc(
             }
             0
         }
+        m if m == WM_TIMER && wparam == TRAY_REREGISTER_TIMER_ID => {
+            // The one retry of a failed TaskbarCreated
+            // re-registration. One-shot: the timer is killed
+            // first, and a successful registration from a later
+            // broadcast kills it before it can fire, so reaching
+            // here means no registration has landed since the
+            // failure. The outcome is final for this restart:
+            // success re-marks the icon registered; failure
+            // clears the mark, and the app's availability check
+            // then treats the tray as lost (re-showing a hidden
+            // window instead of leaving it unreachable).
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(
+                    hwnd,
+                    TRAY_REREGISTER_TIMER_ID,
+                )
+            };
+            if let Some(shared) = unsafe { shared_ptr.as_ref() } {
+                let icon = TRAY_ICON_HANDLE.load(std::sync::atomic::Ordering::SeqCst)
+                    as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+                if !icon.is_null() {
+                    let registered = add_tray_icon(
+                        hwnd,
+                        icon,
+                        Some(&shared.logger),
+                        crate::i18n::t("log.tray.context_taskbar"),
+                    );
+                    shared
+                        .channel
+                        .icon_registered
+                        .store(registered, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            0
+        }
         m if m == MSG_TRAY_SHUTDOWN => {
             remove_tray_icon(hwnd);
+            if let Some(shared) = unsafe { shared_ptr.as_ref() } {
+                shared
+                    .channel
+                    .icon_registered
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             // Stop handing out the shared pointer before the window
             // goes away: destroying the window can still run this proc
             // (and a menu modal loop can re-enter it), and those calls
@@ -1775,8 +1795,9 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
     }
     // The one step of this sequence that is logged: the wake
     // did not land, and the exit falls back to the plain show.
-    logger.push(format!(
-        "tray: exit: app did not latch the exit within {EXIT_LATCH_WAIT_MS} ms; restoring the window's position and falling back to the plain show wake"
+    logger.push(crate::i18n::tf(
+        "log.tray.exit_fallback",
+        &[("ms", &EXIT_LATCH_WAIT_MS.to_string())],
     ));
     if let Some((x, y)) = origin {
         unsafe {
@@ -2400,16 +2421,12 @@ fn show_tray_menu(
         MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     };
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return None;
     }
-    let show_text = wide(crate::i18n::t("tray.show"));
-    let exit_text = wide(crate::i18n::t("tray.exit"));
+    let show_text = crate::platform::wide(crate::i18n::t("tray.show"));
+    let exit_text = crate::platform::wide(crate::i18n::t("tray.exit"));
     unsafe {
         AppendMenuW(menu, MF_STRING, MENU_SHOW, show_text.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_text.as_ptr());
@@ -2449,7 +2466,7 @@ fn add_tray_icon(
     hwnd: windows_sys::Win32::Foundation::HWND,
     icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     logger: Option<&crate::logger::Logger>,
-    what: &str,
+    context: &str,
 ) -> bool {
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIM_ADD, NIM_SETVERSION, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP,
@@ -2470,13 +2487,16 @@ fn add_tray_icon(
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = TRAY_CALLBACK;
     data.hIcon = icon;
-    let tip: Vec<u16> = "VRC Ignition".encode_utf16().collect();
+    let tip = crate::platform::wide("VRC Ignition");
     let count = tip.len().min(data.szTip.len() - 1);
     data.szTip[..count].copy_from_slice(&tip[..count]);
     if unsafe { Shell_NotifyIconW(NIM_ADD, &mut data) } == 0 {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         if let Some(logger) = logger {
-            logger.push(format!("tray: {what}: NIM_ADD failed (error {err})"));
+            logger.push(crate::i18n::tf(
+                "log.tray.add_failed",
+                &[("context", context), ("error", &err.to_string())],
+            ));
         }
         return false;
     }
@@ -2494,8 +2514,9 @@ fn add_tray_icon(
     if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &mut version) } == 0 {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         if let Some(logger) = logger {
-            logger.push(format!(
-                "tray: {what}: NIM_ADD ok, NIM_SETVERSION failed (error {err})"
+            logger.push(crate::i18n::tf(
+                "log.tray.setversion_failed",
+                &[("context", context), ("error", &err.to_string())],
             ));
         }
         // The add already created the icon; remove it again, or
@@ -2604,95 +2625,14 @@ mod tests {
     use super::{
         activation_code, activation_fallback_needed, activation_from_code, activation_outcome,
         decode_tray_callback, exit_wake, guard_reaction, handoff_candidates,
-        in_frame_focus_needed, is_foreign_foreground, judge_foreground, select_handoff_target,
-        preferred_handoff_candidate, tray_anchor, tray_event, tray_menu_action,
-        we_hold_foreground, ActivationOutcome, ExitWake, ForegroundFacts, ForegroundHistory,
-        ForegroundReject, GuardReaction, PendingHandoff, TrayChannel, TrayIntent, TrayMenuAction,
-        ACTIVATION_NONE, EXIT_LATCH_WAIT_MS, FOREGROUND_CLASS_DENYLIST, FOREGROUND_HISTORY_CAP,
+        in_frame_focus_needed, judge_foreground, preferred_handoff_candidate, tray_anchor,
+        tray_event, tray_is_available, tray_menu_action, we_hold_foreground, ActivationOutcome,
+        ExitWake, ForegroundFacts, ForegroundHistory, ForegroundReject, GuardReaction, TrayIntent,
+        TrayMenuAction, ACTIVATION_NONE, FOREGROUND_CLASS_DENYLIST, FOREGROUND_HISTORY_CAP,
         GUARD_FRESH_INPUT_MS, GUARD_MAX_REASSERTS, MENU_EXIT, MENU_SHOW, WS_EX_APPWINDOW,
         WS_EX_TOOLWINDOW,
     };
-    use std::sync::atomic::Ordering;
 
-    #[test]
-    fn tray_channel_flags_latch_and_the_handle_publishes() {
-        // The delivery design in one test: the tray side only ever
-        // sets flags and reads the published handle; the app side
-        // consumes them. Nothing here may start set.
-        let channel = TrayChannel::new();
-        assert!(!channel.show_requested.load(Ordering::SeqCst));
-        assert!(!channel.exit_requested.load(Ordering::SeqCst));
-        assert_eq!(
-            channel.show_activation.load(Ordering::SeqCst),
-            ACTIVATION_NONE
-        );
-        assert_eq!(channel.main_hwnd.load(Ordering::SeqCst), 0);
-        assert_eq!(channel.tray_hwnd.load(Ordering::SeqCst), 0);
-        assert!(channel
-            .foreground_history
-            .lock()
-            .unwrap()
-            .entries()
-            .is_empty());
-        assert!(channel.pinned_target.lock().unwrap().is_none());
-        assert!(channel.pending_handoff.lock().unwrap().is_none());
-        assert!(!channel.exit_latched.load(Ordering::SeqCst));
-        channel.show_requested.store(true, Ordering::SeqCst);
-        channel.exit_requested.store(true, Ordering::SeqCst);
-        channel.show_activation.store(
-            activation_code(ActivationOutcome::Foreground),
-            Ordering::SeqCst,
-        );
-        channel.main_hwnd.store(0x1234, Ordering::SeqCst);
-        channel.tray_hwnd.store(0x5678, Ordering::SeqCst);
-        channel
-            .foreground_history
-            .lock()
-            .unwrap()
-            .record(0x9ABC);
-        *channel.pinned_target.lock().unwrap() = Some(0x9ABC);
-        *channel.pending_handoff.lock().unwrap() = Some(PendingHandoff {
-            pinned: Some(0x9ABC),
-            history: vec![0x9ABC],
-        });
-        assert!(channel.show_requested.swap(false, Ordering::SeqCst));
-        assert!(!channel.show_requested.load(Ordering::SeqCst));
-        assert!(channel.exit_requested.load(Ordering::SeqCst));
-        assert_eq!(
-            activation_from_code(channel.show_activation.load(Ordering::SeqCst)),
-            ActivationOutcome::Foreground
-        );
-        assert_eq!(channel.main_hwnd.load(Ordering::SeqCst), 0x1234);
-        assert_eq!(channel.tray_hwnd.load(Ordering::SeqCst), 0x5678);
-        assert_eq!(
-            channel.foreground_history.lock().unwrap().snapshot(),
-            vec![0x9ABC]
-        );
-        assert_eq!(
-            *channel.pinned_target.lock().unwrap(),
-            Some(0x9ABC)
-        );
-        // The tray thread takes the pending snapshot exactly once.
-        assert_eq!(
-            channel.pending_handoff.lock().unwrap().take(),
-            Some(PendingHandoff {
-                pinned: Some(0x9ABC),
-                history: vec![0x9ABC],
-            })
-        );
-        assert!(channel.pending_handoff.lock().unwrap().is_none());
-        // The exit wake's verification flag: the app sets it in
-        // the frame that latches a tray Exit; the tray thread
-        // only ever reads it. Nothing in the app waits on it —
-        // a one-way flag is the whole contract, after the fix36
-        // round trip deadlocked.
-        channel.exit_latched.store(true, Ordering::SeqCst);
-        assert!(channel.exit_latched.load(Ordering::SeqCst));
-        // The latch wait bound is part of the exit contract:
-        // generous for one frame after the wake, short enough
-        // that the fallback to the plain show is never far away.
-        assert_eq!(EXIT_LATCH_WAIT_MS, 1_000);
-    }
 
     #[test]
     fn exit_wake_takes_the_handoff_path_only_for_a_known_hidden_window() {
@@ -2709,6 +2649,21 @@ mod tests {
         // must never select the hand-off path.
         assert_eq!(exit_wake(false, false), ExitWake::Plain);
         assert_eq!(exit_wake(false, true), ExitWake::Plain);
+    }
+
+    #[test]
+    fn tray_availability_needs_the_thread_and_the_icon() {
+        // The ordinary case: a running thread whose icon the
+        // shell holds.
+        assert!(tray_is_available(true, true));
+        // The thread ended: it took the icon with it.
+        assert!(!tray_is_available(false, true));
+        // The case this check exists for: the thread survived an
+        // Explorer restart but the icon's re-registration failed,
+        // so there is no icon to click and no way back from a
+        // hidden window — the tray must read as absent.
+        assert!(!tray_is_available(true, false));
+        assert!(!tray_is_available(false, false));
     }
 
     #[test]
@@ -2752,21 +2707,6 @@ mod tests {
         assert_eq!(preferred_handoff_candidate(&[]), None);
     }
 
-    #[test]
-    fn foreign_foreground_excludes_null_and_both_of_ours() {
-        // The tracking filter: only a real window that is neither
-        // the main window nor the hidden tray window may be
-        // remembered as the hand-off target.
-        let (main, tray, other) = (0x100, 0x200, 0x300);
-        assert!(is_foreign_foreground(other, main, tray));
-        assert!(!is_foreign_foreground(0, main, tray));
-        assert!(!is_foreign_foreground(main, main, tray));
-        assert!(!is_foreign_foreground(tray, main, tray));
-        // An unknown tray handle (0, not published yet) excludes
-        // nothing beyond null itself.
-        assert!(is_foreign_foreground(other, main, 0));
-        assert!(is_foreign_foreground(tray, main, 0));
-    }
 
     #[test]
     fn foreground_history_is_newest_first_deduped_and_capped() {
@@ -2918,31 +2858,6 @@ mod tests {
         assert_eq!(handoff_candidates(Some(0), &[0, 0x100]), vec![0x100]);
     }
 
-    #[test]
-    fn select_handoff_target_prefers_the_pin_then_falls_back() {
-        let history = [0x100, 0x200, 0x300];
-        // A valid pin wins over the history head.
-        assert_eq!(
-            select_handoff_target(Some(0x50), &history, |_| true),
-            Some(0x50)
-        );
-        // A pin that no longer validates (closed, or cloaked
-        // since the pin) falls back to the newest valid history
-        // entry.
-        assert_eq!(
-            select_handoff_target(Some(0x50), &history, |hwnd| hwnd != 0x50),
-            Some(0x100)
-        );
-        assert_eq!(
-            select_handoff_target(Some(0x50), &history, |hwnd| hwnd == 0x300),
-            Some(0x300)
-        );
-        // No pin: the history alone decides.
-        assert_eq!(select_handoff_target(None, &history, |_| true), Some(0x100));
-        // Nothing valid, or nothing remembered: no hand-off.
-        assert_eq!(select_handoff_target(Some(0x50), &history, |_| false), None);
-        assert_eq!(select_handoff_target(None, &[], |_| true), None);
-    }
 
     #[test]
     fn guard_keeps_watching_while_the_target_holds() {

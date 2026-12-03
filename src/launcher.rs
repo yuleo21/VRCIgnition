@@ -109,7 +109,19 @@ impl ManagedProcess {
     fn poll_exit(&mut self) -> Option<Result<String, String>> {
         match &mut self.backend {
             ProcessBackend::Child(child) => match child.try_wait() {
-                Ok(Some(status)) => Some(Ok(status.to_string())),
+                // The exit code in the locale's words, the same
+                // form the shell backend reports, instead of the
+                // standard library's English "exit code: N". On
+                // Windows the code is always present; the raw
+                // Display form remains only for a Unix signal
+                // death, which has no code to name.
+                Ok(Some(status)) => Some(Ok(match status.code() {
+                    Some(code) => i18n::tf(
+                        "log.launcher.exit_status",
+                        &[("code", &code.to_string())],
+                    ),
+                    None => status.to_string(),
+                })),
                 Ok(None) => None,
                 Err(err) => Some(Err(i18n::tf(
                     "log.launcher.status_check_failed",
@@ -238,10 +250,20 @@ impl ShellProcess {
         let ok = unsafe { GetExitCodeProcess(self.handle(), &mut code) };
         unsafe { CloseHandle(self.handle()) };
         self.handle = 0;
+        // The same localized form the Child backend reports. A
+        // failed code read names no number; the process has still
+        // exited (the wait above said so), so the status says the
+        // code is unknown rather than inventing one.
         if ok == 0 {
-            Some(Ok("exited".to_string()))
+            Some(Ok(i18n::tf(
+                "log.launcher.exit_status",
+                &[("code", "不明")],
+            )))
         } else {
-            Some(Ok(format!("exit code {code}")))
+            Some(Ok(i18n::tf(
+                "log.launcher.exit_status",
+                &[("code", &code.to_string())],
+            )))
         }
     }
 
@@ -366,23 +388,17 @@ impl Launcher {
             match shell_start(exe, &args, working_dir) {
                 Ok(shell) => {
                     let job = job_for_process(shell.handle());
-                    let proc = ManagedProcess {
-                        name: cfg.name.clone(),
-                        exe_path: exe.to_string(),
-                        backend: ProcessBackend::Shell(shell),
-                        job,
-                        elevated: false,
-                    };
-                    let pid = proc.pid();
-                    self.processes.insert(id, proc);
-                    logger.push(i18n::tf(
-                        "log.launcher.started",
-                        &[
-                            ("name", &cfg.name),
-                            ("pid", &pid.to_string()),
-                            ("exe", exe),
-                        ],
-                    ));
+                    self.register_started(
+                        id,
+                        ManagedProcess {
+                            name: cfg.name.clone(),
+                            exe_path: exe.to_string(),
+                            backend: ProcessBackend::Shell(shell),
+                            job,
+                            elevated: false,
+                        },
+                        logger,
+                    );
                 }
                 Err(err) => {
                     logger.push(i18n::tf(
@@ -399,6 +415,39 @@ impl Launcher {
         }
 
         self.spawn_direct(id, &cfg.name.clone(), exe, &args, working_dir, logger);
+    }
+
+    /// Registers a started process and logs the start. The one
+    /// place the three start paths converge — shell association,
+    /// direct spawn, and the error-740 retry — so the tracking
+    /// and the start line cannot drift apart. A process from the
+    /// 740 retry is elevated, and its start line is the admin
+    /// form, which warns that Stop cannot terminate it.
+    fn register_started(&mut self, id: u64, proc: ManagedProcess, logger: &Logger) {
+        let pid = proc.pid();
+        let name = proc.name.clone();
+        let exe = proc.exe_path.clone();
+        let elevated = proc.elevated;
+        self.processes.insert(id, proc);
+        if elevated {
+            logger.push(i18n::tf(
+                "log.launcher.started_admin",
+                &[
+                    ("name", &name),
+                    ("pid", &pid.to_string()),
+                    ("exe", &exe),
+                ],
+            ));
+        } else {
+            logger.push(i18n::tf(
+                "log.launcher.started",
+                &[
+                    ("name", &name),
+                    ("pid", &pid.to_string()),
+                    ("exe", &exe),
+                ],
+            ));
+        }
     }
 
     /// Starts VRChat.exe directly with a prebuilt argument list. The
@@ -449,23 +498,17 @@ impl Launcher {
                 };
                 #[cfg(not(windows))]
                 let job = None;
-                let proc = ManagedProcess {
-                    name: name.to_string(),
-                    exe_path: exe.to_string(),
-                    backend: ProcessBackend::Child(child),
-                    job,
-                    elevated: false,
-                };
-                let pid = proc.pid();
-                self.processes.insert(id, proc);
-                logger.push(i18n::tf(
-                    "log.launcher.started",
-                    &[
-                        ("name", name),
-                        ("pid", &pid.to_string()),
-                        ("exe", exe),
-                    ],
-                ));
+                self.register_started(
+                    id,
+                    ManagedProcess {
+                        name: name.to_string(),
+                        exe_path: exe.to_string(),
+                        backend: ProcessBackend::Child(child),
+                        job,
+                        elevated: false,
+                    },
+                    logger,
+                );
             }
             Err(err) => {
                 // ERROR_ELEVATION_REQUIRED: the file's manifest asks
@@ -479,23 +522,17 @@ impl Launcher {
                     match shell_start(exe, args, working_dir) {
                         Ok(shell) => {
                             let job = job_for_process(shell.handle());
-                            let proc = ManagedProcess {
-                                name: name.to_string(),
-                                exe_path: exe.to_string(),
-                                backend: ProcessBackend::Shell(shell),
-                                job,
-                                elevated: true,
-                            };
-                            let pid = proc.pid();
-                            self.processes.insert(id, proc);
-                            logger.push(i18n::tf(
-                                "log.launcher.started_admin",
-                                &[
-                                    ("name", name),
-                                    ("pid", &pid.to_string()),
-                                    ("exe", exe),
-                                ],
-                            ));
+                            self.register_started(
+                                id,
+                                ManagedProcess {
+                                    name: name.to_string(),
+                                    exe_path: exe.to_string(),
+                                    backend: ProcessBackend::Shell(shell),
+                                    job,
+                                    elevated: true,
+                                },
+                                logger,
+                            );
                         }
                         Err(shell_err) => {
                             logger.push(i18n::tf(
@@ -600,26 +637,17 @@ fn shell_start(
     args: &[String],
     working_dir: Option<&str>,
 ) -> Result<ShellProcess, String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Threading::GetProcessId;
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
 
-    fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    let verb = wide("open");
-    let file_w = wide(file);
+    let verb = crate::platform::wide("open");
+    let file_w = crate::platform::wide(file);
     let params = join_params(args);
-    let params_w = wide(&params);
-    let dir_w = working_dir.map(wide);
+    let params_w = crate::platform::wide(&params);
+    let dir_w = working_dir.map(crate::platform::wide);
 
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;

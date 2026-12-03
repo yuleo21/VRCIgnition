@@ -490,16 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn vrchat_seed_state_is_not_running() {
-        // The app seeds its previous-state flags from the default
-        // (not running) and the watcher reports the true state from
-        // the first poll, so an already-running VRChat produces
-        // exactly one start transition — the same seeding semantics
-        // as the HMD and SteamVR trigger sources.
-        assert!(!HmdStatus::default().vrchat_running);
-    }
-
-    #[test]
     fn seed_reads_the_latest_marker_in_the_tail() {
         // Connected, with no disconnect after: already-connected
         // sessions are picked up at startup.

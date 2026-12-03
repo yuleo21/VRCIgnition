@@ -547,12 +547,21 @@ impl OscRelayApp {
         app
     }
 
-    /// Whether a working tray icon exists right now: one was created
-    /// and its thread is still running its message loop. A thread
-    /// that ended took the icon with it (or the shell dropped it),
-    /// so presence of the handle alone is not enough.
+    /// Whether a working tray icon exists right now: its thread is
+    /// still running its message loop AND the shell actually holds
+    /// the icon. A thread that ended took the icon with it; a
+    /// thread that survived an Explorer restart whose
+    /// re-registration failed kept running without one — either
+    /// way, presence of the handle alone is not enough (the pure
+    /// check is tray_is_available in tray.rs).
     fn tray_available(&self) -> bool {
-        self.tray.as_ref().is_some_and(|tray| tray.is_alive())
+        let alive = self.tray.as_ref().is_some_and(|tray| tray.is_alive());
+        crate::tray::tray_is_available(
+            alive,
+            self.tray_channel
+                .icon_registered
+                .load(Ordering::SeqCst),
+        )
     }
 
     /// Queues every app flagged "Start on launch", in list order. The
@@ -1572,11 +1581,12 @@ impl OscRelayApp {
                 .on_transition(source, label, settings, self.trigger_now());
         for item in &outcome.scheduled {
             if let Some(entry) = self.destinations.iter().find(|d| d.id == item.entry_id) {
-                let seconds = item
-                    .deadline
-                    .saturating_sub(self.trigger_now())
-                    .as_secs()
-                    .to_string();
+                // The configured delay itself, not a remainder
+                // recomputed against a second clock reading: the
+                // recompute truncated (a 30-second delay logged
+                // as 29). The deadline was always right; only the
+                // log line was off.
+                let seconds = item.delay_secs.to_string();
                 self.logger.push(i18n::tf(
                     "log.app.trigger_delayed",
                     &[
@@ -2353,15 +2363,23 @@ impl eframe::App for OscRelayApp {
             }
         }
 
-        // If the tray thread ended after a successful start, the icon
-        // is gone. Drop the handle so the close handling below treats
-        // the tray as absent (closing exits as usual), log the loss,
-        // and bring the window back if it was hidden into the tray:
-        // the app must never be left running with no way to reach or
-        // quit it. Runs once; the dropped handle keeps it from
-        // repeating on later frames.
+        // If the tray was lost after a successful start — its thread
+        // ended, or the thread survived an Explorer restart but the
+        // icon's re-registration failed — the icon is gone. Drop the
+        // handle so the close handling below treats the tray as
+        // absent (closing exits as usual), log the loss, and bring
+        // the window back if it was hidden into the tray: the app
+        // must never be left running with no way to reach or quit
+        // it. A thread that is still running is shut down properly
+        // rather than left orphaned without its icon. Runs once;
+        // the dropped handle keeps it from repeating on later
+        // frames.
         if self.tray.is_some() && !self.tray_available() {
-            self.tray = None;
+            if let Some(tray) = self.tray.take() {
+                if tray.is_alive() {
+                    tray.shutdown();
+                }
+            }
             self.logger.push(i18n::t("log.app.tray_lost"));
             if self.window_hidden.load(Ordering::SeqCst) {
                 self.window_hidden.store(false, Ordering::SeqCst);
@@ -3602,8 +3620,9 @@ fn show_destination(
 
         let summary = automation_summary(&entry.config);
         let header = if summary.is_empty() {
-            // Name the feature while nothing is set yet, so the
-            // collapsed section is not a bare "Automation".
+            // Just the feature's name while nothing is set yet;
+            // the one-line explanation sits inside the section
+            // (below) instead of stretching the header.
             i18n::t("row.auto_header_empty").to_string()
         } else {
             i18n::tf("row.auto_header", &[("summary", &summary)])
@@ -3615,6 +3634,9 @@ fn show_destination(
             .id_salt((entry.id, "automation"))
             .default_open(false)
             .show(ui, |ui| {
+                if summary.is_empty() {
+                    ui.label(i18n::t("row.auto_note"));
+                }
                 ui.horizontal(|ui| {
                     ui.label(i18n::t("row.order"));
                     if ui
