@@ -66,7 +66,18 @@ cargo build --release
 
 Produces a single exe, VRCIgnition.exe, which can be run as-is. The installer exe is built from the same tree with makensis: `makensis -DPRODUCT_VERSION=<the Cargo package version> -DINPUT_EXE=target\x86_64-pc-windows-msvc\release\VRCIgnition.exe -DOUTFILE=VRCIgnition-Setup.exe installer\VRCIgnition.nsi`. The INPUT_EXE path in that example is the cross-build output path; after a plain `cargo build --release` on Windows the exe is at `target\release\VRCIgnition.exe` instead — pass whichever path the build produced. A Release publishes the Setup exe only; the plain exe is not published. The PowerShell install scripts in the repository root are the install route for builds from source. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
 
-Releases are automated: pushing a version tag (for example `v1.0.0`) runs the release workflow (`.github/workflows/release.yml`) on a Windows runner, which sets the version from the tag, builds the exe and the installer, and publishes the Release with the Setup exe. A tag with a prerelease suffix (for example `v1.0.0-beta.1`) is published as a prerelease.
+Releases are automated: pushing a version tag (for example `v1.0.0`) runs the release workflow (`.github/workflows/release.yml`) on a Windows runner, which sets the version from the tag, builds the exe and the installer, and publishes the Release with the Setup exe and notes generated from the commits since the previous tag. A tag with a prerelease suffix (for example `v1.0.0-beta.1`) is published as a prerelease. Maintainers create tags with release.ps1 — see Releasing below.
+
+## Releasing
+
+For maintainers. From a clean checkout on `main`, run one command with an exact version or a bump word:
+
+```
+.\release.ps1 1.0.0
+.\release.ps1 patch
+```
+
+The script sets the Cargo package version, refreshes Cargo.lock, commits as `chore: release v<version>`, tags `v<version>` and pushes both. The tag push does the rest: the release workflow builds the exe and the installer and publishes the Release with notes generated from the commits since the previous tag. Add `-Yes` to skip the confirmation. This script is the only supported way to cut a release, so the tag and the Cargo version cannot drift.
 
 ## References
 
