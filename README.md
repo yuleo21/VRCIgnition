@@ -2,11 +2,13 @@
 
 A lightweight VRChat launcher with launch presets, companion tools and OSC relay, plus automatic start/stop on HMD connection, SteamVR and VRChat events.
 
-A launcher for VRChat-related tools with OSC routing and automatic start/stop on HMD connection and SteamVR startup. Designed with minimal overhead as the primary goal.
+Designed with minimal overhead as the primary goal.
 
 ## Status
 
 In development. See [SPEC.md](SPEC.md) for the specification.
+
+## Features and usage
 
 If the OSC listen port is already in use, the app logs the name of the process holding it and falls back to OSCQuery reception on an ephemeral port. This automatic fallback is on by default (the "Auto OSCQuery fallback" setting); turn it off and the app asks for confirmation before falling back instead.
 
@@ -48,38 +50,13 @@ The relay listens on UDP port 9001 by default, the port VRChat sends OSC to. If 
 
 The installer is the published form: download VRCIgnition-Setup from the Releases page and run it. It first offers a language choice (English or Japanese, remembered for later runs and for the uninstaller). It installs per-user (no administrator rights) into %LOCALAPPDATA%\Programs\VRC Ignition, adds a Start Menu shortcut (a desktop shortcut is optional), and registers an uninstaller in Apps & Features. config.json lives next to the exe in the install folder. Running the installer when the app is already installed offers Repair (reinstalls the program files; settings are preserved) or Uninstall. Uninstalling removes the program files and asks whether to remove the settings as well (default: keep them).
 
-A source build (see Build) produces the same exe directly, with two more ways to run it:
+If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
 
-- **Run it as-is**: the built exe runs from any folder. Nothing is installed; settings are saved to config.json in the same folder as the exe. This standalone exe is not published on the Releases page — building from source is how it is obtained.
-- **Install script**: with VRCIgnition.exe next to it, or from the repository root after a build, run `powershell -ExecutionPolicy Bypass -File .\Install-VRCIgnition.ps1`. It copies the exe into %LOCALAPPDATA%\Programs\VRC Ignition, adds the Start Menu shortcut, and registers the app in Apps & Features with Uninstall-VRCIgnition.ps1 as the uninstaller. Existing config.json in the install folder is kept.
+Building from source instead — including running the built exe as-is or installing it with the PowerShell install script — is covered in [DEVELOPMENT.md](DEVELOPMENT.md).
 
-## Build
+## Development
 
-Requirements:
-
-- To build the app: Rust (install with rustup; the stable MSVC toolchain) and Visual Studio Build Tools with the C++ workload, which provides the MSVC linker and libraries the MSVC target needs.
-- To build the installer exe as well: NSIS (makensis). On Windows it can be installed with winget: `winget install NSIS.NSIS`.
-
-```
-cargo build --release
-```
-
-Produces a single exe, VRCIgnition.exe, which can be run as-is. Manually, the installer exe is built from the same tree with makensis: `makensis -DPRODUCT_VERSION=<the Cargo package version> -DINPUT_EXE=target\x86_64-pc-windows-msvc\release\VRCIgnition.exe -DOUTFILE=VRCIgnition-Setup.exe installer\VRCIgnition.nsi`. The INPUT_EXE path in that example is the cross-build output path; after a plain `cargo build --release` on Windows the exe is at `target\release\VRCIgnition.exe` instead — pass whichever path the build produced. A Release publishes the Setup exe only; the plain exe is not published. The PowerShell install scripts in the repository root are the install route for builds from source. Settings are saved to config.json in the same folder as the exe. If config.json cannot be parsed, it is renamed to config.json.bak and the app starts with default settings, so the broken file is kept instead of being overwritten by the next save.
-
-For a local Setup build, one command does all of the above: run `.\build-setup.ps1` from the repository root. It reads the version from Cargo.toml, runs the release build (skip that step with `-SkipBuild` when the exe is already fresh), finds makensis (on the PATH or in the standard NSIS install folders) and writes `VRCIgnition-Setup-<version>.exe` in the repository root.
-
-Releases are automated: pushing a version tag (for example `v1.0.0`) runs the release workflow (`.github/workflows/release.yml`) on a Windows runner, which sets the version from the tag, builds the exe and the installer, and publishes the Release with the Setup exe and notes generated from the commits since the previous tag. A tag with a prerelease suffix (for example `v1.0.0-beta.1`) is published as a prerelease. Maintainers create tags with release.ps1 — see Releasing below.
-
-## Releasing
-
-For maintainers. From a clean checkout on `main`, run one command with an exact version or a bump word:
-
-```
-.\release.ps1 1.0.0
-.\release.ps1 patch
-```
-
-The script sets the Cargo package version, refreshes Cargo.lock, commits as `chore: release v<version>`, tags `v<version>` and pushes both. The tag push does the rest: the release workflow builds the exe and the installer and publishes the Release with notes generated from the commits since the previous tag. Add `-Yes` to skip the confirmation. This script is the only supported way to cut a release, so the tag and the Cargo version cannot drift.
+Building from source, building the Setup installer locally, and cutting a release are maintainer tasks: see [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## References
 
