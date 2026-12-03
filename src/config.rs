@@ -26,6 +26,44 @@ impl TriggerAction {
     }
 }
 
+/// What one source must be doing for a condition rule to hold:
+/// Any ignores the source, MustBeActive requires it connected or
+/// running, MustBeInactive requires it disconnected or stopped.
+/// The evaluation itself lives in src/triggers.rs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Requirement {
+    #[default]
+    Any,
+    MustBeActive,
+    MustBeInactive,
+}
+
+/// One AND-style automation rule (SPEC 2.4): when every non-Any
+/// requirement holds at the same time, the rule runs its action
+/// once, on the moment the combination starts holding. Stored per
+/// app in DestinationConfig::conditions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ConditionRule {
+    // Stable identity within the app, assigned at creation like the
+    // app ids ("rule-1", "rule-2", ...); the trigger scheduler keys
+    // a rule's state and waiting action by it. Empty in a
+    // hand-edited config; AppConfig::assign_missing_ids fills it in.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub hmd: Requirement,
+    #[serde(default)]
+    pub steamvr: Requirement,
+    #[serde(default)]
+    pub vrchat: Requirement,
+    #[serde(default)]
+    pub action: TriggerAction,
+    // The same delay rules as the per-event actions: 0 (the
+    // default) runs at once and stays out of the saved file.
+    #[serde(default, skip_serializing_if = "is_zero_delay")]
+    pub delay_secs: u32,
+}
+
 fn default_use_osc() -> bool {
     true
 }
@@ -109,6 +147,12 @@ pub struct DestinationConfig {
     pub on_vrchat_start_delay_secs: u32,
     #[serde(default, skip_serializing_if = "is_zero_delay")]
     pub on_vrchat_stop_delay_secs: u32,
+    // AND-style condition rules (SPEC 2.4), evaluated against the
+    // combined source states instead of single events. Empty for
+    // apps without rules, and the field stays out of the saved file
+    // while it is empty, so older config files save back unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<ConditionRule>,
     // Off unless the user enables it. Config files without this field
     // load as false, and new entries start with it off.
     #[serde(default)]
@@ -170,6 +214,7 @@ impl Default for DestinationConfig {
             on_steamvr_stop_delay_secs: 0,
             on_vrchat_start_delay_secs: 0,
             on_vrchat_stop_delay_secs: 0,
+            conditions: Vec::new(),
             start_on_launch: false,
             start_on_hmd_connect: false,
             stop_on_hmd_disconnect: false,
@@ -310,8 +355,9 @@ pub struct AppConfig {
     // Self-update bookkeeping (SPEC 2.11). The last successful
     // update check as a Unix timestamp (0 = never), the release
     // version whose update banner the user dismissed with "Later",
-    // and the UI language chosen in the installer (empty = not set
-    // yet; the app fills it from the install record on first run).
+    // and the UI language setting (SPEC 2.12): "auto", "en" or
+    // "ja" (empty = not set yet; resolution reads the install
+    // record and the system language, in i18n::resolve_language).
     // Config files without these fields load as 0 / empty / empty.
     #[serde(default)]
     pub last_update_check_unix: u64,
@@ -379,12 +425,30 @@ impl AppConfig {
             let id = self.destinations[idx].id.trim().to_string();
             if !id.is_empty() && !seen.contains(&id) {
                 seen.push(id);
-                continue;
+            } else {
+                let fresh = fresh_destination_id(&self.destinations);
+                self.destinations[idx].id = fresh.clone();
+                seen.push(fresh);
+                assigned += 1;
             }
-            let fresh = fresh_destination_id(&self.destinations);
-            self.destinations[idx].id = fresh.clone();
-            seen.push(fresh);
-            assigned += 1;
+            // Condition rules carry ids of their own, unique within
+            // their app, under the same rules (an id counts as
+            // missing from its second occurrence on).
+            let mut seen_rules: Vec<String> = Vec::new();
+            for rule_idx in 0..self.destinations[idx].conditions.len() {
+                let rule_id = self.destinations[idx].conditions[rule_idx]
+                    .id
+                    .trim()
+                    .to_string();
+                if !rule_id.is_empty() && !seen_rules.contains(&rule_id) {
+                    seen_rules.push(rule_id);
+                    continue;
+                }
+                let fresh = fresh_rule_id(&self.destinations[idx].conditions);
+                self.destinations[idx].conditions[rule_idx].id = fresh.clone();
+                seen_rules.push(fresh);
+                assigned += 1;
+            }
         }
         assigned
     }
@@ -453,6 +517,18 @@ pub fn fresh_destination_id(destinations: &[DestinationConfig]) -> String {
     loop {
         let candidate = format!("app-{n}");
         if destinations.iter().all(|d| d.id != candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// The next free "rule-N" id among one app's condition rules.
+pub fn fresh_rule_id(rules: &[ConditionRule]) -> String {
+    let mut n = 1_u32;
+    loop {
+        let candidate = format!("rule-{n}");
+        if rules.iter().all(|r| r.id != candidate) {
             return candidate;
         }
         n += 1;
@@ -933,6 +1009,63 @@ mod tests {
         assert_eq!(config.destinations[0].on_vrchat_start, TriggerAction::None);
         assert_eq!(config.destinations[0].on_vrchat_stop, TriggerAction::None);
         assert_eq!(config.destinations[0].id, "");
+    }
+
+    #[test]
+    fn condition_rules_default_to_empty_and_stay_out_of_the_saved_file() {
+        // A config written before condition rules existed loads with
+        // none, and saving it back writes no conditions field.
+        let raw = r#"{"destinations": [{"name": "App"}]}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert!(config.destinations[0].conditions.is_empty());
+        let saved = serde_json::to_string(&config).expect("serialize");
+        assert!(
+            !saved.contains("conditions"),
+            "empty rule lists must not be written: {saved}"
+        );
+    }
+
+    #[test]
+    fn condition_rules_roundtrip() {
+        let raw = r#"{"destinations": [{"name": "App", "conditions": [
+            {"id": "rule-1", "hmd": "MustBeInactive",
+             "steamvr": "MustBeInactive", "action": "Stop",
+             "delay_secs": 30},
+            {"id": "rule-2", "vrchat": "MustBeActive",
+             "action": "Start"}]}]}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        let rules = &config.destinations[0].conditions;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].hmd, Requirement::MustBeInactive);
+        assert_eq!(rules[0].steamvr, Requirement::MustBeInactive);
+        assert_eq!(rules[0].vrchat, Requirement::Any);
+        assert_eq!(rules[0].action, TriggerAction::Stop);
+        assert_eq!(rules[0].delay_secs, 30);
+        assert_eq!(rules[1].vrchat, Requirement::MustBeActive);
+        assert_eq!(rules[1].hmd, Requirement::Any);
+        assert_eq!(rules[1].delay_secs, 0);
+        let saved = serde_json::to_string(&config).expect("serialize");
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert_eq!(reloaded.destinations[0].conditions, rules.clone());
+        // A zero delay stays out of the file even inside a rule.
+        assert_eq!(saved.matches("delay_secs").count(), 1);
+    }
+
+    #[test]
+    fn assign_missing_ids_covers_condition_rules() {
+        let raw = r#"{"destinations": [{"id": "app-1", "conditions": [
+            {"action": "Start"},
+            {"id": "rule-1", "action": "Stop"},
+            {"id": "rule-1", "action": "Start"}]}]}"#;
+        let mut config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        // The app id is kept; the missing rule id and the duplicated
+        // one are assigned.
+        assert_eq!(config.assign_missing_ids(), 2);
+        let rules = &config.destinations[0].conditions;
+        assert_eq!(rules[0].id, "rule-2");
+        assert_eq!(rules[1].id, "rule-1");
+        assert_eq!(rules[2].id, "rule-3");
+        assert_eq!(config.assign_missing_ids(), 0);
     }
 
     #[test]

@@ -17,10 +17,17 @@
 //!   (`cancel_app`), as does deleting the app. Waiting entries are
 //!   runtime state only: nothing here is saved, and quitting the
 //!   app drops them with the process.
+//!
+//! The same scheduler also evaluates the AND-style condition rules
+//! (SPEC 2.4): each rule combines one requirement per source and
+//! fires on the false-to-true edge of the combination, with the
+//! same delay, cancellation, and manual-supersede rules. See
+//! `evaluate_conditions`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::config::TriggerAction;
+use crate::config::{ConditionRule, Requirement, TriggerAction};
 
 /// One automation event source. The two directions of a source
 /// (connect/disconnect, start/stop) share one scheduler slot per
@@ -58,9 +65,75 @@ pub struct TransitionOutcome {
     pub scheduled: Vec<PendingTrigger>,
 }
 
+/// The watcher's current source states as one snapshot: whether
+/// each source is active (HMD connected, SteamVR running, VRChat
+/// running). Condition rules are evaluated against this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceStates {
+    pub hmd: bool,
+    pub steamvr: bool,
+    pub vrchat: bool,
+}
+
+fn requirement_met(requirement: Requirement, active: bool) -> bool {
+    match requirement {
+        Requirement::Any => true,
+        Requirement::MustBeActive => active,
+        Requirement::MustBeInactive => !active,
+    }
+}
+
+/// Whether a rule's combined condition holds under `states`: every
+/// non-Any requirement must be met (the AND the owner asked for,
+/// e.g. "HMD disconnected and SteamVR stopped"). A rule whose
+/// requirements are all Any has no condition at all and never
+/// holds, so it can never fire.
+pub fn condition_holds(rule: &ConditionRule, states: SourceStates) -> bool {
+    let any_set = rule.hmd != Requirement::Any
+        || rule.steamvr != Requirement::Any
+        || rule.vrchat != Requirement::Any;
+    any_set
+        && requirement_met(rule.hmd, states.hmd)
+        && requirement_met(rule.steamvr, states.steamvr)
+        && requirement_met(rule.vrchat, states.vrchat)
+}
+
+/// One condition rule's action waiting for its deadline, keyed by
+/// the rule's stable id within its app. `context` is the display
+/// label the action runs under, kept for the same skip logging an
+/// event action gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRuleAction {
+    pub entry_id: u64,
+    pub rule_id: String,
+    pub action: TriggerAction,
+    pub context: String,
+    /// The configured delay, kept beside the deadline for the same
+    /// reason as on PendingTrigger: the scheduling log names it
+    /// exactly.
+    pub delay_secs: u32,
+    pub deadline: Duration,
+}
+
+/// What one condition evaluation produced: rule actions to run at
+/// once, and the ones now waiting for their deadline.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ConditionOutcome {
+    pub due: Vec<PendingRuleAction>,
+    pub scheduled: Vec<PendingRuleAction>,
+}
+
 #[derive(Debug, Default)]
 pub struct TriggerScheduler {
     pending: Vec<PendingTrigger>,
+    rule_pending: Vec<PendingRuleAction>,
+    /// The last evaluated truth of each rule's condition, by
+    /// (app, rule id). A rule absent here has not been evaluated
+    /// yet: its first evaluation only records the truth, so a
+    /// condition that already holds when the app starts (or when
+    /// the rule is created) is the baseline and does not fire; it
+    /// fires on the next false-to-true transition.
+    rule_states: HashMap<(u64, String), bool>,
 }
 
 impl TriggerScheduler {
@@ -105,6 +178,99 @@ impl TriggerScheduler {
         outcome
     }
 
+    /// Evaluates every rule against the current source states.
+    /// `rules` is every app's rules as (app id, rule) pairs, in list
+    /// order; the app passes the full set on every frame, which is
+    /// also how deletions reconcile: a rule (or app) missing from
+    /// the set loses its recorded state and its waiting action.
+    ///
+    /// A rule fires on the false-to-true edge of its combined
+    /// condition only: while the condition stays true it does not
+    /// refire, and going false re-arms it. On the edge, a delay of
+    /// 0 runs at once and a positive delay waits until its
+    /// deadline; if the condition goes false first, the waiting
+    /// action is cancelled. Editing a rule's action or delay while
+    /// its action waits drops the waiting entry (built from the old
+    /// values); the edited rule fires on its next edge.
+    pub fn evaluate_conditions<'a>(
+        &mut self,
+        rules: impl IntoIterator<Item = (u64, &'a ConditionRule)>,
+        states: SourceStates,
+        context: &str,
+        now: Duration,
+    ) -> ConditionOutcome {
+        let rules: Vec<(u64, &ConditionRule)> = rules.into_iter().collect();
+        let current: Vec<(u64, String)> = rules
+            .iter()
+            .map(|(entry_id, rule)| (*entry_id, rule.id.clone()))
+            .collect();
+        self.rule_states.retain(|key, _| current.contains(key));
+        self.rule_pending.retain(|p| {
+            current
+                .iter()
+                .any(|(entry_id, rule_id)| *entry_id == p.entry_id && *rule_id == p.rule_id)
+        });
+
+        let mut outcome = ConditionOutcome::default();
+        for (entry_id, rule) in rules {
+            let key = (entry_id, rule.id.clone());
+            // A waiting entry built from values the rule no longer
+            // has (the user edited the action or the delay) is
+            // dropped, not run.
+            self.rule_pending.retain(|p| {
+                !(p.entry_id == entry_id
+                    && p.rule_id == rule.id
+                    && (p.action != rule.action || p.delay_secs != rule.delay_secs))
+            });
+            let holds = condition_holds(rule, states);
+            let was = self.rule_states.insert(key, holds);
+            match was {
+                // First evaluation: record the baseline, never fire.
+                None => {}
+                Some(false) if holds => {
+                    if rule.action != TriggerAction::None {
+                        let item = PendingRuleAction {
+                            entry_id,
+                            rule_id: rule.id.clone(),
+                            action: rule.action,
+                            context: context.to_string(),
+                            delay_secs: rule.delay_secs,
+                            deadline: now + Duration::from_secs(u64::from(rule.delay_secs)),
+                        };
+                        if rule.delay_secs == 0 {
+                            outcome.due.push(item);
+                        } else {
+                            self.rule_pending.push(item.clone());
+                            outcome.scheduled.push(item);
+                        }
+                    }
+                }
+                Some(true) if !holds => {
+                    self.rule_pending
+                        .retain(|p| !(p.entry_id == entry_id && p.rule_id == rule.id));
+                }
+                _ => {}
+            }
+        }
+        outcome
+    }
+
+    /// Removes and returns the waiting rule actions whose deadline
+    /// has been reached at `now`, in the order they were scheduled.
+    pub fn take_due_rules(&mut self, now: Duration) -> Vec<PendingRuleAction> {
+        let mut due = Vec::new();
+        let mut kept = Vec::new();
+        for item in self.rule_pending.drain(..) {
+            if item.deadline <= now {
+                due.push(item);
+            } else {
+                kept.push(item);
+            }
+        }
+        self.rule_pending = kept;
+        due
+    }
+
     /// Removes and returns the waiting entries whose deadline has
     /// been reached at `now`, in the order they were scheduled.
     pub fn take_due(&mut self, now: Duration) -> Vec<PendingTrigger> {
@@ -121,11 +287,27 @@ impl TriggerScheduler {
         due
     }
 
-    /// Drops every waiting entry for one app: a manual Start/Stop
-    /// of the app supersedes what its triggers were waiting to do,
-    /// and a deleted app has nothing left to run.
+    /// Drops every waiting entry for one app, event and rule
+    /// alike: a manual Start/Stop of the app supersedes what its
+    /// automation was waiting to do, and a deleted app has nothing
+    /// left to run. Rule states are kept: cancelling a wait does
+    /// not re-arm a rule whose condition still holds (a deleted
+    /// app's states are reconciled away at the next evaluation,
+    /// whose rule set no longer contains them).
     pub fn cancel_app(&mut self, entry_id: u64) {
         self.pending.retain(|p| p.entry_id != entry_id);
+        self.rule_pending.retain(|p| p.entry_id != entry_id);
+    }
+
+    /// Forgets the recorded condition truth of every rule of one
+    /// app, so the next evaluation treats each as a first
+    /// evaluation: the states at that moment become the baseline
+    /// and nothing fires from them. Used when the app's automation
+    /// settings are applied (SPEC 2.4): the applied values start
+    /// from the states at apply time, not from an edge the draft
+    /// edits straddled.
+    pub fn forget_app_rule_states(&mut self, entry_id: u64) {
+        self.rule_states.retain(|(id, _), _| *id != entry_id);
     }
 
     /// Time until the next deadline, for scheduling a repaint; None
@@ -134,6 +316,11 @@ impl TriggerScheduler {
         self.pending
             .iter()
             .map(|p| p.deadline.saturating_sub(now))
+            .chain(
+                self.rule_pending
+                    .iter()
+                    .map(|p| p.deadline.saturating_sub(now)),
+            )
             .min()
     }
 
@@ -311,6 +498,267 @@ mod tests {
         // Cancelling an app with nothing waiting is a no-op.
         scheduler.cancel_app(99);
         assert_eq!(scheduler.next_delay(at(0)), None);
+    }
+
+    fn rule(
+        id: &str,
+        hmd: Requirement,
+        steamvr: Requirement,
+        vrchat: Requirement,
+        action: TriggerAction,
+        delay_secs: u32,
+    ) -> ConditionRule {
+        ConditionRule {
+            id: id.to_string(),
+            hmd,
+            steamvr,
+            vrchat,
+            action,
+            delay_secs,
+        }
+    }
+
+    fn states(hmd: bool, steamvr: bool, vrchat: bool) -> SourceStates {
+        SourceStates {
+            hmd,
+            steamvr,
+            vrchat,
+        }
+    }
+
+    #[test]
+    fn condition_holds_is_an_and_of_the_set_requirements() {
+        // The owner's example: both Virtual Desktop (seen as the
+        // HMD source) and SteamVR down.
+        let both_down = rule(
+            "rule-1",
+            Requirement::MustBeInactive,
+            Requirement::MustBeInactive,
+            Requirement::Any,
+            TriggerAction::Stop,
+            0,
+        );
+        assert!(condition_holds(&both_down, states(false, false, true)));
+        assert!(condition_holds(&both_down, states(false, false, false)));
+        // One unmet requirement blocks the combination.
+        assert!(!condition_holds(&both_down, states(true, false, false)));
+        assert!(!condition_holds(&both_down, states(false, true, false)));
+
+        let vrchat_up = rule(
+            "rule-2",
+            Requirement::Any,
+            Requirement::Any,
+            Requirement::MustBeActive,
+            TriggerAction::Start,
+            0,
+        );
+        assert!(condition_holds(&vrchat_up, states(false, false, true)));
+        assert!(!condition_holds(&vrchat_up, states(true, true, false)));
+
+        // All-Any has no condition and never holds.
+        let unset = rule(
+            "rule-3",
+            Requirement::Any,
+            Requirement::Any,
+            Requirement::Any,
+            TriggerAction::Start,
+            0,
+        );
+        assert!(!condition_holds(&unset, states(true, true, true)));
+        assert!(!condition_holds(&unset, states(false, false, false)));
+    }
+
+    #[test]
+    fn rule_fires_once_on_the_edge_and_rearms_after_false() {
+        let mut scheduler = TriggerScheduler::new();
+        let r = rule(
+            "rule-1",
+            Requirement::MustBeInactive,
+            Requirement::MustBeInactive,
+            Requirement::Any,
+            TriggerAction::Stop,
+            0,
+        );
+        let rules = [(1_u64, &r)];
+        // Baseline: one source still up, the condition is false.
+        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(0));
+        assert!(outcome.due.is_empty());
+        // The edge: the last source goes down.
+        let outcome = scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(10));
+        assert_eq!(outcome.due.len(), 1);
+        assert_eq!(outcome.due[0].entry_id, 1);
+        assert_eq!(outcome.due[0].rule_id, "rule-1");
+        assert_eq!(outcome.due[0].action, TriggerAction::Stop);
+        // Staying true does not refire.
+        let outcome = scheduler.evaluate_conditions(rules, states(false, false, true), "Conditions", at(20));
+        assert!(outcome.due.is_empty());
+        // Going false re-arms; the next edge fires again.
+        let outcome = scheduler.evaluate_conditions(rules, states(false, true, false), "Conditions", at(30));
+        assert!(outcome.due.is_empty());
+        let outcome = scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(40));
+        assert_eq!(outcome.due.len(), 1);
+    }
+
+    #[test]
+    fn condition_true_at_first_evaluation_is_the_baseline() {
+        let mut scheduler = TriggerScheduler::new();
+        let r = rule(
+            "rule-1",
+            Requirement::MustBeActive,
+            Requirement::Any,
+            Requirement::Any,
+            TriggerAction::Start,
+            0,
+        );
+        let rules = [(1_u64, &r)];
+        // Already true when first seen (the app just launched):
+        // recorded, not fired.
+        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(0));
+        assert!(outcome.due.is_empty());
+        assert!(outcome.scheduled.is_empty());
+        // And it does not fire later while it simply stays true.
+        let outcome = scheduler.evaluate_conditions(rules, states(true, true, true), "Conditions", at(10));
+        assert!(outcome.due.is_empty());
+    }
+
+    #[test]
+    fn forgetting_rule_states_rebaselines_at_the_current_states() {
+        // The Apply path of SPEC 2.4: after the app's automation
+        // settings are applied, its rules start over — a condition
+        // that already holds at that moment is the new baseline,
+        // not an edge.
+        let mut scheduler = TriggerScheduler::new();
+        let r = rule(
+            "rule-1",
+            Requirement::MustBeActive,
+            Requirement::Any,
+            Requirement::Any,
+            TriggerAction::Start,
+            0,
+        );
+        let rules = [(1_u64, &r)];
+        scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(0));
+        scheduler.forget_app_rule_states(1);
+        // First evaluation after the forget, condition holding:
+        // baseline, no fire.
+        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(10));
+        assert!(outcome.due.is_empty());
+        // The next real edge fires as usual.
+        scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(20));
+        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(30));
+        assert_eq!(outcome.due.len(), 1);
+        // Forgetting another app's states changes nothing here.
+        scheduler.forget_app_rule_states(2);
+        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(40));
+        assert!(outcome.due.is_empty());
+    }
+
+    #[test]
+    fn rule_delay_waits_and_is_cancelled_when_the_condition_drops() {
+        let mut scheduler = TriggerScheduler::new();
+        let r = rule(
+            "rule-1",
+            Requirement::MustBeActive,
+            Requirement::Any,
+            Requirement::Any,
+            TriggerAction::Start,
+            30,
+        );
+        let rules = [(1_u64, &r)];
+        scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(0));
+        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(10));
+        assert!(outcome.due.is_empty());
+        assert_eq!(outcome.scheduled.len(), 1);
+        assert_eq!(outcome.scheduled[0].deadline, at(40));
+        assert_eq!(outcome.scheduled[0].delay_secs, 30);
+        assert_eq!(scheduler.next_delay(at(10)), Some(at(30)));
+
+        // The condition drops before the deadline: the wait is
+        // cancelled.
+        scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(20));
+        assert_eq!(scheduler.next_delay(at(20)), None);
+        assert!(scheduler.take_due_rules(at(40)).is_empty());
+
+        // A fresh edge schedules again and this time it comes due.
+        scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(50));
+        assert!(scheduler.take_due_rules(at(79)).is_empty());
+        let due = scheduler.take_due_rules(at(80));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].action, TriggerAction::Start);
+    }
+
+    #[test]
+    fn manual_cancel_drops_a_waiting_rule_action() {
+        let mut scheduler = TriggerScheduler::new();
+        let r = rule(
+            "rule-1",
+            Requirement::MustBeActive,
+            Requirement::Any,
+            Requirement::Any,
+            TriggerAction::Start,
+            60,
+        );
+        let rules = [(7_u64, &r)];
+        scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(0));
+        scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(0));
+        assert_eq!(scheduler.next_delay(at(0)), Some(at(60)));
+        scheduler.cancel_app(7);
+        assert_eq!(scheduler.next_delay(at(0)), None);
+        assert!(scheduler.take_due_rules(at(60)).is_empty());
+        // The condition still holds, so nothing refires; the rule
+        // needs a fresh edge.
+        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(70));
+        assert!(outcome.due.is_empty());
+        assert!(outcome.scheduled.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_rule_drops_its_waiting_action() {
+        let mut scheduler = TriggerScheduler::new();
+        let r = rule(
+            "rule-1",
+            Requirement::MustBeActive,
+            Requirement::Any,
+            Requirement::Any,
+            TriggerAction::Start,
+            60,
+        );
+        scheduler.evaluate_conditions([(1_u64, &r)], states(false, false, false), "Conditions", at(0));
+        scheduler.evaluate_conditions([(1_u64, &r)], states(true, false, false), "Conditions", at(0));
+        assert_eq!(scheduler.next_delay(at(0)), Some(at(60)));
+        // The next evaluation no longer contains the rule.
+        let no_rules: [(u64, &ConditionRule); 0] = [];
+        scheduler.evaluate_conditions(no_rules, states(true, false, false), "Conditions", at(10));
+        assert_eq!(scheduler.next_delay(at(10)), None);
+        assert!(scheduler.take_due_rules(at(60)).is_empty());
+    }
+
+    #[test]
+    fn event_and_rule_waits_are_independent() {
+        let mut scheduler = TriggerScheduler::new();
+        let r = rule(
+            "rule-1",
+            Requirement::MustBeActive,
+            Requirement::Any,
+            Requirement::Any,
+            TriggerAction::Start,
+            60,
+        );
+        let rules = [(1_u64, &r)];
+        scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(0));
+        scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(0));
+        // An HMD event transition for the same app does not touch
+        // the rule's wait, and the rule's evaluation does not touch
+        // the event's.
+        scheduler.on_transition(
+            TriggerSource::Hmd,
+            "HMD connect",
+            [(1, TriggerAction::Stop, 60)],
+            at(0),
+        );
+        scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(10));
+        assert_eq!(scheduler.take_due(at(60)).len(), 1);
+        assert_eq!(scheduler.take_due_rules(at(60)).len(), 1);
     }
 
     #[test]

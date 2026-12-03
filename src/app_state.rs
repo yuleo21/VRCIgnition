@@ -48,6 +48,53 @@ pub fn move_destination_to_folder(
     true
 }
 
+/// Moves a destination so it sits immediately before (or after)
+/// another destination, adopting the target's folder. This is what a
+/// grip drop on a row applies: reordering and a folder change in one
+/// gesture. Returns false when either id is unknown, the two are the
+/// same, or the entry already sits exactly where the drop would put
+/// it (same neighbor on the requested side, same folder).
+pub fn move_destination_next_to(
+    destinations: &mut Vec<DestinationEntry>,
+    folders: &[String],
+    dragged_id: u64,
+    target_id: u64,
+    before: bool,
+) -> bool {
+    if dragged_id == target_id {
+        return false;
+    }
+    let Some(from) = destinations.iter().position(|d| d.id == dragged_id) else {
+        return false;
+    };
+    let Some(target_idx) = destinations.iter().position(|d| d.id == target_id) else {
+        return false;
+    };
+    // Adopt the target's folder as displayed: a stored name that is
+    // not in the folder list counts as ungrouped.
+    let target_folder = effective_folder(folders, &destinations[target_idx].config)
+        .unwrap_or_default()
+        .to_string();
+    let already_there = destinations[from].config.folder == target_folder
+        && if before {
+            from + 1 == target_idx
+        } else {
+            from == target_idx + 1
+        };
+    if already_there {
+        return false;
+    }
+    let mut entry = destinations.remove(from);
+    entry.config.folder = target_folder;
+    let target_idx = destinations
+        .iter()
+        .position(|d| d.id == target_id)
+        .expect("target entry still present after removing another entry");
+    let insert_at = if before { target_idx } else { target_idx + 1 };
+    destinations.insert(insert_at, entry);
+    true
+}
+
 /// Swaps a destination with the neighbor `delta` positions away in the
 /// list. Returns false at the ends of the list or for an unknown id.
 pub fn move_destination(destinations: &mut [DestinationEntry], id: u64, delta: i32) -> bool {
@@ -251,6 +298,57 @@ mod tests {
     }
 
     #[test]
+    fn move_next_to_reorders_within_the_list() {
+        let folders: Vec<String> = Vec::new();
+        let mut entries: Vec<DestinationEntry> = (1..=4)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        let ids = |entries: &[DestinationEntry]| {
+            entries.iter().map(|d| d.id).collect::<Vec<u64>>()
+        };
+
+        // Drag 1 to just after 3: [2, 3, 1, 4].
+        assert!(move_destination_next_to(&mut entries, &folders, 1, 3, false));
+        assert_eq!(ids(&entries), vec![2, 3, 1, 4]);
+
+        // Drag 4 to just before 2: [4, 2, 3, 1].
+        assert!(move_destination_next_to(&mut entries, &folders, 4, 2, true));
+        assert_eq!(ids(&entries), vec![4, 2, 3, 1]);
+
+        // Already in place (4 immediately before 2, same folder): no-op.
+        assert!(!move_destination_next_to(&mut entries, &folders, 4, 2, true));
+        assert_eq!(ids(&entries), vec![4, 2, 3, 1]);
+
+        // Same id and unknown ids are no-ops.
+        assert!(!move_destination_next_to(&mut entries, &folders, 2, 2, true));
+        assert!(!move_destination_next_to(&mut entries, &folders, 99, 2, true));
+        assert!(!move_destination_next_to(&mut entries, &folders, 2, 99, false));
+        assert_eq!(ids(&entries), vec![4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn move_next_to_adopts_the_target_folder() {
+        let folders = vec!["Streaming".to_string()];
+        let mut cfg = DestinationConfig::default();
+        cfg.folder = "Streaming".to_string();
+        let mut entries = vec![
+            DestinationEntry::from_config(1, DestinationConfig::default()),
+            DestinationEntry::from_config(2, cfg),
+            DestinationEntry::from_config(3, DestinationConfig::default()),
+        ];
+
+        // Drag ungrouped 3 to just before foldered 2: it joins the folder.
+        assert!(move_destination_next_to(&mut entries, &folders, 3, 2, true));
+        assert_eq!(entries[1].id, 3);
+        assert_eq!(entries[1].config.folder, "Streaming");
+
+        // Drag foldered 2 to just after ungrouped 1: it leaves the folder.
+        assert!(move_destination_next_to(&mut entries, &folders, 2, 1, false));
+        assert_eq!(entries[1].id, 2);
+        assert_eq!(entries[1].config.folder, "");
+    }
+
+    #[test]
     fn move_destination_swaps_with_neighbor() {
         let mut entries: Vec<DestinationEntry> = (1..=3)
             .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
@@ -396,10 +494,13 @@ mod tests {
             format_missing_preset_ids(&missing, Some(("app-5", "Other"))),
             "app-2, app-9"
         );
-        // The snapshot's own id gains its name as a hint.
+        // The snapshot's own id gains its name as a hint. The
+        // expected text is in the default locale (English): the
+        // tests never init a language, so i18n resolves to the
+        // fallback.
         assert_eq!(
             format_missing_preset_ids(&missing, Some(("app-2", "Foo"))),
-            "app-2（削除したアプリ「Foo」）, app-9"
+            "app-2 (deleted app \"Foo\"), app-9"
         );
     }
 
@@ -412,7 +513,7 @@ mod tests {
         );
         assert_eq!(
             format_preset_app_id("app-2", Some(("app-2", "Foo"))),
-            "app-2（削除したアプリ「Foo」）"
+            "app-2 (deleted app \"Foo\")"
         );
     }
 

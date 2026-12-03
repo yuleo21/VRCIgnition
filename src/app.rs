@@ -7,12 +7,13 @@ use eframe::egui;
 
 use crate::app_state::{
     display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
-    index_after_removal,
-    missing_preset_app_ids, move_destination, move_destination_to_folder, prune_profile_app_id,
-    restore_deleted, selected_entry_ids, start_on_launch_ids,
+    index_after_removal, missing_preset_app_ids, move_destination, move_destination_next_to,
+    move_destination_to_folder, prune_profile_app_id, restore_deleted, selected_entry_ids,
+    start_on_launch_ids,
 };
 use crate::config::{
-    self, AppConfig, DestinationConfig, TriggerAction, VrchatArgs, VrchatProfile, VrchatSettings,
+    self, AppConfig, ConditionRule, DestinationConfig, Requirement, TriggerAction, VrchatArgs,
+    VrchatProfile, VrchatSettings,
 };
 use crate::i18n;
 use crate::launcher::Launcher;
@@ -21,7 +22,7 @@ use crate::platform;
 use crate::update::ReleaseInfo;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::tray::{TrayChannel, TrayIcon};
-use crate::triggers::{TriggerScheduler, TriggerSource};
+use crate::triggers::{SourceStates, TriggerScheduler, TriggerSource};
 use crate::vrchat;
 use crate::watcher::{HmdStatus, HmdWatcher};
 
@@ -144,19 +145,105 @@ pub(crate) struct DestinationEntry {
     pub(crate) config: DestinationConfig,
     port_text: String,
     working_dir_text: String,
+    // The Automation subsection's unapplied edits. The subsection
+    // edits this draft only; the config — and with it everything
+    // that fires, the header summary, and the saved file — keeps
+    // the last applied values until the draft is applied (SPEC
+    // 2.4). Memory only: quitting with unapplied edits drops them.
+    automation_draft: AutomationDraft,
     // Runtime state for bulk start/stop. Never saved to config.json.
     pub(crate) selected: bool,
+}
+
+/// One app's automation settings as edited in the Automation
+/// subsection: the six per-event actions with their delays, and
+/// the condition rules. A mirror of the matching DestinationConfig
+/// fields, kept apart so the subsection can edit a draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AutomationDraft {
+    on_hmd_connect: TriggerAction,
+    on_hmd_disconnect: TriggerAction,
+    on_steamvr_start: TriggerAction,
+    on_steamvr_stop: TriggerAction,
+    on_vrchat_start: TriggerAction,
+    on_vrchat_stop: TriggerAction,
+    on_hmd_connect_delay_secs: u32,
+    on_hmd_disconnect_delay_secs: u32,
+    on_steamvr_start_delay_secs: u32,
+    on_steamvr_stop_delay_secs: u32,
+    on_vrchat_start_delay_secs: u32,
+    on_vrchat_stop_delay_secs: u32,
+    conditions: Vec<ConditionRule>,
+}
+
+impl AutomationDraft {
+    pub(crate) fn from_config(config: &DestinationConfig) -> Self {
+        Self {
+            on_hmd_connect: config.on_hmd_connect,
+            on_hmd_disconnect: config.on_hmd_disconnect,
+            on_steamvr_start: config.on_steamvr_start,
+            on_steamvr_stop: config.on_steamvr_stop,
+            on_vrchat_start: config.on_vrchat_start,
+            on_vrchat_stop: config.on_vrchat_stop,
+            on_hmd_connect_delay_secs: config.on_hmd_connect_delay_secs,
+            on_hmd_disconnect_delay_secs: config.on_hmd_disconnect_delay_secs,
+            on_steamvr_start_delay_secs: config.on_steamvr_start_delay_secs,
+            on_steamvr_stop_delay_secs: config.on_steamvr_stop_delay_secs,
+            on_vrchat_start_delay_secs: config.on_vrchat_start_delay_secs,
+            on_vrchat_stop_delay_secs: config.on_vrchat_stop_delay_secs,
+            conditions: config.conditions.clone(),
+        }
+    }
+
+    /// Writes the draft into the config, replacing the applied
+    /// automation settings.
+    pub(crate) fn apply_to(&self, config: &mut DestinationConfig) {
+        config.on_hmd_connect = self.on_hmd_connect;
+        config.on_hmd_disconnect = self.on_hmd_disconnect;
+        config.on_steamvr_start = self.on_steamvr_start;
+        config.on_steamvr_stop = self.on_steamvr_stop;
+        config.on_vrchat_start = self.on_vrchat_start;
+        config.on_vrchat_stop = self.on_vrchat_stop;
+        config.on_hmd_connect_delay_secs = self.on_hmd_connect_delay_secs;
+        config.on_hmd_disconnect_delay_secs = self.on_hmd_disconnect_delay_secs;
+        config.on_steamvr_start_delay_secs = self.on_steamvr_start_delay_secs;
+        config.on_steamvr_stop_delay_secs = self.on_steamvr_stop_delay_secs;
+        config.on_vrchat_start_delay_secs = self.on_vrchat_start_delay_secs;
+        config.on_vrchat_stop_delay_secs = self.on_vrchat_stop_delay_secs;
+        config.conditions = self.conditions.clone();
+    }
+
+    /// Whether the draft holds anything the config does not:
+    /// the subsection's Apply/Discard buttons and its header
+    /// marker key off this.
+    pub(crate) fn differs_from(&self, config: &DestinationConfig) -> bool {
+        self.on_hmd_connect != config.on_hmd_connect
+            || self.on_hmd_disconnect != config.on_hmd_disconnect
+            || self.on_steamvr_start != config.on_steamvr_start
+            || self.on_steamvr_stop != config.on_steamvr_stop
+            || self.on_vrchat_start != config.on_vrchat_start
+            || self.on_vrchat_stop != config.on_vrchat_stop
+            || self.on_hmd_connect_delay_secs != config.on_hmd_connect_delay_secs
+            || self.on_hmd_disconnect_delay_secs != config.on_hmd_disconnect_delay_secs
+            || self.on_steamvr_start_delay_secs != config.on_steamvr_start_delay_secs
+            || self.on_steamvr_stop_delay_secs != config.on_steamvr_stop_delay_secs
+            || self.on_vrchat_start_delay_secs != config.on_vrchat_start_delay_secs
+            || self.on_vrchat_stop_delay_secs != config.on_vrchat_stop_delay_secs
+            || self.conditions != config.conditions
+    }
 }
 
 impl DestinationEntry {
     pub(crate) fn from_config(id: u64, config: DestinationConfig) -> Self {
         let port_text = config.port.to_string();
         let working_dir_text = config.working_dir.clone().unwrap_or_default();
+        let automation_draft = AutomationDraft::from_config(&config);
         Self {
             id,
             config,
             port_text,
             working_dir_text,
+            automation_draft,
             selected: false,
         }
     }
@@ -184,7 +271,6 @@ pub struct OscRelayApp {
     last_hmd_connected: bool,
     last_steamvr_running: bool,
     logger: Logger,
-    last_row_rects: Vec<(u64, egui::Rect)>,
     auto_oscquery_fallback: bool,
     advertised_address_override: String,
     // The advertised address resolved from the override, cached.
@@ -281,9 +367,10 @@ pub struct OscRelayApp {
     renaming_profile: Option<usize>,
     profile_rename_buffer: String,
     // Self-update (SPEC 2.11): runtime state plus the two values
-    // persisted in the config. ui_language is the language the
-    // installer chose (SPEC 2.12); it is resolved at startup and
-    // kept so the config snapshot writes it back.
+    // persisted in the config. ui_language is the language
+    // setting ("auto" / "en" / "ja", empty = unset; SPEC 2.12);
+    // it is kept as stored so the config snapshot writes it back,
+    // while the resolved active language lives in i18n.
     update_state: UpdateState,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
     update_status: Option<String>,
@@ -392,18 +479,30 @@ impl OscRelayApp {
             !trimmed.is_empty() && !Path::new(trimmed).is_file()
         };
 
-        // The UI language: the saved value wins; while it is
-        // unset, the installer's recorded choice applies, and
-        // after that the default (Japanese, the only locale that
-        // ships). Only Japanese exists for now, so an "en" choice
-        // is stored but still yields the Japanese UI (SPEC 2.12).
-        let mut ui_language = loaded.config.ui_language.clone();
-        let language_filled = ui_language.is_empty();
-        if language_filled {
-            ui_language = platform::installer_language()
-                .unwrap_or_else(|| i18n::DEFAULT_LANGUAGE.to_string());
-        }
-        i18n::init(&ui_language);
+        // The UI language (SPEC 2.12): an explicit "en" / "ja"
+        // setting wins; with no setting stored at all, the
+        // installer's recorded choice seeds the first run;
+        // otherwise the choice is Auto and follows the system.
+        // The stored value is kept as the setting and written
+        // back unchanged — only the Settings selector changes
+        // it — so the installer record is read only while no
+        // setting exists.
+        let ui_language = loaded.config.ui_language.clone();
+        let config_value = if ui_language.is_empty() {
+            None
+        } else {
+            Some(ui_language.as_str())
+        };
+        let installer_value = if config_value.is_none() {
+            platform::installer_language()
+        } else {
+            None
+        };
+        i18n::init(i18n::resolve_language(
+            config_value,
+            installer_value.as_deref(),
+            platform::os_is_japanese(),
+        ));
         // Fonts go in after the logger and the locale exist, so
         // a skipped (unparsable) candidate can be logged in the
         // user's language; nothing has painted yet at this point
@@ -470,7 +569,6 @@ impl OscRelayApp {
             last_hmd_connected: false,
             last_steamvr_running: false,
             logger,
-            last_row_rects: Vec::new(),
             auto_oscquery_fallback,
             advertised_address_override,
             cached_advertised_ip,
@@ -518,7 +616,7 @@ impl OscRelayApp {
             balloon_shown_for: None,
         };
 
-        if ids_assigned > 0 || defaults_normalized || language_filled {
+        if ids_assigned > 0 || defaults_normalized {
             app.mark_config_dirty();
         }
 
@@ -544,6 +642,15 @@ impl OscRelayApp {
                 app.logger.push(i18n::t("log.app.tray_icon_failed"));
             }
         }
+        // Setup asks a running install to exit through a named
+        // event (see instance.rs); the watcher runs in every
+        // configuration, tray or no tray, so the request reaches
+        // the same exit path the tray menu uses.
+        crate::instance::spawn_exit_request_watcher(
+            Arc::clone(&app.tray_channel),
+            cc.egui_ctx.clone(),
+            app.logger.clone(),
+        );
         app
     }
 
@@ -1298,7 +1405,14 @@ impl OscRelayApp {
                 self.mark_config_dirty();
             }
             PendingProfileAction::Select(idx) => {
-                self.select_profile(Some(idx));
+                // The name is a toggle: pressing the selected
+                // preset's name again deselects it and closes its
+                // editor; pressing another name switches to it.
+                if self.selected_profile == Some(idx) {
+                    self.select_profile(None);
+                } else {
+                    self.select_profile(Some(idx));
+                }
             }
             PendingProfileAction::Launch(idx) => {
                 self.launch_profile(idx);
@@ -1394,19 +1508,8 @@ impl OscRelayApp {
             .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
     }
 
-    fn handle_dropped_files(
-        &mut self,
-        dropped_files: Vec<egui::DroppedFile>,
-        pointer_pos: Option<egui::Pos2>,
-        row_rects: &[(u64, egui::Rect)],
-    ) {
+    fn handle_dropped_files(&mut self, dropped_files: Vec<egui::DroppedFile>) {
         let mut changed = false;
-        let target_id = pointer_pos.and_then(|pos| {
-            row_rects
-                .iter()
-                .find(|(_, rect)| rect.contains(pos))
-                .map(|(id, _)| *id)
-        });
 
         for file in dropped_files {
             let Some(path) = file.path else {
@@ -1414,18 +1517,6 @@ impl OscRelayApp {
             };
             let path_str = path.to_string_lossy().to_string();
             let stem = app_name_from_path(&path);
-
-            if let Some(id) = target_id {
-                if let Some(entry) = self.destinations.iter_mut().find(|d| d.id == id) {
-                    retarget_entry_file(entry, &path);
-                    self.logger.push(i18n::tf(
-                        "log.app.registered_file",
-                        &[("name", &entry.config.name), ("path", &path_str)],
-                    ));
-                    changed = true;
-                    continue;
-                }
-            }
 
             let cfg = destination_from_file(&path, self.next_available_port());
             let id = self.alloc_id();
@@ -1448,7 +1539,6 @@ impl OscRelayApp {
         &mut self,
         ui: &mut egui::Ui,
         idxs: &[usize],
-        hovered_row_id: Option<u64>,
         config_dirty: &mut bool,
         start_idx: &mut Option<usize>,
         stop_idx: &mut Option<usize>,
@@ -1456,27 +1546,34 @@ impl OscRelayApp {
         move_up_idx: &mut Option<usize>,
         move_down_idx: &mut Option<usize>,
         test_idx: &mut Option<usize>,
-        current_row_rects: &mut Vec<(u64, egui::Rect)>,
+        row_rects: &mut Vec<(u64, egui::Rect)>,
     ) {
         for &idx in idxs {
             let entry_id = self.destinations[idx].id;
             let is_proc_running = self.launcher.is_running(entry_id);
-            let is_drop_hovered = hovered_row_id == Some(entry_id);
             // Reorder acts on the whole list, not the visible section.
             let can_move_up = idx > 0;
             let can_move_down = idx + 1 < self.destinations.len();
             let entry = &mut self.destinations[idx];
-            let (actions, rect) = show_destination(
+            let actions = show_destination(
                 ui,
                 entry,
                 &self.folders,
                 is_proc_running,
-                is_drop_hovered,
                 can_move_up,
                 can_move_down,
             );
+            row_rects.push((entry_id, actions.rect));
             if actions.changed {
                 *config_dirty = true;
+            }
+            if actions.automation_applied {
+                // Applying replaced the app's automation settings:
+                // waiting actions built from the old values are
+                // dropped, and its condition rules re-baseline on
+                // the states at apply time (SPEC 2.4).
+                self.trigger_scheduler.cancel_app(entry_id);
+                self.trigger_scheduler.forget_app_rule_states(entry_id);
             }
             if actions.start {
                 *start_idx = Some(idx);
@@ -1496,7 +1593,6 @@ impl OscRelayApp {
             if actions.test_packet {
                 *test_idx = Some(idx);
             }
-            current_row_rects.push((entry_id, rect));
             ui.add_space(4.0);
         }
     }
@@ -1603,6 +1699,52 @@ impl OscRelayApp {
         }
     }
 
+    /// Evaluates every app's condition rules against the current
+    /// source states (SPEC 2.4). Runs on every frame: the scheduler
+    /// owns the edge detection, so a rule fires on the frame its
+    /// combination starts holding, and the full rule set is passed
+    /// each time so deleted rules and apps reconcile. Scheduled
+    /// rules are logged like scheduled event actions, under the
+    /// Conditions label.
+    fn evaluate_condition_rules(&mut self, status: HmdStatus) {
+        let states = SourceStates {
+            hmd: status.hmd_connected,
+            steamvr: status.steamvr_running,
+            vrchat: status.vrchat_running,
+        };
+        let context = i18n::t("row.conditions").to_string();
+        let rules: Vec<(u64, &ConditionRule)> = self
+            .destinations
+            .iter()
+            .flat_map(|d| d.config.conditions.iter().map(move |r| (d.id, r)))
+            .collect();
+        // An empty set is fine to pass: it reconciles the state of
+        // rules and apps that were deleted since the last frame.
+        let outcome = self.trigger_scheduler.evaluate_conditions(
+            rules,
+            states,
+            &context,
+            self.trigger_now(),
+        );
+        for item in &outcome.scheduled {
+            if let Some(entry) = self.destinations.iter().find(|d| d.id == item.entry_id) {
+                let seconds = item.delay_secs.to_string();
+                self.logger.push(i18n::tf(
+                    "log.app.trigger_delayed",
+                    &[
+                        ("name", &entry.config.name),
+                        ("context", &context),
+                        ("action", item.action.label()),
+                        ("seconds", &seconds),
+                    ],
+                ));
+            }
+        }
+        for item in outcome.due {
+            self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
+        }
+    }
+
     /// The scheduler's clock: time since this app started, passed
     /// into the pure scheduling functions.
     fn trigger_now(&self) -> Duration {
@@ -1618,6 +1760,9 @@ impl OscRelayApp {
     fn fire_due_triggers(&mut self, ctx: &egui::Context) {
         let now = self.trigger_now();
         for item in self.trigger_scheduler.take_due(now) {
+            self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
+        }
+        for item in self.trigger_scheduler.take_due_rules(now) {
             self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
         }
         if let Some(delay) = self.trigger_scheduler.next_delay(now) {
@@ -1743,6 +1888,48 @@ impl OscRelayApp {
                     .on_hover_text(i18n::t("settings.auto_start_relay_hover"))
                     .changed()
                 {
+                    self.mark_config_dirty();
+                }
+            });
+
+            // The UI language (SPEC 2.12): Auto follows the
+            // system, the other two fix the language. The change
+            // applies immediately and is persisted as the
+            // setting itself ("auto" / "en" / "ja"). The two
+            // fixed options are language names in their own
+            // script, not localized text, so the selector stays
+            // readable in either UI language.
+            ui.horizontal(|ui| {
+                ui.label(i18n::t("settings.language"));
+                let current = match self.ui_language.as_str() {
+                    "en" => "en",
+                    "ja" => "ja",
+                    _ => "auto",
+                };
+                let mut selected = current;
+                egui::ComboBox::from_id_salt("ui_language_selector")
+                    .selected_text(match current {
+                        "en" => "English",
+                        "ja" => "日本語",
+                        _ => i18n::t("settings.language_auto"),
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut selected,
+                            "auto",
+                            i18n::t("settings.language_auto"),
+                        );
+                        ui.selectable_value(&mut selected, "en", "English");
+                        ui.selectable_value(&mut selected, "ja", "日本語");
+                    });
+                if selected != current {
+                    self.ui_language = selected.to_string();
+                    let resolved = i18n::resolve_language(
+                        Some(selected),
+                        None,
+                        platform::os_is_japanese(),
+                    );
+                    i18n::set_language(resolved);
                     self.mark_config_dirty();
                 }
             });
@@ -2491,6 +2678,8 @@ impl eframe::App for OscRelayApp {
         );
         self.last_vrchat_running = hmd_status.vrchat_running;
 
+        self.evaluate_condition_rules(hmd_status);
+
         self.fire_due_triggers(ctx);
 
         // One hint per relay run when nothing arrives for a while:
@@ -2538,17 +2727,6 @@ impl eframe::App for OscRelayApp {
                 .or_else(|| i.pointer.hover_pos())
                 .or_else(|| i.pointer.latest_pos())
         });
-        let hovered_row_id = if is_hovering_files {
-            pointer_pos.and_then(|pos| {
-                self.last_row_rects
-                    .iter()
-                    .find(|(_, rect)| rect.contains(pos))
-                    .map(|(id, _)| *id)
-            })
-        } else {
-            None
-        };
-
         self.show_top_panel(ctx, hmd_status);
 
         self.show_log_panel(ctx);
@@ -2567,14 +2745,27 @@ impl eframe::App for OscRelayApp {
         let mut undo_delete = false;
         let mut folder_actions: Vec<PendingFolderAction> = Vec::new();
         let mut pending_drop: Option<(u64, Option<String>)> = None;
+        let mut pending_reorder: Option<(u64, u64, bool)> = None;
+        let mut row_rects: Vec<(u64, egui::Rect)> = Vec::new();
         let mut start_selected = false;
         let mut stop_selected = false;
         let mut select_all = false;
         let mut clear_selection = false;
         let mut cancel_rename = false;
-        let mut current_row_rects = Vec::with_capacity(self.destinations.len());
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            // Solid scroll bars in this panel: egui's default
+            // floating bar reserves no width and is hit-tested
+            // over the content's right edge — exactly where the
+            // app rows anchor their grip handle — so presses on
+            // the grip went to the bar and the row drag never
+            // started. A solid bar takes its own lane, reserved
+            // only while the bar is shown (the reservation
+            // animates with its visibility), and the content,
+            // grip included, always ends left of it. The style
+            // is set on this panel's Ui only; the other panels
+            // keep the default.
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
             // One scroll area for the whole central panel: the VRChat
             // section, the list headers, and the app list scroll together,
             // so at short window heights the list is not squeezed to
@@ -2610,7 +2801,7 @@ impl eframe::App for OscRelayApp {
                     if is_hovering_files {
                         ui.colored_label(
                             egui::Color32::from_rgb(90, 170, 255),
-                            i18n::t("apps.drop_hint_row"),
+                            i18n::t("apps.drop_hint"),
                         );
                     } else {
                         ui.label(egui::RichText::new(i18n::t("apps.drop_hint")).weak());
@@ -2754,7 +2945,6 @@ impl eframe::App for OscRelayApp {
                                             self.show_destination_entries(
                                                 ui,
                                                 idxs,
-                                                hovered_row_id,
                                                 &mut config_dirty,
                                                 &mut start_idx,
                                                 &mut stop_idx,
@@ -2762,7 +2952,7 @@ impl eframe::App for OscRelayApp {
                                                 &mut move_up_idx,
                                                 &mut move_down_idx,
                                                 &mut test_idx,
-                                                &mut current_row_rects,
+                                                &mut row_rects,
                                             );
                                         });
                                     let mut rect = section.header_response.rect;
@@ -2780,7 +2970,6 @@ impl eframe::App for OscRelayApp {
                                         self.show_destination_entries(
                                             ui,
                                             idxs,
-                                            hovered_row_id,
                                             &mut config_dirty,
                                             &mut start_idx,
                                             &mut stop_idx,
@@ -2788,7 +2977,7 @@ impl eframe::App for OscRelayApp {
                                             &mut move_up_idx,
                                             &mut move_down_idx,
                                             &mut test_idx,
-                                            &mut current_row_rects,
+                                            &mut row_rects,
                                         );
                                     } else {
                                         let section =
@@ -2799,7 +2988,6 @@ impl eframe::App for OscRelayApp {
                                                 self.show_destination_entries(
                                                     ui,
                                                     idxs,
-                                                    hovered_row_id,
                                                     &mut config_dirty,
                                                     &mut start_idx,
                                                     &mut stop_idx,
@@ -2807,7 +2995,7 @@ impl eframe::App for OscRelayApp {
                                                     &mut move_up_idx,
                                                     &mut move_down_idx,
                                                     &mut test_idx,
-                                                    &mut current_row_rects,
+                                                    &mut row_rects,
                                                 );
                                             });
                                         let mut rect = section.header_response.rect;
@@ -2824,11 +3012,162 @@ impl eframe::App for OscRelayApp {
                             }
                             ui.add_space(4.0);
                         }
+
+                        // Grip drag follow-up, run once every row is
+                        // placed: a floating tile of the dragged row
+                        // follows the pointer so the drag is visible,
+                        // the row under the pointer is marked with an
+                        // insertion line, and releasing over a row
+                        // reorders (and re-folders) the dragged app
+                        // next to it. A row drop wins over the section
+                        // drop collected above; a release over section
+                        // space outside any row keeps the section
+                        // behavior (move to that folder). The tile is
+                        // painted on a foreground layer and never
+                        // interacts, so the drop detection below is
+                        // unaffected by it.
+                        let tile_anchor_id = egui::Id::new("drag_tile_anchor");
+                        if egui::DragAndDrop::payload::<u64>(ctx).is_none() {
+                            ctx.data_mut(|d| {
+                                d.remove_temp::<(u64, egui::Vec2, f32)>(tile_anchor_id)
+                            });
+                        }
+                        if let Some(payload) = egui::DragAndDrop::payload::<u64>(ctx) {
+                            let dragged_id = *payload;
+                            if let Some(pos) = pointer_pos {
+                                let painter = ui.painter();
+                                let source_rect = row_rects
+                                    .iter()
+                                    .find(|(id, _)| *id == dragged_id)
+                                    .map(|(_, rect)| *rect);
+                                if let Some(entry) =
+                                    self.destinations.iter().find(|d| d.id == dragged_id)
+                                {
+                                    // The grab offset — where inside
+                                    // the source row the pointer took
+                                    // hold — is captured on the first
+                                    // drag frame and kept in temp data,
+                                    // so the tile stays on the pointer
+                                    // at that same spot for the whole
+                                    // drag, grip included.
+                                    let stored = ctx.data_mut(|d| {
+                                        d.get_temp::<(u64, egui::Vec2, f32)>(tile_anchor_id)
+                                    });
+                                    let (grab_offset, tile_width) = match (stored, source_rect)
+                                    {
+                                        (Some((id, offset, width)), rect)
+                                            if id == dragged_id =>
+                                        {
+                                            (offset, rect.map_or(width, |r| r.width()))
+                                        }
+                                        (_, Some(rect)) => {
+                                            let offset = pos - rect.min;
+                                            let width = rect.width();
+                                            ctx.data_mut(|d| {
+                                                d.insert_temp(
+                                                    tile_anchor_id,
+                                                    (dragged_id, offset, width),
+                                                );
+                                            });
+                                            (offset, width)
+                                        }
+                                        _ => (egui::vec2(14.0, 12.0), 240.0),
+                                    };
+                                    let drag_style = ui.style();
+                                    let visuals = &drag_style.visuals;
+                                    let fade = |c: egui::Color32| {
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            c.r(),
+                                            c.g(),
+                                            c.b(),
+                                            (c.a() as f32 * 0.88) as u8,
+                                        )
+                                    };
+                                    let font = egui::FontId::proportional(14.0);
+                                    // Frame::group's inner margin,
+                                    // matching the row's own box.
+                                    let margin = 6.0;
+                                    let text_width = (tile_width - 2.0 * margin).max(0.0);
+                                    let tile_painter =
+                                        ctx.layer_painter(egui::LayerId::new(
+                                            egui::Order::Foreground,
+                                            egui::Id::new("drag_tile"),
+                                        ));
+                                    let name_galley = tile_painter.layout(
+                                        entry.config.name.clone(),
+                                        font.clone(),
+                                        fade(visuals.text_color()),
+                                        text_width,
+                                    );
+                                    let path_galley = tile_painter.layout(
+                                        entry.config.exe_path.clone(),
+                                        font,
+                                        fade(visuals.weak_text_color()),
+                                        text_width,
+                                    );
+                                    let name_height = name_galley.size().y;
+                                    let tile_height = margin
+                                        + name_height
+                                        + 2.0
+                                        + path_galley.size().y
+                                        + margin;
+                                    let tile = egui::Rect::from_min_size(
+                                        pos - grab_offset,
+                                        egui::vec2(tile_width, tile_height),
+                                    );
+                                    let group_stroke =
+                                        visuals.widgets.noninteractive.bg_stroke;
+                                    tile_painter.rect(
+                                        tile,
+                                        visuals.widgets.noninteractive.rounding,
+                                        fade(visuals.widgets.noninteractive.weak_bg_fill),
+                                        egui::Stroke::new(
+                                            group_stroke.width,
+                                            fade(group_stroke.color),
+                                        ),
+                                    );
+                                    let text_painter = tile_painter.with_clip_rect(tile);
+                                    let text_min = tile.min + egui::vec2(margin, margin);
+                                    text_painter.galley(
+                                        text_min,
+                                        name_galley,
+                                        fade(visuals.text_color()),
+                                    );
+                                    text_painter.galley(
+                                        text_min + egui::vec2(0.0, name_height + 2.0),
+                                        path_galley,
+                                        fade(visuals.weak_text_color()),
+                                    );
+                                }
+                                let row_target = row_rects
+                                    .iter()
+                                    .find(|(_, rect)| rect.contains(pos))
+                                    .map(|(id, rect)| (*id, *rect));
+                                if let Some((target_id, rect)) = row_target {
+                                    if target_id != dragged_id {
+                                        let before = pos.y < rect.center().y;
+                                        let line_y = if before { rect.top() } else { rect.bottom() };
+                                        painter.hline(
+                                            rect.x_range(),
+                                            line_y,
+                                            egui::Stroke::new(
+                                                2.0_f32,
+                                                egui::Color32::from_rgb(90, 170, 255),
+                                            ),
+                                        );
+                                        if ctx.input(|i| i.pointer.any_released()) {
+                                            pending_reorder =
+                                                Some((dragged_id, target_id, before));
+                                            pending_drop = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                 });
             });
         });
 
-        self.last_row_rects = current_row_rects;
 
         for action in profile_actions {
             self.apply_profile_action(action);
@@ -3028,6 +3367,19 @@ impl eframe::App for OscRelayApp {
             }
         }
 
+        if let Some((dragged_id, target_id, before)) = pending_reorder {
+            let folders_snapshot = self.folders.clone();
+            if move_destination_next_to(
+                &mut self.destinations,
+                &folders_snapshot,
+                dragged_id,
+                target_id,
+                before,
+            ) {
+                config_dirty = true;
+            }
+        }
+
         if config_dirty {
             self.sync_relay_targets();
             self.mark_config_dirty();
@@ -3035,8 +3387,7 @@ impl eframe::App for OscRelayApp {
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
-            let rects = self.last_row_rects.clone();
-            self.handle_dropped_files(dropped, pointer_pos, &rects);
+            self.handle_dropped_files(dropped);
         }
 
         // If a change during this frame set the save deadline, make sure
@@ -3403,7 +3754,6 @@ fn fullscreen_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<bool>) -> 
     changed
 }
 
-#[derive(Default)]
 struct DestinationUiActions {
     changed: bool,
     start: bool,
@@ -3412,31 +3762,60 @@ struct DestinationUiActions {
     move_up: bool,
     move_down: bool,
     test_packet: bool,
+    /// The Automation draft was applied this frame: the caller
+    /// drops the app's waiting trigger actions and re-baselines
+    /// its condition rules (SPEC 2.4).
+    automation_applied: bool,
+    /// The row's outer frame rect, collected by the caller during a
+    /// grip drag to find the row under the pointer.
+    rect: egui::Rect,
+}
+
+impl Default for DestinationUiActions {
+    fn default() -> Self {
+        Self {
+            changed: false,
+            start: false,
+            stop: false,
+            remove: false,
+            move_up: false,
+            move_down: false,
+            test_packet: false,
+            automation_applied: false,
+            rect: egui::Rect::NOTHING,
+        }
+    }
 }
 
 /// Renders one destination row. Changes and button presses are reported
 /// through the returned actions so the caller can act after the UI pass.
 #[allow(clippy::too_many_arguments)]
+/// Width given to the flexible text field of an app row. The row's
+/// fixed controls are placed before the field — the head in the
+/// normal direction, the tail anchored to the right edge by a
+/// right-to-left layout — so when the field is placed, `available`
+/// is the row width minus the head, the tail and the gaps between
+/// them: the placer has already subtracted all three. The field
+/// takes that width, clamped to `min`, so it grows one-for-one with
+/// the window while the fixed controls keep their sizes and gaps at
+/// any window width, and nothing can be pushed into anything else.
+fn flexible_field_width(available: f32, min: f32) -> f32 {
+    available.max(min)
+}
+
 fn show_destination(
     ui: &mut egui::Ui,
     entry: &mut DestinationEntry,
     folders: &[String],
     is_proc_running: bool,
-    is_drop_hovered: bool,
     can_move_up: bool,
     can_move_down: bool,
-) -> (DestinationUiActions, egui::Rect) {
+) -> DestinationUiActions {
     let mut actions = DestinationUiActions::default();
 
-    let mut frame = egui::Frame::group(ui.style());
-    if is_drop_hovered {
-        frame = frame.stroke(egui::Stroke::new(
-            2.0_f32,
-            egui::Color32::from_rgb(90, 170, 255),
-        ));
-    }
+    let frame = egui::Frame::group(ui.style());
 
-    let resp = frame.show(ui, |ui| {
+    let inner = frame.show(ui, |ui| {
         // Fill the available width so the box grows and shrinks with the
         // window instead of staying at its content width.
         ui.set_width(ui.available_width());
@@ -3446,100 +3825,19 @@ fn show_destination(
                 .on_hover_text(i18n::t("row.select_hover"));
 
             ui.label(i18n::t("row.name"));
-            // The name field takes the space left over by the fixed-size
-            // controls that follow it on this row.
-            let tail_reserve = if use_osc { 710.0 } else { 532.0 };
-            let name_width = (ui.available_width() - tail_reserve).max(120.0);
-            if ui
-                .add(egui::TextEdit::singleline(&mut entry.config.name).desired_width(name_width))
-                .changed()
-            {
-                actions.changed = true;
-            }
 
-            if ui
-                .checkbox(&mut entry.config.use_osc, i18n::t("row.use_osc"))
-                .on_hover_text(i18n::t("row.use_osc_hover"))
-                .changed()
-            {
-                actions.changed = true;
-            }
-
-            if use_osc {
-                if ui
-                    .checkbox(&mut entry.config.enabled, i18n::t("row.relay"))
-                    .on_hover_text(i18n::t("row.relay_hover"))
-                    .changed()
-                {
-                    actions.changed = true;
-                }
-            }
-
-            ui.add_enabled_ui(use_osc, |ui| {
-                ui.label(i18n::t("row.host"));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut entry.config.host)
-                            .desired_width(110.0),
-                    )
-                    .changed()
-                {
-                    actions.changed = true;
-                }
-            });
-
-            ui.label(i18n::t("row.port"));
-            let port_resp = ui.add_enabled(
-                use_osc,
-                egui::TextEdit::singleline(&mut entry.port_text).desired_width(56.0),
-            );
-            let port_resp = port_resp.on_hover_text(i18n::t("row.port_hover"));
-            if port_resp.changed() {
-                if let Ok(p) = entry.port_text.trim().parse::<u16>() {
-                    if p > 0 {
-                        entry.config.port = p;
-                        actions.changed = true;
-                    }
-                }
-            }
-            if port_resp.lost_focus() {
-                entry.port_text = entry.config.port.to_string();
-            }
-
-            if use_osc {
-                if ui
-                    .button(i18n::t("row.test_packet"))
-                    .on_hover_text(i18n::t("row.test_packet_hover"))
-                    .clicked()
-                {
-                    actions.test_packet = true;
-                }
-            }
-
-            ui.separator();
-
-            if is_proc_running {
-                ui.colored_label(
-                    egui::Color32::from_rgb(80, 200, 120),
-                    i18n::t("common.running"),
-                );
-                if ui.button(i18n::t("common.stop")).clicked() {
-                    actions.stop = true;
-                }
-            } else {
-                ui.colored_label(egui::Color32::GRAY, i18n::t("common.stopped"));
-                if ui.button(i18n::t("common.start")).clicked() {
-                    actions.start = true;
-                }
-            }
-
-            if ui.button(i18n::t("row.remove")).clicked() {
-                actions.remove = true;
-            }
-
-            // Grip handle at the right end of the row. Only this area
-            // starts a drag; the payload is the destination id.
+            // The rest of the row runs right-to-left: the fixed-size
+            // controls anchor to the right edge at their natural
+            // sizes, and the name field, added last, takes exactly
+            // the width that remains. No width is computed by
+            // subtracting an estimated tail width, so widening the
+            // window grows only the field, and the controls can
+            // never be pushed into each other. Widgets are added in
+            // reverse visual order; for a label-and-field pair the
+            // field goes first so the label lands on its left.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Grip handle at the right end of the row. Only this
+                // area starts a drag; the payload is the destination id.
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(14.0, 20.0), egui::Sense::drag());
                 response.dnd_set_drag_payload(entry.id);
@@ -3557,69 +3855,205 @@ fn show_destination(
                         painter.circle_filled(center, 1.6, color);
                     }
                 }
+
+                if ui.button(i18n::t("row.remove")).clicked() {
+                    actions.remove = true;
+                }
+
+                if is_proc_running {
+                    if ui.button(i18n::t("common.stop")).clicked() {
+                        actions.stop = true;
+                    }
+                    ui.colored_label(
+                        egui::Color32::from_rgb(80, 200, 120),
+                        i18n::t("common.running"),
+                    );
+                } else {
+                    if ui.button(i18n::t("common.start")).clicked() {
+                        actions.start = true;
+                    }
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.stopped"));
+                }
+
+                ui.separator();
+
+                if use_osc {
+                    if ui
+                        .button(i18n::t("row.test_packet"))
+                        .on_hover_text(i18n::t("row.test_packet_hover"))
+                        .clicked()
+                    {
+                        actions.test_packet = true;
+                    }
+                }
+
+                let port_resp = ui.add_enabled(
+                    use_osc,
+                    egui::TextEdit::singleline(&mut entry.port_text).desired_width(56.0),
+                );
+                let port_resp = port_resp.on_hover_text(i18n::t("row.port_hover"));
+                if port_resp.changed() {
+                    if let Ok(p) = entry.port_text.trim().parse::<u16>() {
+                        if p > 0 {
+                            entry.config.port = p;
+                            actions.changed = true;
+                        }
+                    }
+                }
+                if port_resp.lost_focus() {
+                    entry.port_text = entry.config.port.to_string();
+                }
+                ui.label(i18n::t("row.port"));
+
+                ui.add_enabled_ui(use_osc, |ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut entry.config.host)
+                                .desired_width(110.0),
+                        )
+                        .changed()
+                    {
+                        actions.changed = true;
+                    }
+                    ui.label(i18n::t("row.host"));
+                });
+
+                if use_osc {
+                    if ui
+                        .checkbox(&mut entry.config.enabled, i18n::t("row.relay"))
+                        .on_hover_text(i18n::t("row.relay_hover"))
+                        .changed()
+                    {
+                        actions.changed = true;
+                    }
+                }
+
+                if ui
+                    .checkbox(&mut entry.config.use_osc, i18n::t("row.use_osc"))
+                    .on_hover_text(i18n::t("row.use_osc_hover"))
+                    .changed()
+                {
+                    actions.changed = true;
+                }
+
+                // The name field takes the space left over by the
+                // head controls and everything placed above; the
+                // placer has already subtracted both and the gaps
+                // between them from the available width.
+                let name_width = flexible_field_width(ui.available_width(), 120.0);
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut entry.config.name)
+                            .desired_width(name_width),
+                    )
+                    .changed()
+                {
+                    actions.changed = true;
+                }
             });
         });
 
         ui.horizontal(|ui| {
             ui.label(i18n::t("row.file"));
-            // The path field takes the space left over by the Browse
-            // button and the Args and Working Dir controls that follow
-            // it on this row.
-            let file_width = (ui.available_width() - 516.0).max(140.0);
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut entry.config.exe_path)
-                        .desired_width(file_width)
-                        .hint_text(i18n::t("row.file_hint")),
-                )
-                .changed()
-            {
-                actions.changed = true;
-            }
 
-            if ui
-                .button(i18n::t("common.browse"))
-                .on_hover_text(i18n::t("row.browse_hover"))
-                .clicked()
-            {
-                if let Some(path) = pick_file_dialog() {
-                    retarget_entry_file(entry, &path);
+            // Same layout rule as the name row: the fixed controls
+            // anchor right-to-left at their natural sizes and the
+            // file field, added last, takes the width that remains.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut entry.working_dir_text)
+                            .desired_width(150.0)
+                            .hint_text(i18n::t("args.hint_optional")),
+                    )
+                    .changed()
+                {
+                    let trimmed = entry.working_dir_text.trim();
+                    entry.config.working_dir = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
                     actions.changed = true;
                 }
-            }
+                ui.label(i18n::t("row.working_dir"));
 
-            ui.label(i18n::t("row.args"));
-            let args_resp = ui.add(
-                egui::TextEdit::singleline(&mut entry.config.args_template)
-                    .desired_width(170.0)
-                    .hint_text("{RcvIp} {RcvPort}"),
-            );
-            let args_resp = args_resp.on_hover_text(i18n::t("row.args_hover"));
-            if args_resp.changed() {
-                actions.changed = true;
-            }
+                let args_resp = ui.add(
+                    egui::TextEdit::singleline(&mut entry.config.args_template)
+                        .desired_width(170.0)
+                        .hint_text("{RcvIp} {RcvPort}"),
+                );
+                let args_resp = args_resp.on_hover_text(i18n::t("row.args_hover"));
+                if args_resp.changed() {
+                    actions.changed = true;
+                }
+                ui.label(i18n::t("row.args"));
 
-            ui.label(i18n::t("row.working_dir"));
+                if ui
+                    .button(i18n::t("common.browse"))
+                    .on_hover_text(i18n::t("row.browse_hover"))
+                    .clicked()
+                {
+                    if let Some(path) = pick_file_dialog() {
+                        retarget_entry_file(entry, &path);
+                        actions.changed = true;
+                    }
+                }
+
+                let file_width = flexible_field_width(ui.available_width(), 140.0);
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut entry.config.exe_path)
+                            .desired_width(file_width)
+                            .hint_text(i18n::t("row.file_hint")),
+                    )
+                    .changed()
+                {
+                    actions.changed = true;
+                }
+            });
+        });
+
+        // Order and start-on-launch sit outside the Automation
+        // subsection: ordering is list management and start-on-launch
+        // is a startup setting, neither is an automation trigger.
+        let mut move_up = false;
+        let mut move_down = false;
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("row.order"));
             if ui
-                .add(
-                    egui::TextEdit::singleline(&mut entry.working_dir_text)
-                        .desired_width(150.0)
-                        .hint_text(i18n::t("args.hint_optional")),
+                .add_enabled(can_move_up, egui::Button::new(i18n::t("row.up")))
+                .on_hover_text(i18n::t("row.up_hover"))
+                .clicked()
+            {
+                move_up = true;
+            }
+            if ui
+                .add_enabled(can_move_down, egui::Button::new(i18n::t("row.down")))
+                .on_hover_text(i18n::t("row.down_hover"))
+                .clicked()
+            {
+                move_down = true;
+            }
+            ui.separator();
+            if ui
+                .checkbox(
+                    &mut entry.config.start_on_launch,
+                    i18n::t("row.start_on_launch"),
                 )
+                .on_hover_text(i18n::t("row.start_on_launch_hover"))
                 .changed()
             {
-                let trimmed = entry.working_dir_text.trim();
-                entry.config.working_dir = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                };
                 actions.changed = true;
             }
         });
 
+        // The summary names the applied settings (the config);
+        // unapplied draft edits get their own marker on the header
+        // so they are visible while the section is collapsed.
         let summary = automation_summary(&entry.config);
-        let header = if summary.is_empty() {
+        let automation_dirty = entry.automation_draft.differs_from(&entry.config);
+        let mut header = if summary.is_empty() {
             // Just the feature's name while nothing is set yet;
             // the one-line explanation sits inside the section
             // (below) instead of stretching the header.
@@ -3627,9 +4061,11 @@ fn show_destination(
         } else {
             i18n::tf("row.auto_header", &[("summary", &summary)])
         };
-        let mut automation_changed = false;
-        let mut move_up = false;
-        let mut move_down = false;
+        if automation_dirty {
+            header.push_str(i18n::t("row.auto_unapplied"));
+        }
+        let mut apply_draft = false;
+        let mut discard_draft = false;
         egui::CollapsingHeader::new(header)
             .id_salt((entry.id, "automation"))
             .default_open(false)
@@ -3637,36 +4073,6 @@ fn show_destination(
                 if summary.is_empty() {
                     ui.label(i18n::t("row.auto_note"));
                 }
-                ui.horizontal(|ui| {
-                    ui.label(i18n::t("row.order"));
-                    if ui
-                        .add_enabled(can_move_up, egui::Button::new(i18n::t("row.up")))
-                        .on_hover_text(i18n::t("row.up_hover"))
-                        .clicked()
-                    {
-                        move_up = true;
-                    }
-                    if ui
-                        .add_enabled(can_move_down, egui::Button::new(i18n::t("row.down")))
-                        .on_hover_text(i18n::t("row.down_hover"))
-                        .clicked()
-                    {
-                        move_down = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(
-                            &mut entry.config.start_on_launch,
-                            i18n::t("row.start_on_launch"),
-                        )
-                        .on_hover_text(i18n::t("row.start_on_launch_hover"))
-                        .changed()
-                    {
-                        automation_changed = true;
-                    }
-                });
-                ui.add_space(2.0);
                 egui::Grid::new((entry.id, "automation_grid"))
                     .num_columns(3)
                     .spacing([8.0, 4.0])
@@ -3677,65 +4083,160 @@ fn show_destination(
                         ui.end_row();
 
                         ui.label(i18n::t("row.hmd"));
-                        if trigger_combo_cell(
+                        trigger_combo_cell(
                             ui,
                             (entry.id, "hmd_connect"),
-                            &mut entry.config.on_hmd_connect,
-                            &mut entry.config.on_hmd_connect_delay_secs,
-                        ) {
-                            automation_changed = true;
-                        }
-                        if trigger_combo_cell(
+                            &mut entry.automation_draft.on_hmd_connect,
+                            &mut entry.automation_draft.on_hmd_connect_delay_secs,
+                            );
+                        trigger_combo_cell(
                             ui,
                             (entry.id, "hmd_disconnect"),
-                            &mut entry.config.on_hmd_disconnect,
-                            &mut entry.config.on_hmd_disconnect_delay_secs,
-                        ) {
-                            automation_changed = true;
-                        }
+                            &mut entry.automation_draft.on_hmd_disconnect,
+                            &mut entry.automation_draft.on_hmd_disconnect_delay_secs,
+                            );
                         ui.end_row();
 
                         ui.label("SteamVR");
-                        if trigger_combo_cell(
+                        trigger_combo_cell(
                             ui,
                             (entry.id, "steamvr_start"),
-                            &mut entry.config.on_steamvr_start,
-                            &mut entry.config.on_steamvr_start_delay_secs,
-                        ) {
-                            automation_changed = true;
-                        }
-                        if trigger_combo_cell(
+                            &mut entry.automation_draft.on_steamvr_start,
+                            &mut entry.automation_draft.on_steamvr_start_delay_secs,
+                            );
+                        trigger_combo_cell(
                             ui,
                             (entry.id, "steamvr_stop"),
-                            &mut entry.config.on_steamvr_stop,
-                            &mut entry.config.on_steamvr_stop_delay_secs,
-                        ) {
-                            automation_changed = true;
-                        }
+                            &mut entry.automation_draft.on_steamvr_stop,
+                            &mut entry.automation_draft.on_steamvr_stop_delay_secs,
+                            );
                         ui.end_row();
 
                         ui.label("VRChat");
-                        if trigger_combo_cell(
+                        trigger_combo_cell(
                             ui,
                             (entry.id, "vrchat_start"),
-                            &mut entry.config.on_vrchat_start,
-                            &mut entry.config.on_vrchat_start_delay_secs,
-                        ) {
-                            automation_changed = true;
-                        }
-                        if trigger_combo_cell(
+                            &mut entry.automation_draft.on_vrchat_start,
+                            &mut entry.automation_draft.on_vrchat_start_delay_secs,
+                            );
+                        trigger_combo_cell(
                             ui,
                             (entry.id, "vrchat_stop"),
-                            &mut entry.config.on_vrchat_stop,
-                            &mut entry.config.on_vrchat_stop_delay_secs,
-                        ) {
-                            automation_changed = true;
-                        }
+                            &mut entry.automation_draft.on_vrchat_stop,
+                            &mut entry.automation_draft.on_vrchat_stop_delay_secs,
+                            );
                         ui.end_row();
                     });
+                ui.add_space(4.0);
+                ui.label(i18n::t("row.conditions"));
+                ui.label(i18n::t("row.conditions_note"));
+                let mut remove_rule: Option<usize> = None;
+                if !entry.automation_draft.conditions.is_empty() {
+                    egui::Grid::new((entry.id, "conditions_grid"))
+                        .num_columns(6)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(i18n::t("row.hmd"));
+                            ui.label("SteamVR");
+                            ui.label("VRChat");
+                            ui.label(i18n::t("row.action"));
+                            ui.label(i18n::t("row.delay"));
+                            ui.label("");
+                            ui.end_row();
+                            for idx in 0..entry.automation_draft.conditions.len() {
+                                let rule_id = entry.automation_draft.conditions[idx].id.clone();
+                                let rule = &mut entry.automation_draft.conditions[idx];
+                                requirement_combo(
+                                    ui,
+                                    (entry.id, "cond_hmd", rule_id.clone()),
+                                    &mut rule.hmd,
+                                    i18n::t("common.connected"),
+                                    i18n::t("row.req_disconnected"),
+                                );
+                                requirement_combo(
+                                    ui,
+                                    (entry.id, "cond_steamvr", rule_id.clone()),
+                                    &mut rule.steamvr,
+                                    i18n::t("common.running"),
+                                    i18n::t("common.stopped"),
+                                );
+                                requirement_combo(
+                                    ui,
+                                    (entry.id, "cond_vrchat", rule_id.clone()),
+                                    &mut rule.vrchat,
+                                    i18n::t("common.running"),
+                                    i18n::t("common.stopped"),
+                                );
+                                egui::ComboBox::from_id_salt((
+                                    entry.id,
+                                    "cond_action",
+                                    rule_id,
+                                ))
+                                .selected_text(rule.action.label())
+                                .width(72.0)
+                                .show_ui(ui, |ui| {
+                                    for option in
+                                        [TriggerAction::Start, TriggerAction::Stop]
+                                    {
+                                        ui.selectable_value(
+                                            &mut rule.action,
+                                            option,
+                                            option.label(),
+                                        );
+                                    }
+                                });
+                                ui.add(
+                                    egui::DragValue::new(&mut rule.delay_secs)
+                                        .range(0..=3600)
+                                        .speed(1.0),
+                                )
+                                .on_hover_text(i18n::t("row.condition_delay_hover"));
+                                if ui.button(i18n::t("row.remove")).clicked() {
+                                    remove_rule = Some(idx);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                }
+                if let Some(idx) = remove_rule {
+                    entry.automation_draft.conditions.remove(idx);
+                }
+                if ui.button(i18n::t("row.add_condition")).clicked() {
+                    let id = config::fresh_rule_id(&entry.automation_draft.conditions);
+                    entry.automation_draft.conditions.push(ConditionRule {
+                        id,
+                        action: TriggerAction::Start,
+                        ..ConditionRule::default()
+                    });
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(automation_dirty, egui::Button::new(i18n::t("row.apply")))
+                        .on_hover_text(i18n::t("row.apply_hover"))
+                        .clicked()
+                    {
+                        apply_draft = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            automation_dirty,
+                            egui::Button::new(i18n::t("row.discard")),
+                        )
+                        .on_hover_text(i18n::t("row.discard_hover"))
+                        .clicked()
+                    {
+                        discard_draft = true;
+                    }
+                });
             });
-        if automation_changed {
+        if apply_draft {
+            entry.automation_draft.apply_to(&mut entry.config);
             actions.changed = true;
+            actions.automation_applied = true;
+        }
+        if discard_draft {
+            entry.automation_draft = AutomationDraft::from_config(&entry.config);
         }
         actions.move_up = move_up;
         actions.move_down = move_down;
@@ -3783,8 +4284,29 @@ fn show_destination(
             }
         });
     });
+    // While this row is the one being dragged, fade it toward the
+    // panel background: the floating tile drawn by the caller is the
+    // row in motion, and the dimmed original only marks where it
+    // came from. Paint only; the row's hit-testing is unchanged.
+    if let Some(payload) = egui::DragAndDrop::payload::<u64>(ui.ctx()) {
+        if *payload == entry.id {
+            let panel_fill = ui.visuals().panel_fill;
+            let fade = egui::Color32::from_rgba_unmultiplied(
+                panel_fill.r(),
+                panel_fill.g(),
+                panel_fill.b(),
+                150,
+            );
+            ui.painter().rect_filled(
+                inner.response.rect,
+                ui.visuals().widgets.noninteractive.rounding,
+                fade,
+            );
+        }
+    }
+    actions.rect = inner.response.rect;
 
-    (actions, resp.response.rect)
+    actions
 }
 
 fn trigger_combo_cell(
@@ -3832,13 +4354,43 @@ fn trigger_combo_cell(
     changed
 }
 
+/// One source's requirement selector in a condition rule row:
+/// Any, or the source's active / inactive state labels (Connected /
+/// Disconnected for the HMD, Running / Stopped for the others).
+fn requirement_combo(
+    ui: &mut egui::Ui,
+    id_salt: (u64, &'static str, String),
+    value: &mut Requirement,
+    active_label: &'static str,
+    inactive_label: &'static str,
+) -> bool {
+    let mut changed = false;
+    let selected = match value {
+        Requirement::Any => i18n::t("row.req_any"),
+        Requirement::MustBeActive => active_label,
+        Requirement::MustBeInactive => inactive_label,
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected)
+        .width(104.0)
+        .show_ui(ui, |ui| {
+            for (option, label) in [
+                (Requirement::Any, i18n::t("row.req_any")),
+                (Requirement::MustBeActive, active_label),
+                (Requirement::MustBeInactive, inactive_label),
+            ] {
+                if ui.selectable_value(value, option, label).changed() {
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
 /// Compact summary of the non-None trigger actions, shown in the
 /// Automation header while the subsection is collapsed.
 fn automation_summary(cfg: &DestinationConfig) -> String {
     let mut parts = Vec::new();
-    if cfg.start_on_launch {
-        parts.push(i18n::t("auto.start_on_launch").to_string());
-    }
     for (label, action) in [
         (i18n::t("ctx.hmd_connect"), cfg.on_hmd_connect),
         (i18n::t("ctx.hmd_disconnect"), cfg.on_hmd_disconnect),
@@ -3849,6 +4401,19 @@ fn automation_summary(cfg: &DestinationConfig) -> String {
     ] {
         if action != TriggerAction::None {
             parts.push(format!("{label} {}", action.label()));
+        }
+    }
+    for rule in &cfg.conditions {
+        let armed = rule.action != TriggerAction::None
+            && (rule.hmd != Requirement::Any
+                || rule.steamvr != Requirement::Any
+                || rule.vrchat != Requirement::Any);
+        if armed {
+            parts.push(format!(
+                "{} {}",
+                i18n::t("row.conditions"),
+                rule.action.label()
+            ));
         }
     }
     parts.join(", ")
@@ -3878,6 +4443,36 @@ fn section_drop(ui: &egui::Ui, rect: egui::Rect, pointer_pos: Option<egui::Pos2>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flexible_field_tiles_the_row_and_grows_with_it() {
+        // The layout contract the app rows rely on: the fixed parts
+        // (head + tail + the gaps between every part) take F points,
+        // measured by egui's placer at run time, and the field placed
+        // last sees the rest. For any fixed total F the parts must
+        // tile the row exactly — no overlap, no slack — and the field
+        // must grow one-for-one with the row. Below the minimum the
+        // field clamps instead of shrinking further. The F values
+        // span both rows with OSC on and off; the exact totals do not
+        // matter, the contract must hold for all of them.
+        for (fixed, min) in [(850.0_f32, 120.0_f32), (640.0, 120.0), (570.0, 140.0)] {
+            for row in [880.0_f32, 960.0, 1200.0, 1600.0] {
+                let field = flexible_field_width(row - fixed, min);
+                if row - fixed >= min {
+                    assert_eq!(fixed + field, row, "the parts must tile the row");
+                    assert_eq!(
+                        flexible_field_width(row + 200.0 - fixed, min) - field,
+                        200.0,
+                        "the field must grow one-for-one with the row"
+                    );
+                } else {
+                    assert_eq!(field, min, "the field must clamp at its minimum");
+                }
+            }
+        }
+        // The clamp also covers a row narrower than the fixed parts.
+        assert_eq!(flexible_field_width(-10.0, 120.0), 120.0);
+    }
 
     #[test]
     fn close_only_hides_with_minimize_a_live_tray_and_no_exit_latch() {
@@ -4021,25 +4616,70 @@ mod tests {
 
     #[test]
     fn automation_summary_lists_only_set_actions() {
+        // The expected text is in the default locale (English):
+        // the tests never init a language, so i18n resolves to
+        // the fallback. The composition — which entries appear,
+        // in which order, joined how — is what is tested here;
+        // the wording itself is covered by the i18n tests.
         let mut cfg = DestinationConfig::default();
         assert_eq!(automation_summary(&cfg), "");
         cfg.on_hmd_connect = TriggerAction::Start;
         cfg.on_steamvr_stop = TriggerAction::Start;
         assert_eq!(
             automation_summary(&cfg),
-            "HMD 接続 開始, SteamVR 終了 開始"
+            "Connect HMD Start, Stop SteamVR Start"
         );
+        // Start on launch is not automation (it moved out of the
+        // subsection in revision 41) and stays out of the summary.
         cfg.start_on_launch = true;
         assert_eq!(
             automation_summary(&cfg),
-            "起動時に開始, HMD 接続 開始, SteamVR 終了 開始"
+            "Connect HMD Start, Stop SteamVR Start"
         );
         cfg.on_vrchat_start = TriggerAction::Start;
         cfg.on_vrchat_stop = TriggerAction::Stop;
         assert_eq!(
             automation_summary(&cfg),
-            "起動時に開始, HMD 接続 開始, SteamVR 終了 開始, VRChat 開始 開始, VRChat 終了 停止"
+            "Connect HMD Start, Stop SteamVR Start, \
+             Start VRChat Start, Exit VRChat Stop"
         );
+    }
+
+    #[test]
+    fn automation_draft_detects_applies_and_discards() {
+        let mut cfg = DestinationConfig::default();
+        cfg.on_hmd_connect = TriggerAction::Start;
+        cfg.on_hmd_connect_delay_secs = 30;
+        cfg.conditions.push(ConditionRule {
+            id: "rule-1".to_string(),
+            action: TriggerAction::Stop,
+            ..ConditionRule::default()
+        });
+
+        // A fresh draft mirrors the applied settings exactly.
+        let mut draft = AutomationDraft::from_config(&cfg);
+        assert!(!draft.differs_from(&cfg));
+
+        // Editing any part of the draft — an event action, a
+        // delay, the rule list — is detected, and the config is
+        // untouched until the draft is applied.
+        draft.on_steamvr_stop = TriggerAction::Start;
+        assert!(draft.differs_from(&cfg));
+        assert_eq!(cfg.on_steamvr_stop, TriggerAction::None);
+        draft.conditions.clear();
+        draft.apply_to(&mut cfg);
+        assert_eq!(cfg.on_steamvr_stop, TriggerAction::Start);
+        assert!(cfg.conditions.is_empty());
+        assert!(!draft.differs_from(&cfg));
+
+        // Discarding is rebuilding the draft from the config: the
+        // applied values come back and nothing differs.
+        draft.on_vrchat_start = TriggerAction::Stop;
+        draft.on_vrchat_start_delay_secs = 5;
+        assert!(draft.differs_from(&cfg));
+        let draft = AutomationDraft::from_config(&cfg);
+        assert!(!draft.differs_from(&cfg));
+        assert_eq!(draft.on_vrchat_start, TriggerAction::None);
     }
 
     #[test]
@@ -4100,6 +4740,7 @@ mod tests {
             "five kana at 14 px should lay out near 70 px wide, got {width}"
         );
     }
+
 }
 
 /// Whether a destination host refers to this machine: a loopback or
@@ -4203,6 +4844,12 @@ fn pick_file_dialog() -> Option<PathBuf> {
     None
 }
 
+/// Whether font bytes parse as a font at the given face index,
+/// checked with the same parser epaint will use. A candidate
+/// file that reads but does not parse (corrupt, or not a font at
+/// all) must never reach egui: epaint builds its faces from the
+/// registered data at the first layout, and bad data there is a
+/// startup failure, not a fallback.
 /// One Japanese font candidate: a font file and the face index inside it.
 /// The Windows Japanese fonts ship as .ttc collections, and egui picks the
 /// face by index, so the index is part of the candidate. Index 0 is the
@@ -4255,12 +4902,6 @@ const JP_FONT_CANDIDATES: &[JpFontCandidate] = &[
     },
 ];
 
-/// Whether font bytes parse as a font at the given face index,
-/// checked with the same parser epaint will use. A candidate
-/// file that reads but does not parse (corrupt, or not a font at
-/// all) must never reach egui: epaint builds its faces from the
-/// registered data at the first layout, and bad data there is a
-/// startup failure, not a fallback.
 fn jp_font_parses(bytes: &[u8], index: u32) -> bool {
     ab_glyph::FontRef::try_from_slice_and_index(bytes, index).is_ok()
 }

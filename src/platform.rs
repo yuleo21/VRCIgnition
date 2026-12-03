@@ -309,6 +309,24 @@ pub fn installer_language() -> Option<String> {
     None
 }
 
+/// Whether the Windows UI language is Japanese, for the Auto
+/// language choice (SPEC 2.12). Reads the user default UI
+/// language; its primary language id (the low 10 bits of the
+/// LANGID) is 0x11 for Japanese. Non-Windows builds have no
+/// Windows UI language and report false, which resolves Auto to
+/// the English fallback.
+#[cfg(windows)]
+pub fn os_is_japanese() -> bool {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+
+    (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x11
+}
+
+#[cfg(not(windows))]
+pub fn os_is_japanese() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

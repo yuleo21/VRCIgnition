@@ -1,17 +1,21 @@
 //! File-based localization. The string tables live in `locales/`
 //! next to the repository root as flat JSON objects (key -> text)
 //! and are embedded at build time, so the app needs no locale file
-//! at runtime. Only Japanese ships for now; the language is fixed
-//! to it, and the loader is shaped so a second locale file becomes
-//! one more entry in LOCALES plus one more embedded string.
+//! at runtime. Two locales ship, English and Japanese (SPEC 2.12).
 //!
-//! `t(key)` returns the localized text, or the key itself when the
-//! key is missing, so a gap shows up in the UI instead of failing
-//! silently. `tf(key, args)` additionally replaces `{name}`
-//! placeholders in the text. KEYS lists every key the code may ask
-//! for; a unit test asserts the shipped locale file contains all
-//! of them (and nothing the list does not know), so the table and
-//! the code cannot drift apart unnoticed.
+//! `t(key)` returns the localized text from the active locale,
+//! then from the other shipped locale, or the key itself when the
+//! key is missing everywhere, so a gap shows up in the UI instead
+//! of failing silently. `tf(key, args)` additionally replaces
+//! `{name}` placeholders in the text. KEYS lists every key the
+//! code may ask for; unit tests assert each shipped locale file
+//! contains all of them (and nothing the list does not know), so
+//! the tables and the code cannot drift apart unnoticed.
+//!
+//! Which locale is active is decided by resolve_language from
+//! the stored setting, the installer's recorded choice and the
+//! system language; init applies it at startup and set_language
+//! switches it at runtime (the Settings selector).
 //!
 //! Convention the tests rely on: keys are string literals passed
 //! directly to `t` / `tf` (as `i18n::t("...")` / `i18n::tf("...")`),
@@ -21,54 +25,120 @@
 //! import, would escape the scan, so do not write those.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 struct Locale {
     code: &'static str,
     json: &'static str,
 }
 
-const LOCALES: &[Locale] = &[Locale {
-    code: "ja",
-    json: include_str!("../locales/ja.json"),
-}];
+const LOCALES: &[Locale] = &[
+    Locale {
+        code: "en",
+        json: include_str!("../locales/en.json"),
+    },
+    Locale {
+        code: "ja",
+        json: include_str!("../locales/ja.json"),
+    },
+];
 
-/// The fallback language, and the only one that ships for now.
-pub const DEFAULT_LANGUAGE: &str = "ja";
+/// The fallback language: the locale lookups end here, and
+/// language resolution returns it when nothing else decides.
+pub const DEFAULT_LANGUAGE: &str = "en";
 
-static ACTIVE_LANGUAGE: OnceLock<String> = OnceLock::new();
-static STRINGS: OnceLock<HashMap<String, String>> = OnceLock::new();
+static TABLES: OnceLock<HashMap<&'static str, HashMap<String, String>>> = OnceLock::new();
+static ACTIVE_LANGUAGE: RwLock<&'static str> = RwLock::new(DEFAULT_LANGUAGE);
 
-/// Selects the active language. Called once at startup from the
-/// saved setting; a language with no shipped locale file falls
-/// back to the default. Later calls have no effect.
-pub fn init(language: &str) {
-    let code = if LOCALES.iter().any(|locale| locale.code == language) {
-        language
-    } else {
-        DEFAULT_LANGUAGE
-    };
-    let _ = ACTIVE_LANGUAGE.set(code.to_string());
-}
-
-fn strings() -> &'static HashMap<String, String> {
-    STRINGS.get_or_init(|| {
-        let code = ACTIVE_LANGUAGE
-            .get()
-            .map(String::as_str)
-            .unwrap_or(DEFAULT_LANGUAGE);
-        let json = LOCALES
+fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
+    TABLES.get_or_init(|| {
+        LOCALES
             .iter()
-            .find(|locale| locale.code == code)
-            .map(|locale| locale.json)
-            .unwrap_or(LOCALES[0].json);
-        serde_json::from_str(json).unwrap_or_default()
+            .map(|locale| {
+                (
+                    locale.code,
+                    serde_json::from_str(locale.json).unwrap_or_default(),
+                )
+            })
+            .collect()
     })
 }
 
-/// The localized text for `key`, or the key itself when missing.
+/// Decides the active language (SPEC 2.12). An explicit "en" or
+/// "ja" setting wins. With no stored setting at all (None or an
+/// empty value — the first run), the installer's recorded choice
+/// seeds the decision. Anything else — "auto", an unknown value,
+/// or no installer record — follows the system: a Japanese
+/// Windows UI gives Japanese, everything else English, which is
+/// also the final fallback.
+pub fn resolve_language(
+    config: Option<&str>,
+    installer: Option<&str>,
+    os_japanese: bool,
+) -> &'static str {
+    match config {
+        Some("en") => return "en",
+        Some("ja") => return "ja",
+        None | Some("") => match installer {
+            Some("en") => return "en",
+            Some("ja") => return "ja",
+            _ => {}
+        },
+        Some(_) => {}
+    }
+    if os_japanese {
+        "ja"
+    } else {
+        DEFAULT_LANGUAGE
+    }
+}
+
+/// Applies the resolved language at startup. Later changes go
+/// through set_language.
+pub fn init(language: &str) {
+    set_language(language);
+}
+
+/// Switches the active language; a language with no shipped
+/// locale file falls back to the default. Called at startup by
+/// init and at runtime by the Settings selector, whose change
+/// takes effect immediately.
+pub fn set_language(language: &str) {
+    let code = LOCALES
+        .iter()
+        .find(|locale| locale.code == language)
+        .map(|locale| locale.code)
+        .unwrap_or(DEFAULT_LANGUAGE);
+    if let Ok(mut active) = ACTIVE_LANGUAGE.write() {
+        *active = code;
+    }
+}
+
+/// The currently active language code.
+pub fn active_language() -> &'static str {
+    ACTIVE_LANGUAGE
+        .read()
+        .map(|active| *active)
+        .unwrap_or(DEFAULT_LANGUAGE)
+}
+
+/// The localized text for `key`: the active locale first, then
+/// the other shipped locale, then the key itself when missing.
 pub fn t(key: &'static str) -> &'static str {
-    strings().get(key).map(String::as_str).unwrap_or(key)
+    let tables = tables();
+    let active = active_language();
+    if let Some(text) = tables.get(active).and_then(|table| table.get(key)) {
+        return text;
+    }
+    for locale in LOCALES {
+        if locale.code == active {
+            continue;
+        }
+        if let Some(text) = tables.get(locale.code).and_then(|table| table.get(key)) {
+            return text;
+        }
+    }
+    key
 }
 
 /// `t` plus `{name}` placeholder replacement.
@@ -91,7 +161,6 @@ pub const KEYS: &[&str] = &[
     "apps.clear_selection",
     "apps.create_folder",
     "apps.drop_hint",
-    "apps.drop_hint_row",
     "apps.empty",
     "apps.folder_name_hint",
     "apps.select_all",
@@ -152,7 +221,6 @@ pub const KEYS: &[&str] = &[
     "log.app.preset_missing",
     "log.app.preset_removed_before_start",
     "log.app.preset_rename_empty",
-    "log.app.registered_file",
     "log.app.relay_failed",
     "log.app.restored",
     "log.app.start_skipped",
@@ -292,6 +360,8 @@ pub const KEYS: &[&str] = &[
     "settings.auto_start_relay",
     "settings.auto_start_relay_hover",
     "settings.config_path",
+    "settings.language",
+    "settings.language_auto",
     "settings.minimize_to_tray",
     "settings.minimize_to_tray_hover",
     "settings.open_folder",
@@ -412,7 +482,18 @@ pub const KEYS: &[&str] = &[
     "row.hmd",
     "row.delay",
     "row.delay_hover",
-    "auto.start_on_launch",
+    "row.action",
+    "row.add_condition",
+    "row.condition_delay_hover",
+    "row.conditions",
+    "row.conditions_note",
+    "row.req_any",
+    "row.req_disconnected",
+    "row.apply",
+    "row.apply_hover",
+    "row.discard",
+    "row.discard_hover",
+    "row.auto_unapplied",
     "common.none",
     "common.start",
     "common.stop",
@@ -454,6 +535,83 @@ mod tests {
     }
 
     #[test]
+    fn resolve_language_prefers_an_explicit_setting() {
+        assert_eq!(resolve_language(Some("en"), Some("ja"), true), "en");
+        assert_eq!(resolve_language(Some("ja"), Some("en"), false), "ja");
+        assert_eq!(resolve_language(Some("en"), None, false), "en");
+        assert_eq!(resolve_language(Some("ja"), None, true), "ja");
+    }
+
+    #[test]
+    fn resolve_language_seeds_from_the_installer_only_without_a_setting() {
+        assert_eq!(resolve_language(None, Some("ja"), false), "ja");
+        assert_eq!(resolve_language(None, Some("en"), true), "en");
+        assert_eq!(resolve_language(Some(""), Some("ja"), false), "ja");
+        // An explicit "auto" follows the system; the installer
+        // record no longer applies once a setting is stored.
+        assert_eq!(resolve_language(Some("auto"), Some("ja"), false), "en");
+        assert_eq!(resolve_language(Some("auto"), Some("en"), true), "ja");
+    }
+
+    #[test]
+    fn resolve_language_falls_back_to_the_system_then_english() {
+        assert_eq!(resolve_language(None, None, true), "ja");
+        assert_eq!(resolve_language(None, None, false), "en");
+        assert_eq!(resolve_language(Some("auto"), None, true), "ja");
+        assert_eq!(resolve_language(Some("auto"), None, false), "en");
+        // Unknown values decide nothing.
+        assert_eq!(resolve_language(Some("fr"), None, true), "ja");
+        assert_eq!(resolve_language(Some("fr"), None, false), "en");
+        assert_eq!(resolve_language(None, Some("fr"), true), "ja");
+        assert_eq!(resolve_language(None, Some("fr"), false), "en");
+    }
+
+    /// The `{name}` placeholders a locale string uses.
+    fn json_placeholders(text: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('{') {
+            rest = &rest[open + 1..];
+            let Some(close) = rest.find('}') else { break };
+            let name = &rest[..close];
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            {
+                out.insert(name.to_string());
+            }
+            rest = &rest[close + 1..];
+        }
+        out
+    }
+
+    /// Every key must use the same placeholder set in English and
+    /// in Japanese: tf() passes one argument list per call site,
+    /// so a placeholder present in only one locale would stay
+    /// unreplaced there.
+    #[test]
+    fn placeholder_sets_match_between_locales() {
+        let table = |code: &str| -> HashMap<String, String> {
+            let json = LOCALES
+                .iter()
+                .find(|locale| locale.code == code)
+                .unwrap_or_else(|| panic!("locale {code} ships"))
+                .json;
+            serde_json::from_str(json).unwrap_or_else(|err| panic!("locale {code} parses: {err}"))
+        };
+        let en = table("en");
+        let ja = table("ja");
+        for key in KEYS {
+            assert_eq!(
+                json_placeholders(&en[*key]),
+                json_placeholders(&ja[*key]),
+                "placeholder sets differ between en and ja for {key}"
+            );
+        }
+    }
+
+    #[test]
     fn placeholders_are_replaced() {
         let text = tf("update.available", &[("version", "1.2.3")]);
         assert!(text.contains("1.2.3"), "text: {text}");
@@ -477,26 +635,6 @@ mod tests {
                 && key
                     .chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
-        }
-
-        /// The `{name}` placeholders a locale string uses.
-        fn json_placeholders(text: &str) -> BTreeSet<String> {
-            let mut out = BTreeSet::new();
-            let mut rest = text;
-            while let Some(open) = rest.find('{') {
-                rest = &rest[open + 1..];
-                let Some(close) = rest.find('}') else { break };
-                let name = &rest[..close];
-                if !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                {
-                    out.insert(name.to_string());
-                }
-                rest = &rest[close + 1..];
-            }
-            out
         }
 
         /// The placeholder names a tf() call site passes: the
@@ -622,8 +760,13 @@ mod tests {
         }
         assert!(!used.is_empty(), "scan found no keys; the scan is broken");
         assert!(!tf_sites.is_empty(), "scan found no tf calls; the scan is broken");
+        let ja_json = LOCALES
+            .iter()
+            .find(|locale| locale.code == "ja")
+            .expect("the Japanese locale ships")
+            .json;
         let map: HashMap<String, String> =
-            serde_json::from_str(LOCALES[0].json).expect("locale parses");
+            serde_json::from_str(ja_json).expect("locale parses");
         for key in &used {
             assert!(
                 map.contains_key(key.as_str()),

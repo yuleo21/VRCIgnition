@@ -40,10 +40,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(PRODUCT_NAME)
             .with_inner_size([960.0, 640.0])
-            // The app rows are a fixed set of controls next to an
-            // expanding name field; below about 960 px the row's tail
-            // (Start/Stop, Remove, grip) is pushed out of the box.
-            // Full layout-driven sizing stays in SPEC section 7.
+            // The app rows anchor their fixed controls to the
+            // right edge and give the name field the width that
+            // remains, so no window width pushes the row's tail
+            // out of the box; 960 px is the design minimum the
+            // rows are sized around.
             .with_min_inner_size([960.0, 420.0]),
         ..Default::default()
     };

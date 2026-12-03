@@ -17,19 +17,30 @@ pub const VRCHAT_STEAM_APP_ID: u32 = 438100;
 
 /// Builds the VRChat argument list from one launch setup, in a fixed
 /// order. Options that are not set produce no argument.
+///
+/// When the same option appears both in a dedicated control and in
+/// the free-text extra arguments, the extra arguments win: the
+/// dedicated argument is dropped, so the option reaches VRChat once,
+/// with the value written in Extra. Duplicates inside Extra itself
+/// are the user's own text and are passed through untouched.
 pub fn build_vrchat_args(args: &VrchatArgs) -> Vec<String> {
+    let extra = split_args(&args.extra_args);
     let mut out: Vec<String> = Vec::new();
 
-    if args.desktop_mode {
+    if args.desktop_mode && !extra_has_flag(&extra, "--no-vr") {
         out.push("--no-vr".to_string());
     }
     if let Some(fps) = args.fps {
-        out.push(format!("--fps={fps}"));
+        if !extra_has_option(&extra, "--fps") {
+            out.push(format!("--fps={fps}"));
+        }
     }
     if let Some(profile) = args.profile {
-        out.push(format!("--profile={profile}"));
+        if !extra_has_option(&extra, "--profile") {
+            out.push(format!("--profile={profile}"));
+        }
     }
-    if args.osc_override {
+    if args.osc_override && !extra_has_option(&extra, "--osc") {
         out.push(format!(
             "--osc={}:{}:{}",
             args.osc_in_port,
@@ -38,47 +49,77 @@ pub fn build_vrchat_args(args: &VrchatArgs) -> Vec<String> {
         ));
     }
     if let Some(priority) = valid_priority(args.process_priority) {
-        out.push(format!("--process-priority={priority}"));
+        if !extra_has_option(&extra, "--process-priority") {
+            out.push(format!("--process-priority={priority}"));
+        }
     }
     if let Some(priority) = valid_priority(args.main_thread_priority) {
-        out.push(format!("--main-thread-priority={priority}"));
+        if !extra_has_option(&extra, "--main-thread-priority") {
+            out.push(format!("--main-thread-priority={priority}"));
+        }
     }
-    if args.debug_gui {
+    if args.debug_gui && !extra_has_flag(&extra, "--enable-debug-gui") {
         out.push("--enable-debug-gui".to_string());
     }
-    if args.sdk_log_levels {
+    if args.sdk_log_levels && !extra_has_flag(&extra, "--enable-sdk-log-levels") {
         out.push("--enable-sdk-log-levels".to_string());
     }
-    if args.udon_debug_logging {
+    if args.udon_debug_logging && !extra_has_flag(&extra, "--enable-udon-debug-logging") {
         out.push("--enable-udon-debug-logging".to_string());
     }
     let midi = args.midi_device.trim();
-    if !midi.is_empty() {
+    if !midi.is_empty() && !extra_has_option(&extra, "--midi") {
         out.push(format!("--midi={midi}"));
     }
-    if args.watch_worlds {
+    if args.watch_worlds && !extra_has_flag(&extra, "--watch-worlds") {
         out.push("--watch-worlds".to_string());
     }
-    if args.watch_avatars {
+    if args.watch_avatars && !extra_has_flag(&extra, "--watch-avatars") {
         out.push("--watch-avatars".to_string());
     }
     if let Some(width) = args.screen_width {
-        out.push("-screen-width".to_string());
-        out.push(width.to_string());
+        if !extra_has_option(&extra, "-screen-width") {
+            out.push("-screen-width".to_string());
+            out.push(width.to_string());
+        }
     }
     if let Some(height) = args.screen_height {
-        out.push("-screen-height".to_string());
-        out.push(height.to_string());
+        if !extra_has_option(&extra, "-screen-height") {
+            out.push("-screen-height".to_string());
+            out.push(height.to_string());
+        }
     }
     if let Some(fullscreen) = args.fullscreen {
-        out.push("-screen-fullscreen".to_string());
-        out.push(if fullscreen { "1" } else { "0" }.to_string());
+        if !extra_has_option(&extra, "-screen-fullscreen") {
+            out.push("-screen-fullscreen".to_string());
+            out.push(if fullscreen { "1" } else { "0" }.to_string());
+        }
     }
-    out.extend(split_args(&args.extra_args));
+    out.extend(extra);
     if let Some(link) = normalize_world_link(&args.world_link) {
-        out.push(link);
+        // A vrchat:// link in Extra wins over the world field, so two
+        // launch links are never passed.
+        let extra_has_link = out.iter().any(|t| t.starts_with("vrchat://"));
+        if !(link.starts_with("vrchat://") && extra_has_link) {
+            out.push(link);
+        }
     }
     out
+}
+
+/// Whether the extra arguments already carry the named value option,
+/// in either form VRChat accepts: `--name=value`, or the bare name
+/// token followed by a separate value token. Also used for the Unity
+/// `-screen-*` options, whose dedicated form is a name/value pair.
+fn extra_has_option(extra: &[String], name: &str) -> bool {
+    let with_eq = format!("{name}=");
+    extra.iter().any(|t| t == name || t.starts_with(&with_eq))
+}
+
+/// Whether the extra arguments already carry the named flag, which
+/// matches only as a whole token.
+fn extra_has_flag(extra: &[String], flag: &str) -> bool {
+    extra.iter().any(|t| t == flag)
 }
 
 /// The documented priority range is -2..=2. A value outside it (only
@@ -477,6 +518,91 @@ mod tests {
              -screen-width 1920 -screen-height 1080 -screen-fullscreen 0 \
              --verbose two words \
              vrchat://launch?id=wrld_ba913a96-fac5-4042-a725-9f2010211327"
+        );
+    }
+
+    #[test]
+    fn extra_wins_over_dedicated_fps() {
+        // Both the "--fps=value" form and the two-token form in Extra
+        // drop the dedicated value; only the Extra one is passed.
+        let args = VrchatArgs {
+            fps: Some(60),
+            extra_args: "--fps=144".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(build_vrchat_args(&args), vec!["--fps=144".to_string()]);
+        let args = VrchatArgs {
+            fps: Some(60),
+            extra_args: "--fps 90".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_vrchat_args(&args),
+            vec!["--fps".to_string(), "90".to_string()]
+        );
+    }
+
+    #[test]
+    fn extra_wins_over_dedicated_flag() {
+        let args = VrchatArgs {
+            desktop_mode: true,
+            extra_args: "--no-vr".to_string(),
+            ..Default::default()
+        };
+        let built = build_vrchat_args(&args);
+        assert_eq!(built.iter().filter(|a| *a == "--no-vr").count(), 1);
+    }
+
+    #[test]
+    fn extra_wins_over_dedicated_screen_width() {
+        // The dedicated -screen-width pair is dropped as a pair; only
+        // the pair written in Extra reaches VRChat.
+        let args = VrchatArgs {
+            screen_width: Some(1920),
+            extra_args: "-screen-width 1280".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_vrchat_args(&args),
+            vec!["-screen-width".to_string(), "1280".to_string()]
+        );
+    }
+
+    #[test]
+    fn extra_without_conflicts_passes_through_unchanged() {
+        // No overlap: the dedicated arguments are built as before and
+        // Extra is appended untouched, duplicates inside Extra
+        // included.
+        let args = VrchatArgs {
+            fps: Some(60),
+            desktop_mode: true,
+            extra_args: "--verbose --verbose".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_vrchat_args(&args),
+            vec![
+                "--no-vr".to_string(),
+                "--fps=60".to_string(),
+                "--verbose".to_string(),
+                "--verbose".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_launch_link_wins_over_world_field() {
+        let args = VrchatArgs {
+            world_link: "wrld_11111111-2222-3333-4444-555555555555".to_string(),
+            extra_args: "vrchat://launch?id=wrld_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_vrchat_args(&args),
+            vec![
+                "vrchat://launch?id=wrld_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()
+            ]
         );
     }
 

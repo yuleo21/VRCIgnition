@@ -1685,6 +1685,32 @@ fn request_exit(shared: &TrayShared) {
     }
 }
 
+/// The tray Exit sequence for a caller that is not the tray
+/// thread: Setup's exit request (see instance.rs). It runs the
+/// same request_exit the tray menu uses — the flag, the wake
+/// chosen by the window's state, the latch verification — on a
+/// throwaway TrayShared: the context, channel and logger are the
+/// app's own, and the hand-off guard is a fresh, always idle one.
+/// The guard is the one part not shared with a running tray
+/// thread: that thread's guard cannot be ended from here, and a
+/// guard left over from a hide aims at the same remembered
+/// window the exit activates, so the two do not fight over the
+/// foreground in practice.
+#[cfg(windows)]
+pub(crate) fn request_exit_installer(
+    channel: &Arc<TrayChannel>,
+    ctx: &eframe::egui::Context,
+    logger: &crate::logger::Logger,
+) {
+    let shared = TrayShared {
+        ctx: ctx.clone(),
+        channel: Arc::clone(channel),
+        logger: logger.clone(),
+        guard: std::sync::Mutex::new(GuardShared::default()),
+    };
+    request_exit(&shared);
+}
+
 /// A tray Exit picked while the window is hidden into the tray:
 /// the whole exit foreground sequence, run here in the menu
 /// pick's dispatch, with no round trip to the app. The fix36

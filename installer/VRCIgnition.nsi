@@ -14,10 +14,16 @@
 ; works, but such a build can carry a stale version.
 ;
 ; Behavior:
-; - The installer and the uninstaller refuse to run while the app
-;   itself is running (detected through its single-instance mutex):
-;   the app lives in the tray, and replacing or deleting the exe of
-;   a running process would fail partway through.
+; - The installer and the uninstaller cannot replace or delete
+;   the exe of a running app, so when the app itself is running
+;   (detected through its single-instance mutex) they ask to quit
+;   it first: the app is asked to exit through its named exit
+;   event, which runs its normal exit path, and only when that
+;   is unavailable (an older app) or does not end it do they fall
+;   back to a graceful close, then — because the app lives in
+;   the tray and minimize-to-tray turns a close into a hide — an
+;   offer to force it. They continue only once the app has
+;   exited, and abort otherwise.
 ; - Fresh install: installs the exe into
 ;   %LOCALAPPDATA%\Programs\VRC Ignition, creates a Start Menu
 ;   shortcut (a desktop shortcut is an optional component, off by
@@ -38,6 +44,9 @@
 ;   install key, where the app reads it as its default UI
 ;   language on first run (SPEC 2.12). The uninstaller asks in
 ;   the remembered language (MUI_UNGETLANGUAGE).
+; - The finish page offers a run checkbox (checked by default)
+;   that starts the installed exe. The Repair path ends on the
+;   same page, so the offer appears there too.
 ; - Update mode (/UPDATE, passed by the app's self-update): no
 ;   language dialog (the remembered language is used), no
 ;   Repair/Uninstall choice and no page but the progress page;
@@ -48,10 +57,11 @@
 ; - Uninstall removes the program files, the shortcuts, the
 ;   uninstall registration, and the app's Start-on-login Run value
 ;   (only when that value points at this install's exe; a portable
-;   copy elsewhere may own it). It asks whether to also remove the
-;   settings (config.json); the default answer is No, and declining
-;   keeps config.json (and its .bak) in the install folder, which
-;   then stays on disk.
+;   copy elsewhere may own it). A page before the uninstall asks
+;   whether to keep the settings (config.json) with a checkbox,
+;   checked by default; unchecking removes config.json (and its
+;   .bak and .tmp) with the program files, while keeping them
+;   leaves the install folder on disk.
 
 !ifndef PRODUCT_NAME
   !define PRODUCT_NAME "VRC Ignition"
@@ -108,11 +118,24 @@ Page custom ChoicePageShow ChoicePageLeave
 !define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPagePre
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+; The finish page offers to run the installed app; the checkbox
+; is checked by default (MUI checks it unless
+; MUI_FINISHPAGE_RUN_NOTCHECKED is defined). Update mode skips
+; this page entirely (FinishPagePre), so the run option cannot
+; fire there and the update relaunch in .onInstSuccess stays
+; the only start in that flow.
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE_NAME}"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FINISH_RUN_TEXT)"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE FinishPagePre
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_WELCOME
 !insertmacro MUI_UNPAGE_CONFIRM
+; A custom page between the confirm and progress pages asks
+; whether the settings stay (see un.KeepSettingsPageShow); the
+; dialog the uninstall section used before asked the same
+; question only after the program files were already gone.
+UninstPage custom un.KeepSettingsPageShow un.KeepSettingsPageLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
 
@@ -125,23 +148,163 @@ Var ChoiceDialog
 Var ChoiceRepair
 Var ChoiceUninstall
 Var ChoiceAction ; 0 = install/repair, 1 = uninstall
+Var KeepSettings ; uninstaller: 1 keeps config.json (the default)
+Var KeepSettingsCheck ; the keep-settings page's checkbox handle
 
-; Refuses to continue while the app itself is running, detected
-; through the same single-instance mutex the app creates
-; (src/instance.rs). SYNCHRONIZE access is enough to test that the
-; mutex exists. The app is tray-resident, so this is the common
-; case, not an edge case: replacing or deleting a running exe
-; fails partway through an install or uninstall.
-!macro CHECK_NOT_RUNNING
+; Sets $R8 from a process listing: 1 when a ${EXE_NAME} process
+; exists, 0 when none does, -1 when tasklist could not be run.
+; The listing runs through nsExec, so no console window appears.
+; A process listing is the deciding signal for whether the app
+; is gone: the single-instance mutex answers for as long as any
+; process holds a handle to it, so it can outlive the app,
+; while a process that no longer exists cannot come back. TAG
+; keeps the search labels unique per insertion site.
+!macro APP_PROCESS_RUNNING TAG
+  nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${EXE_NAME}" /NH'
+  Pop $0
+  Pop $1
+  ${If} $0 == "error"
+    StrCpy $R8 -1
+    Goto app_process_done_${TAG}
+  ${EndIf}
+  StrCpy $R8 0
+  StrLen $R7 $1
+  StrLen $R6 "${EXE_NAME}"
+  IntOp $R7 $R7 - $R6
+  StrCpy $R5 0
+  app_process_loop_${TAG}:
+    ${If} $R5 > $R7
+      Goto app_process_done_${TAG}
+    ${EndIf}
+    StrCpy $R4 $1 $R6 $R5
+    ${If} $R4 == "${EXE_NAME}"
+      StrCpy $R8 1
+      Goto app_process_done_${TAG}
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+    Goto app_process_loop_${TAG}
+  app_process_done_${TAG}:
+!macroend
+
+; Sets $R9: 1 while the app is running, 0 once it is gone. The
+; state combines the app's single-instance mutex (the same one
+; src/instance.rs creates) with the process listing above. The
+; mutex handle opened here is closed again before the macro
+; returns — no handle is held across a prompt, a kill or a
+; wait, so the mutex object dies with the app. When the
+; listing works it decides: a mutex that still answers with no
+; process behind it is a stale object and does not count as
+; running. Only when tasklist cannot run does the mutex answer
+; decide on its own. TAG is passed through to the listing.
+!macro APP_RUNNING TAG
+  StrCpy $R9 0
   System::Call 'kernel32::OpenMutex(i 0x00100000, i 0, t "Local\VRCIgnitionSingleInstance") i .r0'
   ${If} $0 != 0
     System::Call 'kernel32::CloseHandle(i $0)'
-    MessageBox MB_OK|MB_ICONEXCLAMATION "$(MSG_RUNNING)"
-    Abort
+    StrCpy $R9 1
+  ${EndIf}
+  !insertmacro APP_PROCESS_RUNNING ${TAG}
+  ${If} $R8 == 0
+    StrCpy $R9 0
+  ${ElseIf} $R8 == 1
+    StrCpy $R9 1
   ${EndIf}
 !macroend
 
-; Update mode counterpart of CHECK_NOT_RUNNING: the app is
+; Makes sure the app itself is not running. The app is
+; tray-resident, so a running app is the common case, not an
+; edge case. The user is asked once to quit it. The first
+; request goes through the app's named exit event (see
+; src/instance.rs): the app runs its normal exit path — the
+; config save and the stop-on-exit handling included — and
+; the state is polled for up to about 5 seconds. An app from
+; before the event existed has nothing to open, and an app
+; that does not exit on it falls through to the close
+; signal: taskkill without /F, then the state is polled — a
+; first check immediately, then every 500 ms for about 2
+; seconds. Minimize-to-tray turns a close into a hide, and a
+; tray-resident app never exits on a close signal, so a
+; longer wait would only stall Setup. If the app is still
+; running after that, a second prompt offers to force it
+; (taskkill /F) and the state is polled again, exiting as
+; soon as the process is gone, for up to about 10 seconds.
+; Each prompt appears at most once:
+; a "No" aborts, and an app that survives even the force kill
+; aborts with MSG_RUNNING_CLOSE_FAILED instead of being asked
+; about again. The kills run through nsExec, so no console
+; window flashes up. Setup continues only once APP_RUNNING
+; reports the app is gone.
+!macro ENSURE_NOT_RUNNING
+  !insertmacro APP_RUNNING gate
+  ${If} $R9 == 0
+    Goto ensure_not_running_done
+  ${EndIf}
+  MessageBox MB_YESNO|MB_ICONQUESTION "$(MSG_RUNNING_ASK_QUIT)" IDYES ensure_graceful_close
+  Abort
+  ensure_graceful_close:
+    ; The exit event first (fix54). EVENT_MODIFY_STATE
+    ; (0x0002) is the access SetEvent needs; the handle is
+    ; closed again right after the signal, as everywhere in
+    ; this script. OpenEvent failing — an older app, or the
+    ; app exited between the prompt and here — drops straight
+    ; to the close signal below.
+    System::Call 'kernel32::OpenEvent(i 0x0002, i 0, t "Local\VRCIgnitionExitRequest") i .r0'
+    ${If} $0 == 0
+      Goto ensure_close_signal
+    ${EndIf}
+    System::Call 'kernel32::SetEvent(i $0)'
+    System::Call 'kernel32::CloseHandle(i $0)'
+    StrCpy $9 0
+  ensure_event_wait:
+    !insertmacro APP_RUNNING event
+    ${If} $R9 == 0
+      Goto ensure_not_running_done
+    ${EndIf}
+    IntOp $9 $9 + 1
+    ${If} $9 >= 10
+      Goto ensure_close_signal
+    ${EndIf}
+    Sleep 500
+    Goto ensure_event_wait
+  ensure_close_signal:
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "${EXE_NAME}"'
+    Pop $0
+    StrCpy $9 0
+  ensure_graceful_wait:
+    !insertmacro APP_RUNNING graceful
+    ${If} $R9 == 0
+      Goto ensure_not_running_done
+    ${EndIf}
+    IntOp $9 $9 + 1
+    ${If} $9 >= 4
+      Goto ensure_ask_force
+    ${EndIf}
+    Sleep 500
+    Goto ensure_graceful_wait
+  ensure_ask_force:
+    MessageBox MB_YESNO|MB_ICONQUESTION "$(MSG_RUNNING_ASK_FORCE)" IDYES ensure_force_close
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(MSG_RUNNING_EXIT_FROM_TRAY)"
+    Abort
+  ensure_force_close:
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${EXE_NAME}"'
+    Pop $0
+    StrCpy $9 0
+  ensure_force_wait:
+    !insertmacro APP_RUNNING force
+    ${If} $R9 == 0
+      Goto ensure_not_running_done
+    ${EndIf}
+    IntOp $9 $9 + 1
+    ${If} $9 >= 20
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(MSG_RUNNING_CLOSE_FAILED)"
+      Abort
+    ${EndIf}
+    Sleep 500
+    Goto ensure_force_wait
+  ensure_not_running_done:
+!macroend
+
+; Update mode counterpart of ENSURE_NOT_RUNNING: the app is
 ; expected to be running (it started this installer), so wait
 ; for its single-instance mutex to disappear as it exits. About
 ; 30 seconds of retries, then give up with a message.
@@ -184,7 +347,7 @@ Function .onInit
     !insertmacro WAIT_FOR_APP_EXIT
   ${Else}
     !insertmacro MUI_LANGDLL_DISPLAY
-    !insertmacro CHECK_NOT_RUNNING
+    !insertmacro ENSURE_NOT_RUNNING
   ${EndIf}
   StrCpy $ChoiceAction 0
   ; Detection: the uninstall registration is written by every
@@ -320,8 +483,14 @@ Section /o "$(SEC_DESKTOP_NAME)" SecDesktop
   CreateShortcut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${EXE_NAME}"
 SectionEnd
 
-LangString MSG_RUNNING ${LANG_ENGLISH} "${PRODUCT_NAME} is running. Close it first (it may be in the system tray), then run this again."
-LangString MSG_RUNNING ${LANG_JAPANESE} "${PRODUCT_NAME} が起動中です。先に終了してから（トレイに入っていることがあります）、もう一度実行してください。"
+LangString MSG_RUNNING_ASK_QUIT ${LANG_ENGLISH} "${PRODUCT_NAME} is running. Quit it and continue?"
+LangString MSG_RUNNING_ASK_QUIT ${LANG_JAPANESE} "${PRODUCT_NAME} が起動中です。終了して続けますか？"
+LangString MSG_RUNNING_ASK_FORCE ${LANG_ENGLISH} "${PRODUCT_NAME} could not be closed (it may be in the tray). Force it to quit and continue?"
+LangString MSG_RUNNING_ASK_FORCE ${LANG_JAPANESE} "${PRODUCT_NAME} を終了できませんでした（トレイに残っている可能性があります）。強制終了して続けますか？"
+LangString MSG_RUNNING_EXIT_FROM_TRAY ${LANG_ENGLISH} "Exit ${PRODUCT_NAME} from its tray menu, then run this again."
+LangString MSG_RUNNING_EXIT_FROM_TRAY ${LANG_JAPANESE} "トレイのメニューから ${PRODUCT_NAME} を終了してから、もう一度実行してください。"
+LangString MSG_RUNNING_CLOSE_FAILED ${LANG_ENGLISH} "${PRODUCT_NAME} could not be closed. Exit it from its tray menu, then run this again."
+LangString MSG_RUNNING_CLOSE_FAILED ${LANG_JAPANESE} "${PRODUCT_NAME} を終了できませんでした。トレイのメニューから終了してから、もう一度実行してください。"
 LangString MSG_UPDATE_STILL_RUNNING ${LANG_ENGLISH} "${PRODUCT_NAME} did not exit. Close it, then run the update again."
 LangString MSG_UPDATE_STILL_RUNNING ${LANG_JAPANESE} "${PRODUCT_NAME} が終了しませんでした。終了してから、もう一度更新してください。"
 LangString CHOICE_INSTALLED_IN ${LANG_ENGLISH} "${PRODUCT_NAME} is already installed in:"
@@ -332,8 +501,10 @@ LangString CHOICE_UNINSTALL ${LANG_ENGLISH} "Uninstall - remove ${PRODUCT_NAME} 
 LangString CHOICE_UNINSTALL ${LANG_JAPANESE} "アンインストール - ${PRODUCT_NAME} をこのコンピュータから削除します"
 LangString MSG_NO_UNINSTALLER ${LANG_ENGLISH} "The uninstaller was not found in $ExistingInstallDir, so the existing install cannot be removed here. Setup will continue with an install over it."
 LangString MSG_NO_UNINSTALLER ${LANG_JAPANESE} "$ExistingInstallDir にアンインストーラが見つからないため、既存のインストールをここでは削除できません。代わりに上書きインストールを続けます。"
-LangString MSG_REMOVE_SETTINGS ${LANG_ENGLISH} "Also remove the settings (config.json) from $INSTDIR? Choose No to keep them."
-LangString MSG_REMOVE_SETTINGS ${LANG_JAPANESE} "$INSTDIR の設定（config.json）も削除しますか？「いいえ」を選ぶと設定は残ります。"
+LangString UN_KEEP_SETTINGS ${LANG_ENGLISH} "Keep settings (config.json)"
+LangString UN_KEEP_SETTINGS ${LANG_JAPANESE} "設定（config.json）を残す"
+LangString FINISH_RUN_TEXT ${LANG_ENGLISH} "Run ${PRODUCT_NAME}"
+LangString FINISH_RUN_TEXT ${LANG_JAPANESE} "${PRODUCT_NAME} を起動する"
 LangString SEC_MAIN_NAME ${LANG_ENGLISH} "${PRODUCT_NAME} (required)"
 LangString SEC_MAIN_NAME ${LANG_JAPANESE} "${PRODUCT_NAME}（必須）"
 LangString SEC_DESKTOP_NAME ${LANG_ENGLISH} "Desktop shortcut"
@@ -359,11 +530,43 @@ FunctionEnd
 ; Uninstaller
 ; ----------------------------------------------------------------
 
+; The keep-settings page: one checkbox, checked by default.
+; The uninstall section reads the choice the leave function
+; stores in $KeepSettings; a silent uninstall never shows the
+; page and keeps the default from un.onInit — the settings
+; stay, as the old dialog's silent default also kept them.
+Function un.KeepSettingsPageShow
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateCheckbox} 0 0 100% 12u "$(UN_KEEP_SETTINGS)"
+  Pop $KeepSettingsCheck
+  ${If} $KeepSettings == 1
+    ${NSD_Check} $KeepSettingsCheck
+  ${EndIf}
+  nsDialogs::Show
+FunctionEnd
+
+Function un.KeepSettingsPageLeave
+  ${NSD_GetState} $KeepSettingsCheck $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $KeepSettings 1
+  ${Else}
+    StrCpy $KeepSettings 0
+  ${EndIf}
+FunctionEnd
+
 Function un.onInit
-  ; Language first, so even the running-app refusal below is
+  ; Language first, so even the running-app prompt below is
   ; shown in the language the installer recorded.
   !insertmacro MUI_UNGETLANGUAGE
-  !insertmacro CHECK_NOT_RUNNING
+  ; The keep-settings default, set before anything can read
+  ; it: the page below starts from it, and a silent run keeps
+  ; it without ever showing the page.
+  StrCpy $KeepSettings 1
+  !insertmacro ENSURE_NOT_RUNNING
 FunctionEnd
 
 Section "Uninstall"
@@ -386,17 +589,15 @@ Section "Uninstall"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "${INSTALL_KEY}"
 
-  ; Settings live next to the exe. Removing them is the user's
-  ; choice; the default is to keep them. MB_DEFBUTTON2 makes "No"
-  ; the focused button.
-  MessageBox MB_YESNO|MB_DEFBUTTON2 \
-    "$(MSG_REMOVE_SETTINGS)" \
-    /SD IDNO IDYES remove_settings IDNO keep_settings
-  remove_settings:
+  ; Settings live next to the exe. Whether they go with the
+  ; uninstall was chosen on the page before this section ran
+  ; (un.KeepSettingsPageShow); unchecked there removes exactly
+  ; the files the old dialog's Yes removed.
+  ${If} $KeepSettings == 0
     Delete "$INSTDIR\config.json"
     Delete "$INSTDIR\config.json.bak"
     Delete "$INSTDIR\config.json.tmp"
-  keep_settings:
+  ${EndIf}
   Delete "$INSTDIR\Uninstall.exe"
   ; Without /r: the folder is removed only when nothing (kept
   ; settings included) remains in it.
