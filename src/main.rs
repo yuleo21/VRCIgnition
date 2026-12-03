@@ -12,6 +12,7 @@ mod platform;
 mod portowner;
 mod relay;
 mod tray;
+mod triggers;
 mod update;
 mod vrchat;
 mod watcher;

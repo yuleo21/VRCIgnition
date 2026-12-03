@@ -21,6 +21,7 @@ use crate::platform;
 use crate::update::ReleaseInfo;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::tray::{TrayChannel, TrayIcon};
+use crate::triggers::{TriggerScheduler, TriggerSource};
 use crate::vrchat;
 use crate::watcher::{HmdStatus, HmdWatcher};
 
@@ -272,6 +273,12 @@ pub struct OscRelayApp {
     // move).
     vrchat_override_missing: bool,
     last_vrchat_running: bool,
+    // Delayed trigger actions (SPEC 2.4) waiting for their
+    // deadline, and the clock they are scheduled against: the
+    // scheduler takes plain Durations, and this instant is the
+    // fixed point they count from. Runtime state only.
+    trigger_scheduler: TriggerScheduler,
+    started_at: Instant,
     // VRChat launch profiles (SPEC 2.9) and their runtime UI state.
     vrchat_profiles: Vec<VrchatProfile>,
     selected_profile: Option<usize>,
@@ -502,6 +509,8 @@ impl OscRelayApp {
             detected_vrchat_exe,
             vrchat_override_missing,
             last_vrchat_running: false,
+            trigger_scheduler: TriggerScheduler::new(),
+            started_at: Instant::now(),
             vrchat_profiles,
             selected_profile: None,
             profile_editor: None,
@@ -1253,6 +1262,9 @@ impl OscRelayApp {
             .find(|d| d.config.id == app_id)
             .map(|d| d.id);
         if let Some(entry_id) = current_id {
+            // A preset launch is a manual start: it cancels what
+            // the app's triggers were waiting to do (SPEC 2.4).
+            self.trigger_scheduler.cancel_app(entry_id);
             self.apply_trigger_action(entry_id, TriggerAction::Start, Some(&context));
         } else {
             // The app was removed after the preset launch queued it
@@ -1506,6 +1518,11 @@ impl OscRelayApp {
         action: TriggerAction,
         context: Option<&str>,
     ) {
+        // A manual action (no event behind it) supersedes whatever
+        // the app's triggers were still waiting to do (SPEC 2.4).
+        if context.is_none() {
+            self.trigger_scheduler.cancel_app(entry_id);
+        }
         let Some(entry) = self.destinations.iter().find(|d| d.id == entry_id) else {
             return;
         };
@@ -1541,14 +1558,15 @@ impl OscRelayApp {
 
     fn handle_trigger_transition(
         &mut self,
+        source: TriggerSource,
         was_active: bool,
         is_active: bool,
         rise_label: &str,
         fall_label: &str,
-        on_rise: impl Fn(&DestinationConfig) -> TriggerAction,
-        on_fall: impl Fn(&DestinationConfig) -> TriggerAction,
+        on_rise: impl Fn(&DestinationConfig) -> (TriggerAction, u32),
+        on_fall: impl Fn(&DestinationConfig) -> (TriggerAction, u32),
     ) {
-        let (action_of, label): (&dyn Fn(&DestinationConfig) -> TriggerAction, &str) =
+        let (setting_of, label): (&dyn Fn(&DestinationConfig) -> (TriggerAction, u32), &str) =
             if !was_active && is_active {
                 (&on_rise, rise_label)
             } else if was_active && !is_active {
@@ -1556,13 +1574,59 @@ impl OscRelayApp {
             } else {
                 return;
             };
-        let ids: Vec<u64> = self.destinations.iter().map(|d| d.id).collect();
-        for id in ids {
-            let Some(entry) = self.destinations.iter().find(|d| d.id == id) else {
-                continue;
-            };
-            let action = action_of(&entry.config);
-            self.apply_trigger_action(id, action, Some(label));
+        let settings: Vec<(u64, TriggerAction, u32)> = self
+            .destinations
+            .iter()
+            .map(|d| {
+                let (action, delay_secs) = setting_of(&d.config);
+                (d.id, action, delay_secs)
+            })
+            .collect();
+        let outcome =
+            self.trigger_scheduler
+                .on_transition(source, label, settings, self.trigger_now());
+        for item in &outcome.scheduled {
+            if let Some(entry) = self.destinations.iter().find(|d| d.id == item.entry_id) {
+                let seconds = item
+                    .deadline
+                    .saturating_sub(self.trigger_now())
+                    .as_secs()
+                    .to_string();
+                self.logger.push(i18n::tf(
+                    "log.app.trigger_delayed",
+                    &[
+                        ("name", &entry.config.name),
+                        ("context", label),
+                        ("action", item.action.label()),
+                        ("seconds", &seconds),
+                    ],
+                ));
+            }
+        }
+        for item in outcome.due {
+            self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
+        }
+    }
+
+    /// The scheduler's clock: time since this app started, passed
+    /// into the pure scheduling functions.
+    fn trigger_now(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    /// Fires the delayed trigger actions whose deadline has
+    /// arrived, through the same path as immediate ones, and
+    /// schedules a frame for the next deadline. Like the immediate
+    /// transitions above, this runs in update(): while no frames
+    /// run (the tray-hidden question of SPEC section 8), a due
+    /// action waits for the next frame.
+    fn fire_due_triggers(&mut self, ctx: &egui::Context) {
+        let now = self.trigger_now();
+        for item in self.trigger_scheduler.take_due(now) {
+            self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
+        }
+        if let Some(delay) = self.trigger_scheduler.next_delay(now) {
+            ctx.request_repaint_after(delay);
         }
     }
 
@@ -2428,34 +2492,39 @@ impl eframe::App for OscRelayApp {
         let hmd_status = self.watcher.status();
 
         self.handle_trigger_transition(
+            TriggerSource::Hmd,
             self.last_hmd_connected,
             hmd_status.hmd_connected,
             i18n::t("ctx.hmd_connect"),
             i18n::t("ctx.hmd_disconnect"),
-            |c| c.on_hmd_connect,
-            |c| c.on_hmd_disconnect,
+            |c| (c.on_hmd_connect, c.on_hmd_connect_delay_secs),
+            |c| (c.on_hmd_disconnect, c.on_hmd_disconnect_delay_secs),
         );
         self.last_hmd_connected = hmd_status.hmd_connected;
 
         self.handle_trigger_transition(
+            TriggerSource::SteamVr,
             self.last_steamvr_running,
             hmd_status.steamvr_running,
             i18n::t("ctx.steamvr_start"),
             i18n::t("ctx.steamvr_stop"),
-            |c| c.on_steamvr_start,
-            |c| c.on_steamvr_stop,
+            |c| (c.on_steamvr_start, c.on_steamvr_start_delay_secs),
+            |c| (c.on_steamvr_stop, c.on_steamvr_stop_delay_secs),
         );
         self.last_steamvr_running = hmd_status.steamvr_running;
 
         self.handle_trigger_transition(
+            TriggerSource::VrChat,
             self.last_vrchat_running,
             hmd_status.vrchat_running,
             i18n::t("ctx.vrchat_start"),
             i18n::t("ctx.vrchat_exit"),
-            |c| c.on_vrchat_start,
-            |c| c.on_vrchat_stop,
+            |c| (c.on_vrchat_start, c.on_vrchat_start_delay_secs),
+            |c| (c.on_vrchat_stop, c.on_vrchat_stop_delay_secs),
         );
         self.last_vrchat_running = hmd_status.vrchat_running;
+
+        self.fire_due_triggers(ctx);
 
         // One hint per relay run when nothing arrives for a while:
         // the usual cause is OSC being off in VRChat, which otherwise
@@ -2814,11 +2883,13 @@ impl eframe::App for OscRelayApp {
 
         if let Some(idx) = start_idx {
             let entry = &self.destinations[idx];
+            self.trigger_scheduler.cancel_app(entry.id);
             self.launcher
                 .start(entry.id, &entry.config, self.listen_port, &self.logger);
         }
         if let Some(idx) = stop_idx {
             let entry = &self.destinations[idx];
+            self.trigger_scheduler.cancel_app(entry.id);
             self.launcher
                 .stop(entry.id, &entry.config.name, &self.logger);
         }
@@ -2833,6 +2904,7 @@ impl eframe::App for OscRelayApp {
         }
         if let Some(idx) = remove_idx {
             let entry = self.destinations.remove(idx);
+            self.trigger_scheduler.cancel_app(entry.id);
             if self.launcher.is_running(entry.id) {
                 self.launcher
                     .stop(entry.id, &entry.config.name, &self.logger);
@@ -3641,6 +3713,7 @@ fn show_destination(
                             ui,
                             (entry.id, "hmd_connect"),
                             &mut entry.config.on_hmd_connect,
+                            &mut entry.config.on_hmd_connect_delay_secs,
                         ) {
                             automation_changed = true;
                         }
@@ -3648,6 +3721,7 @@ fn show_destination(
                             ui,
                             (entry.id, "hmd_disconnect"),
                             &mut entry.config.on_hmd_disconnect,
+                            &mut entry.config.on_hmd_disconnect_delay_secs,
                         ) {
                             automation_changed = true;
                         }
@@ -3658,6 +3732,7 @@ fn show_destination(
                             ui,
                             (entry.id, "steamvr_start"),
                             &mut entry.config.on_steamvr_start,
+                            &mut entry.config.on_steamvr_start_delay_secs,
                         ) {
                             automation_changed = true;
                         }
@@ -3665,6 +3740,7 @@ fn show_destination(
                             ui,
                             (entry.id, "steamvr_stop"),
                             &mut entry.config.on_steamvr_stop,
+                            &mut entry.config.on_steamvr_stop_delay_secs,
                         ) {
                             automation_changed = true;
                         }
@@ -3675,6 +3751,7 @@ fn show_destination(
                             ui,
                             (entry.id, "vrchat_start"),
                             &mut entry.config.on_vrchat_start,
+                            &mut entry.config.on_vrchat_start_delay_secs,
                         ) {
                             automation_changed = true;
                         }
@@ -3682,6 +3759,7 @@ fn show_destination(
                             ui,
                             (entry.id, "vrchat_stop"),
                             &mut entry.config.on_vrchat_stop,
+                            &mut entry.config.on_vrchat_stop_delay_secs,
                         ) {
                             automation_changed = true;
                         }
@@ -3745,25 +3823,44 @@ fn trigger_combo_cell(
     ui: &mut egui::Ui,
     id_salt: (u64, &'static str),
     action: &mut TriggerAction,
+    delay_secs: &mut u32,
 ) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(action.label())
-        .width(72.0)
-        .show_ui(ui, |ui| {
-            for option in [
-                TriggerAction::None,
-                TriggerAction::Start,
-                TriggerAction::Stop,
-            ] {
-                if ui
-                    .selectable_value(action, option, option.label())
-                    .changed()
-                {
-                    changed = true;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(action.label())
+            .width(72.0)
+            .show_ui(ui, |ui| {
+                for option in [
+                    TriggerAction::None,
+                    TriggerAction::Start,
+                    TriggerAction::Stop,
+                ] {
+                    if ui
+                        .selectable_value(action, option, option.label())
+                        .changed()
+                    {
+                        changed = true;
+                    }
                 }
+            });
+        // The delay only means something next to an action; with
+        // None it stays in the config, hidden, and comes back if
+        // an action is picked again.
+        if *action != TriggerAction::None {
+            ui.label(i18n::t("row.delay"));
+            let resp = ui
+                .add(
+                    egui::DragValue::new(delay_secs)
+                        .range(0..=3600)
+                        .speed(1.0),
+                )
+                .on_hover_text(i18n::t("row.delay_hover"));
+            if resp.changed() {
+                changed = true;
             }
-        });
+        }
+    });
     changed
 }
 

@@ -42,6 +42,13 @@ fn default_true() -> bool {
     true
 }
 
+/// A trigger delay of 0 means "run at once" and is the default, so
+/// the field stays out of the saved file while it is 0: config files
+/// written before delays existed load and save back unchanged.
+fn is_zero_delay(value: &u32) -> bool {
+    *value == 0
+}
+
 fn default_name() -> String {
     "App".to_string()
 }
@@ -86,6 +93,22 @@ pub struct DestinationConfig {
     pub on_vrchat_start: TriggerAction,
     #[serde(default)]
     pub on_vrchat_stop: TriggerAction,
+    // Per-event delay in seconds, beside its action above. 0 (the
+    // default, and the value old config files load with) runs the
+    // action at once; a positive value schedules it instead (see
+    // src/triggers.rs for the scheduling rules).
+    #[serde(default, skip_serializing_if = "is_zero_delay")]
+    pub on_hmd_connect_delay_secs: u32,
+    #[serde(default, skip_serializing_if = "is_zero_delay")]
+    pub on_hmd_disconnect_delay_secs: u32,
+    #[serde(default, skip_serializing_if = "is_zero_delay")]
+    pub on_steamvr_start_delay_secs: u32,
+    #[serde(default, skip_serializing_if = "is_zero_delay")]
+    pub on_steamvr_stop_delay_secs: u32,
+    #[serde(default, skip_serializing_if = "is_zero_delay")]
+    pub on_vrchat_start_delay_secs: u32,
+    #[serde(default, skip_serializing_if = "is_zero_delay")]
+    pub on_vrchat_stop_delay_secs: u32,
     // Off unless the user enables it. Config files without this field
     // load as false, and new entries start with it off.
     #[serde(default)]
@@ -141,6 +164,12 @@ impl Default for DestinationConfig {
             on_steamvr_stop: TriggerAction::None,
             on_vrchat_start: TriggerAction::None,
             on_vrchat_stop: TriggerAction::None,
+            on_hmd_connect_delay_secs: 0,
+            on_hmd_disconnect_delay_secs: 0,
+            on_steamvr_start_delay_secs: 0,
+            on_steamvr_stop_delay_secs: 0,
+            on_vrchat_start_delay_secs: 0,
+            on_vrchat_stop_delay_secs: 0,
             start_on_launch: false,
             start_on_hmd_connect: false,
             stop_on_hmd_disconnect: false,
@@ -930,6 +959,42 @@ mod tests {
         assert_eq!(config.destinations[0].on_vrchat_start, TriggerAction::None);
         assert_eq!(config.destinations[0].on_vrchat_stop, TriggerAction::None);
         assert_eq!(config.destinations[0].id, "");
+    }
+
+    #[test]
+    fn trigger_delays_default_to_zero_and_stay_out_of_the_saved_file() {
+        // A config written before delays existed loads with every
+        // delay at 0, and saving it back writes no delay fields, so
+        // the file is unchanged by the round trip.
+        let raw = r#"{"destinations": [{"name": "App", "on_hmd_connect": "Start"}]}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        let dest = &config.destinations[0];
+        assert_eq!(dest.on_hmd_connect_delay_secs, 0);
+        assert_eq!(dest.on_hmd_disconnect_delay_secs, 0);
+        assert_eq!(dest.on_steamvr_start_delay_secs, 0);
+        assert_eq!(dest.on_steamvr_stop_delay_secs, 0);
+        assert_eq!(dest.on_vrchat_start_delay_secs, 0);
+        assert_eq!(dest.on_vrchat_stop_delay_secs, 0);
+        let saved = serde_json::to_string(&config).expect("serialize");
+        assert!(
+            !saved.contains("delay_secs"),
+            "zero delays must not be written: {saved}"
+        );
+    }
+
+    #[test]
+    fn trigger_delays_roundtrip() {
+        let raw = r#"{"destinations": [{"name": "App",
+            "on_steamvr_stop": "Stop", "on_steamvr_stop_delay_secs": 45,
+            "on_vrchat_start_delay_secs": 3600}]}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        let dest = &config.destinations[0];
+        assert_eq!(dest.on_steamvr_stop_delay_secs, 45);
+        assert_eq!(dest.on_vrchat_start_delay_secs, 3600);
+        let saved = serde_json::to_string(&config).expect("serialize");
+        assert!(saved.contains("\"on_steamvr_stop_delay_secs\":45"));
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert_eq!(reloaded, config);
     }
 
     #[test]
