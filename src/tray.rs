@@ -44,10 +44,7 @@
 //! outcome is reported through the channel; the app's poll then
 //! only syncs its hidden state and re-issues the in-frame Focus
 //! solely when the tray thread reports the activation did not
-//! land, so the two actors never fight over the foreground. Every
-//! call's result is logged, so a machine where the focus still
-//! lands elsewhere hands back which route ran and what it
-//! returned.
+//! land, so the two actors never fight over the foreground.
 //!
 //! Hiding into the tray has the mirror-image problem: when the
 //! foreground window is hidden and the app names no successor,
@@ -81,8 +78,7 @@
 //! activates the snapshot's newest live entry with the same
 //! two-route routine as a Show, and guards the landing from
 //! its message loop (the guard is described at the end of this
-//! comment). Every step is logged like the rest of the tray
-//! chain.
+//! comment).
 //!
 //! The first real-machine run of that design still landed
 //! wrong, and a second external review (two reviewers, agreeing)
@@ -106,13 +102,7 @@
 //! once a hand-off has consumed it. A startup capture in main()
 //! seeds the history with the window the user was on before
 //! this process created its own, so the first hide after a
-//! launch has a candidate too. Recorded and rejected foreground
-//! events are logged with the window's title, class and owning
-//! process only while the config's hidden log_foreground_events
-//! switch is on (default off: those lines name other apps'
-//! windows, and the hand-off hunt they served is closed); a
-//! hide decision also logs the top of the z-order below the
-//! main window, as a cross-check only.
+//! launch has a candidate too.
 //!
 //! The hand-off then landed — the log proved it, read-back and
 //! all — and was stolen anyway: seconds later, with no user
@@ -128,15 +118,11 @@
 //! the main window coming back) and runs each one through one
 //! reaction rule. A switch to the target is fine; the main
 //! window coming back ends the guard; a switch within ~150 ms
-//! of the last user input is the user taking the foreground
-//! himself, and the guard yields; anything else is a
-//! programmatic theft, and the target is re-asserted through
-//! the same two-route routine, at most five times. Every event
-//! is logged with its time since the hand-off, the window's
-//! identity, and the gap since the last input
-//! (GetLastInputInfo), and the guard's end line names the
-//! outcome — so the next failing machine, if any, says who
-//! took the foreground, when, and whether input was involved.
+//! of the last user input (GetLastInputInfo) is the user
+//! taking the foreground himself, and the guard yields;
+//! anything else is a programmatic theft, and the target is
+//! re-asserted through the same two-route routine, at most
+//! five times.
 //!
 //! The hide was only half of the owner's flow, though: he
 //! closes into the tray and later picks Exit, and the exit
@@ -201,9 +187,12 @@
 //! icon id): on a machine where the pin does not take effect, a
 //! version-4-only decoder would silently drop or misplace every
 //! callback, and two static audits cannot tell the layouts apart
-//! from here. Registration results and the first occurrence of each
-//! distinct callback are logged (app log + tray-debug.txt next to
-//! the exe) so a misbehaving machine hands back evidence.
+//! from here. A failed registration is logged to the app log; the
+//! rest of the tray's operation is not logged. The diagnostic
+//! logging this module carried while the tray behavior was being
+//! fixed on the owner's machine (a debug file next to the exe,
+//! per-event foreground lines, step-by-step hand-off, guard and
+//! exit lines) was removed once the behavior was confirmed.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
@@ -237,14 +226,7 @@ use std::thread::JoinHandle;
 /// and posts the tray window a message; the tray thread takes it
 /// and activates its first live, still-eligible entry once the
 /// main window is actually hidden (see perform_handoff). None =
-/// no hand-off pending. `log_foreground_events` is the app's
-/// copy of the config's hidden diagnostic switch of the same
-/// name: while it is off (the default), the hook records the
-/// history silently — the per-event lines that name foreign
-/// windows (recorded, rejected, pin) are diagnostics for a
-/// hand-off hunt and stay out of the log; while it is on, the
-/// hook logs them as it did while the hand-off was being built.
-/// `exit_latched` goes the other way for a
+/// no hand-off pending. `exit_latched` goes the other way for a
 /// tray Exit out of the hidden state: the tray thread activates
 /// the hand-off target and wakes the app itself (see
 /// exit_from_hidden), and the app sets this flag in the frame
@@ -275,10 +257,6 @@ pub struct TrayChannel {
     pub pinned_target: std::sync::Mutex<Option<usize>>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub pending_handoff: std::sync::Mutex<Option<PendingHandoff>>,
-    // Set once by the app from the config at startup; read by
-    // the tray thread's hook callback on Windows.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub log_foreground_events: AtomicBool,
 }
 
 impl TrayChannel {
@@ -293,7 +271,6 @@ impl TrayChannel {
             pinned_target: std::sync::Mutex::new(None),
             pending_handoff: std::sync::Mutex::new(None),
             exit_latched: AtomicBool::new(false),
-            log_foreground_events: AtomicBool::new(false),
         }
     }
 }
@@ -376,8 +353,6 @@ pub(crate) fn tray_anchor(wparam: usize) -> (i32, i32) {
 // Tray callback event values. The mouse messages are the plain
 // Windows constants; the NIN_* values are WM_USER (0x0400) based.
 const WM_CONTEXTMENU: u32 = 0x007B;
-#[allow(dead_code)] // Only the Windows callback logger reads it.
-const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const NIN_SELECT: u32 = 0x0400;
@@ -565,8 +540,7 @@ pub(crate) const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub(crate) const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 
 /// Why a foreground window was not admitted to the history (or,
-/// at hand-off time, no longer counts). The string form is what
-/// the diagnostics log.
+/// at hand-off time, no longer counts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // Produced on Windows; tests cover it everywhere.
 pub(crate) enum ForegroundReject {
@@ -576,20 +550,6 @@ pub(crate) enum ForegroundReject {
     Cloaked,
     HasOwner,
     ToolwindowWithoutAppWindow,
-}
-
-impl ForegroundReject {
-    #[allow(dead_code)] // Used by the Windows diagnostics; tests cover it everywhere.
-    pub(crate) fn as_str(&self) -> &'static str {
-        match self {
-            ForegroundReject::OurProcess => "our-process",
-            ForegroundReject::DenylistedClass => "denylisted-class",
-            ForegroundReject::NotVisible => "not-visible",
-            ForegroundReject::Cloaked => "cloaked",
-            ForegroundReject::HasOwner => "has-owner",
-            ForegroundReject::ToolwindowWithoutAppWindow => "toolwindow-without-appwindow",
-        }
-    }
 }
 
 /// Shell and system window classes that are never a window the
@@ -890,11 +850,7 @@ pub(crate) fn guard_reaction(
 /// snapshot (not the live values) is what the tray thread works
 /// from: the hide itself fires a foreground event, to whatever
 /// window the OS picks, and that event must not become the
-/// target. The top of the z-order below the main window is
-/// logged alongside, as a cross-check only: whether the OS
-/// default (which follows the z-order) or the history names the
-/// window the user expects is exactly what a failing machine
-/// has to tell us; the hand-off itself does not use it.
+/// target.
 /// Whether a hide may record a focus hand-off at all: the
 /// window being hidden must be the one holding the foreground.
 /// A close can also reach a background window — the taskbar
@@ -902,9 +858,9 @@ pub(crate) fn guard_reaction(
 /// window that is not the foreground moves nothing on screen,
 /// so raising the remembered window would tear the foreground
 /// away from the window the user is actually working in. The
-/// fix32 hand-off had this precondition (and logged the skip);
-/// the hook-based rebuild dropped it, and the revision 34
-/// review put it back. The inputs are the current foreground
+/// fix32 hand-off had this precondition; the hook-based
+/// rebuild dropped it, and the revision 34 review put it
+/// back. The inputs are the current foreground
 /// window normalized to its root owner, and the main window's
 /// handle (0 while unpublished, which never holds the
 /// foreground for this purpose).
@@ -914,10 +870,7 @@ pub(crate) fn we_hold_foreground(foreground_root: usize, main_hwnd: usize) -> bo
 }
 
 #[cfg(windows)]
-pub(crate) fn request_foreground_handoff(
-    channel: &TrayChannel,
-    logger: &crate::logger::Logger,
-) {
+pub(crate) fn request_foreground_handoff(channel: &TrayChannel) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
 
@@ -929,10 +882,6 @@ pub(crate) fn request_foreground_handoff(
     let main = channel.main_hwnd.load(std::sync::atomic::Ordering::SeqCst);
     let foreground_root = root_owner(unsafe { GetForegroundWindow() } as usize);
     if !we_hold_foreground(foreground_root, main) {
-        tray_debug(
-            logger,
-            "tray: handoff: skipped (main window is not the foreground); the OS default applies",
-        );
         return;
     }
 
@@ -947,154 +896,16 @@ pub(crate) fn request_foreground_handoff(
         .map(|history| history.snapshot())
         .unwrap_or_default();
     if let Ok(mut pending) = channel.pending_handoff.lock() {
-        *pending = Some(PendingHandoff {
-            pinned,
-            history: history.clone(),
-        });
+        *pending = Some(PendingHandoff { pinned, history });
     }
-    let pinned_text = match pinned {
-        Some(pin) => format!("0x{pin:X}"),
-        None => "none".to_string(),
-    };
-    let targets = history
-        .iter()
-        .map(|hwnd| format!("0x{hwnd:X}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    tray_debug(
-        logger,
-        &format!("tray: handoff: pending recorded: pinned={pinned_text} targets=[{targets}]"),
-    );
-    log_zorder_cross_check(channel, logger);
     let tray = channel.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst);
     if tray == 0 {
         // The hide decision required a live tray, so the handle
         // is published by now; if it is somehow not, the pending
-        // snapshot stays in the channel and the skip is logged.
-        tray_debug(
-            logger,
-            "tray: handoff: tray window unknown; the hand-off cannot run",
-        );
+        // snapshot stays in the channel and no hand-off runs.
         return;
     }
     unsafe { PostMessageW(tray as HWND, MSG_TRAY_HANDOFF, 0, 0) };
-}
-
-/// Logs the top five windows of the z-order below the main
-/// window (title and class each), as the hand-off's cross-check:
-/// the OS default landing follows this order, so a log from a
-/// machine where the hand-off still lands wrong shows whether
-/// the history or the z-order named the window the user meant.
-#[cfg(windows)]
-fn log_zorder_cross_check(channel: &TrayChannel, logger: &crate::logger::Logger) {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindow, GW_HWNDNEXT};
-
-    let main = channel.main_hwnd.load(std::sync::atomic::Ordering::SeqCst);
-    if main == 0 {
-        return;
-    }
-    let mut entries: Vec<String> = Vec::new();
-    let mut current = main as HWND;
-    for _ in 0..5 {
-        let next = unsafe { GetWindow(current, GW_HWNDNEXT) };
-        if next.is_null() {
-            break;
-        }
-        current = next;
-        let desc = describe_window(next as usize);
-        entries.push(format!(
-            "0x{:X} \"{}\" ({})",
-            next as usize, desc.title, desc.class_name
-        ));
-    }
-    tray_debug(
-        logger,
-        &format!("tray: z-order below main: [{}]", entries.join(", ")),
-    );
-}
-
-/// One line of tray diagnostics, mirrored to the app log (through
-/// the shared Logger) and to tray-debug.txt next to the exe. The
-/// file is append-only and only ever receives startup results,
-/// state changes and first-seen callbacks, so it stays small; it
-/// exists so a machine where the tray misbehaves can hand back
-/// evidence instead of another round of guessing.
-#[cfg(windows)]
-fn tray_debug(logger: &crate::logger::Logger, line: &str) {
-    logger.push(line);
-    append_tray_debug_file(line);
-}
-
-/// Mirrors one app-side line about the tray exit/show path to the
-/// app log and (on Windows) tray-debug.txt, so the owner's one file
-/// shows the whole chain: menu pick, wake, the app observing the
-/// flag, the close decision, and on_exit.
-pub(crate) fn debug_mirror(logger: &crate::logger::Logger, line: &str) {
-    #[cfg(windows)]
-    tray_debug(logger, line);
-    #[cfg(not(windows))]
-    logger.push(line);
-}
-
-#[cfg(windows)]
-fn append_tray_debug_file(line: &str) {
-    use std::io::Write;
-
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("tray-debug.txt"))
-    {
-        let _ = writeln!(file, "{line}");
-    }
-}
-
-/// Logs the first occurrence of each distinct tray callback (by
-/// decoded event and layout) with its raw parameters and the decoded
-/// intent. Mouse-move callbacks are never logged: they arrive
-/// constantly while the cursor hovers over the icon. Everything else
-/// is a user action or a shell notification, and the first-seen
-/// dedupe keeps both the app log and tray-debug.txt small.
-#[cfg(windows)]
-fn log_callback_once(
-    logger: &crate::logger::Logger,
-    wparam: usize,
-    lparam: isize,
-    intent: TrayIntent,
-) {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-
-    let packed = lparam as u32;
-    let v4 = packed >> 16 != 0;
-    let event = if v4 { packed & 0xFFFF } else { packed };
-    if event == WM_MOUSEMOVE {
-        return;
-    }
-    static SEEN: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    let key = if v4 { event | 0x1_0000 } else { event };
-    let first = seen
-        .lock()
-        .map(|mut set| set.insert(key))
-        .unwrap_or(false);
-    if first {
-        let layout = if v4 { "v4" } else { "legacy" };
-        tray_debug(
-            logger,
-            &format!(
-                "tray: callback event=0x{event:04X} layout={layout} wParam=0x{wparam:X} lParam=0x{:X} -> {intent:?}",
-                lparam as usize
-            ),
-        );
-    }
 }
 
 #[cfg(windows)]
@@ -1111,8 +922,8 @@ struct TrayShared {
     // wake in wake_main_window is the one the delivery relies on.
     ctx: eframe::egui::Context,
     channel: Arc<TrayChannel>,
-    // Tray diagnostics (registration results, first-seen callbacks)
-    // are pushed here and mirrored to tray-debug.txt.
+    // Tray failures (a failed registration, a failed hook
+    // install) are pushed here.
     logger: crate::logger::Logger,
     // The post-hand-off foreground guard (see HandoffGuard). Both
     // writers — the hook callback, which queues events, and the
@@ -1142,8 +953,6 @@ struct GuardShared {
 #[cfg(windows)]
 struct HandoffGuard {
     target: usize,
-    target_title: String,
-    target_class: String,
     started_tick: u32,
     reasserts: u32,
     last_foreground: usize,
@@ -1268,106 +1077,28 @@ static TRAY_ICON_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 static FOREGROUND_HOOK_SHARED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// What the diagnostics call a window: its title, class and
-/// owning process's image name. Text is sanitized for one-line
-/// logging at gather time.
-#[cfg(windows)]
-struct WindowDescription {
-    title: String,
-    class_name: String,
-    process_name: String,
-}
-
-/// One line of log text: quotes and control characters would
-/// break the tray-debug.txt line format (and a title can hold
-/// anything), so they are flattened.
-#[cfg(windows)]
-fn sanitize_log_text(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c == '"' || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// Reads a window's title, class and owning process name for
-/// the diagnostics. Works on any window handle; the facts
-/// gathering below uses it for the windows it judges.
-#[cfg(windows)]
-fn describe_window(hwnd: usize) -> WindowDescription {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
-    };
-
-    let hwnd = hwnd as HWND;
-    let mut title_buf = vec![0u16; 512];
-    let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
-    let title = if title_len > 0 {
-        String::from_utf16_lossy(&title_buf[..title_len as usize])
-    } else {
-        String::new()
-    };
-    let mut class_buf = vec![0u16; 256];
-    let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
-    let class_name = if class_len > 0 {
-        String::from_utf16_lossy(&class_buf[..class_len as usize])
-    } else {
-        String::new()
-    };
-    let mut pid: u32 = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    let mut process_name = String::new();
-    if pid != 0 {
-        let process: HANDLE = unsafe {
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        };
-        if !process.is_null() {
-            let mut path_buf = vec![0u16; 1024];
-            let mut size = path_buf.len() as u32;
-            let ok = unsafe {
-                QueryFullProcessImageNameW(
-                    process,
-                    0,
-                    path_buf.as_mut_ptr(),
-                    &mut size,
-                )
-            };
-            if ok != 0 && size > 0 {
-                let path = String::from_utf16_lossy(&path_buf[..size as usize]);
-                process_name = path
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&path)
-                    .to_string();
-            }
-            unsafe { CloseHandle(process) };
-        }
-    }
-    WindowDescription {
-        title: sanitize_log_text(&title),
-        class_name: sanitize_log_text(&class_name),
-        process_name: sanitize_log_text(&process_name),
-    }
-}
-
 /// A foreground window gathered for judgment: the window
 /// normalized to its root owner (an owned dialog or popup is
 /// judged — and recorded — as the window that owns it, per the
-/// reviewers), the facts judge_foreground decides on, and the
-/// description the diagnostics log.
+/// reviewers), and the facts judge_foreground decides on.
 #[cfg(windows)]
 struct GatheredForeground {
     root: usize,
     facts: ForegroundFacts,
-    description: WindowDescription,
+}
+
+/// The window's class name, exactly as GetClassNameW reports it.
+#[cfg(windows)]
+fn window_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+    let mut class_buf = vec![0u16; 256];
+    let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+    if class_len > 0 {
+        String::from_utf16_lossy(&class_buf[..class_len as usize])
+    } else {
+        String::new()
+    }
 }
 
 #[cfg(windows)]
@@ -1400,10 +1131,9 @@ fn gather_foreground(hwnd: usize) -> GatheredForeground {
             std::mem::size_of::<u32>() as u32,
         );
     }
-    let description = describe_window(root as usize);
     let facts = ForegroundFacts {
         pid_is_ours: pid != 0 && pid == unsafe { GetCurrentProcessId() },
-        class_name: description.class_name.clone(),
+        class_name: window_class_name(root),
         visible: unsafe { IsWindowVisible(root) } != 0,
         cloaked: cloaked != 0,
         has_owner: unsafe { GetWindow(root, GW_OWNER) } != std::ptr::null_mut(),
@@ -1412,7 +1142,6 @@ fn gather_foreground(hwnd: usize) -> GatheredForeground {
     GatheredForeground {
         root: root as usize,
         facts,
-        description,
     }
 }
 
@@ -1452,93 +1181,18 @@ pub fn capture_startup_foreground() {
 /// capture, judged by the same eligibility test as any hook
 /// event, so the first hide after a launch already has a
 /// candidate. Called from the app's new() before the tray
-/// spawns. The outcome lines name the captured window, so they
-/// are logged only while the channel's log_foreground_events
-/// switch is on, like the hook's own per-event lines.
+/// spawns.
 #[cfg(windows)]
-pub(crate) fn seed_startup_foreground(
-    channel: &TrayChannel,
-    logger: &crate::logger::Logger,
-) {
+pub(crate) fn seed_startup_foreground(channel: &TrayChannel) {
     let fg = STARTUP_FOREGROUND.load(std::sync::atomic::Ordering::SeqCst);
     if fg == 0 {
         return;
     }
     let gathered = gather_foreground(fg);
-    // The seed lines name the captured window like the hook's
-    // recorded/rejected lines do, so the same config switch
-    // gates them; the seeding itself always runs.
-    let log_events = channel
-        .log_foreground_events
-        .load(std::sync::atomic::Ordering::SeqCst);
-    match judge_foreground(&gathered.facts) {
-        Ok(()) => {
-            if let Ok(mut history) = channel.foreground_history.lock() {
-                history.record(gathered.root);
-            }
-            if log_events {
-                tray_debug(
-                    logger,
-                    &format!(
-                        "tray: startup: seeded foreground history: hwnd=0x{:X} title=\"{}\" class=\"{}\" process=\"{}\"",
-                        gathered.root,
-                        gathered.description.title,
-                        gathered.description.class_name,
-                        gathered.description.process_name
-                    ),
-                );
-            }
+    if judge_foreground(&gathered.facts).is_ok() {
+        if let Ok(mut history) = channel.foreground_history.lock() {
+            history.record(gathered.root);
         }
-        Err(reason) => {
-            if log_events {
-                tray_debug(
-                    logger,
-                    &format!(
-                        "tray: startup: foreground window not seeded ({}): hwnd=0x{:X} title=\"{}\" class=\"{}\"",
-                        reason.as_str(),
-                        gathered.root,
-                        gathered.description.title,
-                        gathered.description.class_name
-                    ),
-                );
-            }
-        }
-    }
-}
-
-/// Logs the first occurrence of each distinct rejected
-/// foreground event (by window and reason), with the window's
-/// description. Every rejection the filter makes is a window
-/// that passed through the foreground — on a machine where the
-/// hand-off still lands wrong, the rejected lines are how the
-/// shell windows that used to pollute the history show up.
-#[cfg(windows)]
-fn log_rejected_foreground_once(
-    logger: &crate::logger::Logger,
-    gathered: &GatheredForeground,
-    reason: ForegroundReject,
-) {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-
-    static SEEN: OnceLock<Mutex<HashSet<(usize, &'static str)>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    let first = seen
-        .lock()
-        .map(|mut set| set.insert((gathered.root, reason.as_str())))
-        .unwrap_or(false);
-    if first {
-        tray_debug(
-            logger,
-            &format!(
-                "tray: foreground: rejected hwnd=0x{:X} title=\"{}\" class=\"{}\" process=\"{}\" reason={}",
-                gathered.root,
-                gathered.description.title,
-                gathered.description.class_name,
-                gathered.description.process_name,
-                reason.as_str()
-            ),
-        );
     }
 }
 
@@ -1559,8 +1213,8 @@ fn log_rejected_foreground_once(
 /// newest in between — a shell window from the tray click, or
 /// the OS's own landing after a previous hide). Every other
 /// event is a candidate history entry: gathered, normalized to
-/// its root owner, judged by judge_foreground, and recorded or
-/// logged as rejected.
+/// its root owner, judged by judge_foreground, and recorded
+/// when admitted.
 #[cfg(windows)]
 unsafe extern "system" fn foreground_event_proc(
     _hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
@@ -1634,73 +1288,12 @@ unsafe extern "system" fn foreground_event_proc(
         if let Ok(mut pin) = channel.pinned_target.lock() {
             *pin = head;
         }
-        // The pin line names a foreign window; it is one of the
-        // per-event diagnostics the config switch gates (see the
-        // channel's log_foreground_events).
-        if channel
-            .log_foreground_events
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            match head {
-                Some(target) => {
-                    let desc = describe_window(target);
-                    tray_debug(
-                        &shared.logger,
-                        &format!(
-                            "tray: pin: target=0x{target:X} title=\"{}\" class=\"{}\"",
-                            desc.title, desc.class_name
-                        ),
-                    );
-                }
-                None => {
-                    tray_debug(&shared.logger, "tray: pin: none (no foreign window remembered)");
-                }
-            }
-        }
         return;
     }
     let gathered = gather_foreground(fg);
-    match judge_foreground(&gathered.facts) {
-        Ok(()) => {
-            let previous_head = channel
-                .foreground_history
-                .lock()
-                .ok()
-                .and_then(|history| history.entries().first().copied());
-            if let Ok(mut history) = channel.foreground_history.lock() {
-                history.record(gathered.root);
-            }
-            // Only a new head is news; re-recording the window
-            // already at the front would repeat the line on
-            // every switch back to it. The line itself is one of
-            // the per-event diagnostics the config switch gates:
-            // it names another app's window, so with the switch
-            // off the history records silently (and no repaint is
-            // requested for a line nobody sees).
-            if previous_head != Some(gathered.root)
-                && channel
-                    .log_foreground_events
-                    .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                tray_debug(
-                    &shared.logger,
-                    &format!(
-                        "tray: foreground: recorded hwnd=0x{:X} title=\"{}\" class=\"{}\" process=\"{}\"",
-                        gathered.root,
-                        gathered.description.title,
-                        gathered.description.class_name,
-                        gathered.description.process_name
-                    ),
-                );
-            }
-        }
-        Err(reason) => {
-            if channel
-                .log_foreground_events
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                log_rejected_foreground_once(&shared.logger, &gathered, reason);
-            }
+    if judge_foreground(&gathered.facts).is_ok() {
+        if let Ok(mut history) = channel.foreground_history.lock() {
+            history.record(gathered.root);
         }
     }
 }
@@ -1797,10 +1390,9 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     if hwnd.is_null() {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         let shared = unsafe { &*(shared_ptr as *const TrayShared) };
-        tray_debug(
-            &shared.logger,
-            &format!("tray: hidden window creation failed (error {err})"),
-        );
+        shared
+            .logger
+            .push(format!("tray: hidden window creation failed (error {err})"));
         let _ = ready.send(0);
         // Reclaim the shared state.
         unsafe { drop(Box::from_raw(shared_ptr as *mut TrayShared)) };
@@ -1855,12 +1447,9 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     };
     if fg_hook.is_null() {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        tray_debug(
-            &shared_ref.logger,
-            &format!("tray: foreground hook install failed (error {err}); no foreground history"),
-        );
-    } else {
-        tray_debug(&shared_ref.logger, "tray: foreground hook installed");
+        shared_ref.logger.push(format!(
+            "tray: foreground hook install failed (error {err}); no foreground history"
+        ));
     }
     let _ = ready.send(hwnd as usize);
 
@@ -1923,16 +1512,12 @@ fn tray_wnd_proc(
             // version 4 layout pinned in add_tray_icon and the
             // legacy layout, so a pin that did not take effect on
             // this machine cannot silently swallow every callback.
-            // Each distinct callback is logged once with its raw
-            // parameters (see log_callback_once).
             if let Some(shared) = unsafe { shared_ptr.as_ref() } {
                 // The foreground history needs no help from here:
                 // the WinEvent hook records every switch as it
                 // happens, including the one that brought the user
                 // to this icon.
-                let intent = decode_tray_callback(wparam, lparam);
-                log_callback_once(&shared.logger, wparam, lparam, intent);
-                match intent {
+                match decode_tray_callback(wparam, lparam) {
                     TrayIntent::ShowWindow => {
                         request_show(shared);
                     }
@@ -1943,16 +1528,12 @@ fn tray_wnd_proc(
                         let (x, y) = anchor.unwrap_or_else(cursor_position);
                         match show_tray_menu(hwnd, x, y).and_then(tray_menu_action) {
                             Some(TrayMenuAction::Show) => {
-                                tray_debug(&shared.logger, "tray: menu -> Show");
                                 request_show(shared);
                             }
                             Some(TrayMenuAction::Exit) => {
-                                tray_debug(&shared.logger, "tray: menu -> Exit");
                                 request_exit(shared);
                             }
-                            None => {
-                                tray_debug(&shared.logger, "tray: menu dismissed");
-                            }
+                            None => {}
                         }
                     }
                     TrayIntent::Ignore => {}
@@ -2126,7 +1707,6 @@ fn request_exit(shared: &TrayShared) {
 fn exit_from_hidden(shared: &TrayShared, main: usize) {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     let logger = &shared.logger;
     let channel = &shared.channel;
@@ -2139,12 +1719,9 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
         .map(|guard| guard.active.is_some())
         .unwrap_or(false);
     if guard_running {
-        let now = unsafe { GetForegroundWindow() } as usize;
         end_guard(
             shared,
             channel.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND,
-            "superseded-by-exit",
-            now,
         );
     }
     // Step 2: snapshot the candidates from the channel. The
@@ -2152,72 +1729,24 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
     // it, so it is used exactly once. Both locks are released
     // before anything below runs — in particular before the
     // verification wait in step 5.
-    let pinned = {
-        let pin = channel
-            .pinned_target
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        pin
-    };
+    let pinned = channel
+        .pinned_target
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
     let history = channel
         .foreground_history
         .lock()
         .map(|history| history.snapshot())
         .unwrap_or_default();
-    let pinned_text = match pinned {
-        Some(pin) => format!("0x{pin:X}"),
-        None => "none".to_string(),
-    };
-    let targets = history
-        .iter()
-        .map(|hwnd| format!("0x{hwnd:X}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    tray_debug(
-        logger,
-        &format!("tray: exit: pending recorded: pinned={pinned_text} targets=[{targets}]"),
-    );
     // Step 3: activate the first live, still-eligible
     // candidate. With no candidates, or none still usable, the
     // exit proceeds without a named successor and the OS
     // default applies — but the no-flash wake below still
     // runs, so the window does not flash either way.
     let candidates = handoff_candidates(pinned, &history);
-    if candidates.is_empty() {
-        tray_debug(
-            logger,
-            "tray: exit: skipped (no foreign window remembered); the OS default applies",
-        );
-    } else if let Some((target, target_desc)) = pick_live_target(&candidates, logger, "exit") {
-        let attempt = raise_foreground(target as HWND);
-        let now = unsafe { GetForegroundWindow() } as usize;
-        tray_debug(
-            logger,
-            &format!(
-                "tray: exit: attempt: target=0x{target:X} title=\"{}\" class=\"{}\" topped={} set={} route={} attached_set={} foreground_now=0x{now:X}",
-                target_desc.title,
-                target_desc.class_name,
-                attempt.topped,
-                attempt.set_result,
-                attempt.route,
-                attempt.attached_set
-            ),
-        );
-        // The last foreground reading this process takes: what
-        // the exit leaves behind. If a future machine still
-        // lands elsewhere, this line separates "we never held
-        // it at the end" from "something after us moved it".
-        let final_desc = describe_window(now);
-        tray_debug(
-            logger,
-            &format!(
-                "tray: exit: final foreground this process leaves: 0x{now:X} title=\"{}\" class=\"{}\" process=\"{}\"",
-                final_desc.title, final_desc.class_name, final_desc.process_name
-            ),
-        );
-    } else {
-        tray_debug(logger, "tray: exit: outcome=no-live-target; the OS default applies");
+    if let Some(target) = pick_live_target(&candidates) {
+        raise_foreground(target as HWND);
     }
     // Step 4: the no-flash wake. It returns the window's
     // original position so the fallback can restore it.
@@ -2242,21 +1771,13 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
         std::thread::sleep(Duration::from_millis(10));
     };
     if latched {
-        tray_debug(
-            logger,
-            &format!(
-                "tray: exit: app latched the exit after {} ms",
-                started.elapsed().as_millis()
-            ),
-        );
         return;
     }
-    tray_debug(
-        logger,
-        &format!(
-            "tray: exit: app did not latch the exit within {EXIT_LATCH_WAIT_MS} ms; restoring the window's position and falling back to the plain show wake"
-        ),
-    );
+    // The one step of this sequence that is logged: the wake
+    // did not land, and the exit falls back to the plain show.
+    logger.push(format!(
+        "tray: exit: app did not latch the exit within {EXIT_LATCH_WAIT_MS} ms; restoring the window's position and falling back to the plain show wake"
+    ));
     if let Some((x, y)) = origin {
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
@@ -2335,7 +1856,7 @@ fn wake_main_window_offscreen(shared: &TrayShared, main: usize) -> Option<(i32, 
     } else {
         None
     };
-    let moved = unsafe {
+    unsafe {
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -2344,20 +1865,10 @@ fn wake_main_window_offscreen(shared: &TrayShared, main: usize) -> Option<(i32, 
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    } != 0;
-    let shown = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) } != 0;
-    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-    let origin_text = match origin {
-        Some((x, y)) => format!("{x},{y}"),
-        None => "unknown".to_string(),
-    };
-    tray_debug(
-        &shared.logger,
-        &format!(
-            "tray: exit: wake: off-screen move (from {origin_text}, moved={moved}) + ShowWindowAsync(SW_SHOWNOACTIVATE)={shown} + WM_CLOSE posted: main window 0x{main:X}"
-        ),
-    );
+        );
+        ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
     shared.ctx.request_repaint();
     origin
 }
@@ -2379,14 +1890,12 @@ fn wake_main_window_offscreen(shared: &TrayShared, main: usize) -> Option<(i32, 
 /// main window in the foreground, the documented AttachThreadInput
 /// fallback attaches this thread's input queue to the current
 /// foreground window's thread, retries under its right, and
-/// detaches. Every call's result is logged, and the returned
-/// outcome is what the app reads through the channel.
+/// detaches. The returned outcome is what the app reads through
+/// the channel.
 #[cfg(windows)]
 fn activate_main_window(shared: &TrayShared) -> ActivationOutcome {
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsIconic, ShowWindow, SW_RESTORE, SW_SHOW,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE, SW_SHOW};
 
     let raw = shared
         .channel
@@ -2397,39 +1906,14 @@ fn activate_main_window(shared: &TrayShared) -> ActivationOutcome {
         // can only happen if the tray is used before that. The flag
         // stays set (request_show stores it after this returns) and
         // the app polls it whenever a frame does run.
-        tray_debug(
-            &shared.logger,
-            "tray: activate: main window handle unknown; flag only",
-        );
         return ActivationOutcome::NoWindow;
     }
     let hwnd = raw as HWND;
-    let (restored, was_visible) = unsafe {
+    unsafe {
         let restored = IsIconic(hwnd) != 0;
-        let was_visible = ShowWindow(hwnd, if restored { SW_RESTORE } else { SW_SHOW }) != 0;
-        (restored, was_visible)
-    };
-    let attempt = raise_foreground(hwnd);
-    let foreground_now = unsafe { GetForegroundWindow() } == hwnd;
-    tray_debug(
-        &shared.logger,
-        &format!(
-            "tray: activate: ShowWindow(restored={restored}, was_visible={was_visible}) BringWindowToTop={} SetForegroundWindow={} route={} attached_set={} foreground_now={foreground_now} outcome={:?}",
-            attempt.topped, attempt.set_result, attempt.route, attempt.attached_set, attempt.outcome
-        ),
-    );
-    attempt.outcome
-}
-
-/// The pieces of one foreground attempt, so the caller can log
-/// exactly what ran (both call sites do).
-#[cfg(windows)]
-struct ForegroundAttempt {
-    topped: bool,
-    set_result: bool,
-    route: &'static str,
-    attached_set: bool,
-    outcome: ActivationOutcome,
+        ShowWindow(hwnd, if restored { SW_RESTORE } else { SW_SHOW });
+    }
+    raise_foreground(hwnd)
 }
 
 /// Puts a window in the foreground with the two routes a tray
@@ -2442,46 +1926,35 @@ struct ForegroundAttempt {
 /// perform_handoff (handing the foreground to the remembered
 /// window after a hide), which face the same permission rules.
 #[cfg(windows)]
-fn raise_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> ForegroundAttempt {
+fn raise_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> ActivationOutcome {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
     };
 
     unsafe {
-        let topped = BringWindowToTop(hwnd) != 0;
+        BringWindowToTop(hwnd);
         let set_result = SetForegroundWindow(hwnd) != 0;
         // A TRUE return is the documented success; the read-back
         // also counts the assignment landing just after the call.
         let direct = set_result || GetForegroundWindow() == hwnd;
-        let mut route = "direct";
         let mut attached_set = false;
         if activation_fallback_needed(direct) {
             let fg = GetForegroundWindow();
-            if fg.is_null() {
-                route = "denied-no-foreground-window";
-            } else {
+            if !fg.is_null() {
                 let fg_thread = GetWindowThreadProcessId(fg, std::ptr::null_mut());
                 let our_thread = GetCurrentThreadId();
-                if fg_thread == 0 || fg_thread == our_thread {
-                    route = "denied-attach-unavailable";
-                } else if AttachThreadInput(our_thread, fg_thread, 1) != 0 {
+                if fg_thread != 0
+                    && fg_thread != our_thread
+                    && AttachThreadInput(our_thread, fg_thread, 1) != 0
+                {
                     BringWindowToTop(hwnd);
                     attached_set = SetForegroundWindow(hwnd) != 0;
                     AttachThreadInput(our_thread, fg_thread, 0);
-                    route = "attach-thread-input";
-                } else {
-                    route = "denied-attach-failed";
                 }
             }
         }
-        ForegroundAttempt {
-            topped,
-            set_result,
-            route,
-            attached_set,
-            outcome: activation_outcome(direct, attached_set),
-        }
+        activation_outcome(direct, attached_set)
     }
 }
 
@@ -2504,69 +1977,29 @@ pub(crate) fn preferred_handoff_candidate(candidates: &[(usize, bool)]) -> Optio
         .map(|&(hwnd, _)| hwnd)
 }
 
-/// The candidate a hand-off activates, with its description:
-/// the first that still exists AND still passes the eligibility
-/// test, preferring a non-minimized window over a minimized one
-/// (see preferred_handoff_candidate). A window recorded while
-/// it was a valid work window may have closed, or been cloaked
-/// by a desktop switch, in the meantime. Skips are logged with
-/// their reason under the caller's label ("handoff" for the
-/// hide hand-off, "exit" for the exit hand-off), so a
-/// fall-through to an older entry says why, and choosing a
-/// minimized target is logged too.
+/// The candidate a hand-off activates: the first that still
+/// exists AND still passes the eligibility test, preferring a
+/// non-minimized window over a minimized one (see
+/// preferred_handoff_candidate). A window recorded while it
+/// was a valid work window may have closed, or been cloaked
+/// by a desktop switch, in the meantime.
 #[cfg(windows)]
-fn pick_live_target(
-    candidates: &[usize],
-    logger: &crate::logger::Logger,
-    label: &str,
-) -> Option<(usize, WindowDescription)> {
+fn pick_live_target(candidates: &[usize]) -> Option<usize> {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
 
-    let mut live: Vec<(usize, WindowDescription, bool)> = Vec::new();
+    let mut live: Vec<(usize, bool)> = Vec::new();
     for &candidate in candidates {
         if unsafe { IsWindow(candidate as HWND) } == 0 {
-            tray_debug(
-                logger,
-                &format!("tray: {label}: candidate 0x{candidate:X} is gone; trying the next"),
-            );
             continue;
         }
         let gathered = gather_foreground(candidate);
-        match judge_foreground(&gathered.facts) {
-            Ok(()) => {
-                let iconic = unsafe { IsIconic(candidate as HWND) } != 0;
-                live.push((candidate, gathered.description, iconic));
-            }
-            Err(reason) => {
-                tray_debug(
-                    logger,
-                    &format!(
-                        "tray: {label}: candidate 0x{candidate:X} no longer eligible ({}); trying the next",
-                        reason.as_str()
-                    ),
-                );
-            }
+        if judge_foreground(&gathered.facts).is_ok() {
+            let iconic = unsafe { IsIconic(candidate as HWND) } != 0;
+            live.push((candidate, iconic));
         }
     }
-    let order: Vec<(usize, bool)> = live
-        .iter()
-        .map(|&(hwnd, _, iconic)| (hwnd, iconic))
-        .collect();
-    let chosen = preferred_handoff_candidate(&order)?;
-    let (target, description, iconic) = live
-        .into_iter()
-        .find(|&(hwnd, _, _)| hwnd == chosen)
-        .expect("the chosen candidate came from the live list");
-    if iconic {
-        tray_debug(
-            logger,
-            &format!(
-                "tray: {label}: target 0x{target:X} is minimized; using it because no non-minimized candidate exists"
-            ),
-        );
-    }
-    Some((target, description))
+    preferred_handoff_candidate(&live)
 }
 
 /// Runs a pending focus hand-off recorded by the app at a hide
@@ -2594,22 +2027,19 @@ fn pick_live_target(
 /// watch ended, with no input at all. If the initial attempt
 /// did not land, one settle re-assert runs here, before the
 /// guard starts, exactly as that old watch did; everything
-/// after it goes through the guard's one reaction rule. Every
-/// step is logged (app log + tray-debug.txt, through
-/// tray_debug).
+/// after it goes through the guard's one reaction rule.
 #[cfg(windows)]
 fn perform_handoff(
     shared: &TrayShared,
     tray_hwnd: windows_sys::Win32::Foundation::HWND,
 ) {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, IsWindowVisible, SetTimer,
     };
 
-    let logger = &shared.logger;
     let channel = &shared.channel;
     let pending = channel
         .pending_handoff
@@ -2617,7 +2047,6 @@ fn perform_handoff(
         .ok()
         .and_then(|mut slot| slot.take());
     let Some(pending) = pending else {
-        tray_debug(logger, "tray: handoff: skipped (no pending hand-off recorded)");
         return;
     };
     // The snapshot carried the pin out of the channel; clear the
@@ -2627,21 +2056,17 @@ fn perform_handoff(
     }
     let candidates = handoff_candidates(pending.pinned, &pending.history);
     if candidates.is_empty() {
-        tray_debug(
-            logger,
-            "tray: handoff: skipped (no foreign window remembered); the OS default applies",
-        );
         return;
     }
     let main = channel.main_hwnd.load(std::sync::atomic::Ordering::SeqCst);
     if main == 0 {
-        tray_debug(logger, "tray: handoff: skipped (main window handle unknown)");
         return;
     }
     // The hide was decided in the app's frame and lands when that
     // frame drains; this message can be processed before that, so
-    // wait for the window to actually become invisible first.
-    let started = Instant::now();
+    // wait for the window to actually become invisible first
+    // (bounded, so a hide that never lands cannot wedge this
+    // thread's loop).
     let mut hidden = false;
     for _ in 0..100 {
         if unsafe { IsWindowVisible(main as HWND) } == 0 {
@@ -2650,37 +2075,16 @@ fn perform_handoff(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    tray_debug(
-        logger,
-        &format!(
-            "tray: handoff: hide observed={hidden} after {} ms",
-            started.elapsed().as_millis()
-        ),
-    );
     if !hidden {
-        tray_debug(logger, "tray: handoff: outcome=window-still-visible");
         return;
     }
     // The first candidate that still exists AND still passes
     // the eligibility test is the target (see pick_live_target).
-    let Some((target, target_desc)) = pick_live_target(&candidates, logger, "handoff") else {
-        tray_debug(logger, "tray: handoff: outcome=no-live-target");
+    let Some(target) = pick_live_target(&candidates) else {
         return;
     };
-    let attempt = raise_foreground(target as HWND);
+    raise_foreground(target as HWND);
     let mut now = unsafe { GetForegroundWindow() } as usize;
-    tray_debug(
-        logger,
-        &format!(
-            "tray: handoff: attempt: target=0x{target:X} title=\"{}\" class=\"{}\" topped={} set={} route={} attached_set={} foreground_now=0x{now:X}",
-            target_desc.title,
-            target_desc.class_name,
-            attempt.topped,
-            attempt.set_result,
-            attempt.route,
-            attempt.attached_set
-        ),
-    );
     // The settle re-assert, folded into the guard as its first
     // phase: if the initial attempt did not leave the target in
     // the foreground, assert it once more now, before the guard
@@ -2691,59 +2095,28 @@ fn perform_handoff(
     // landing that has not happened.
     let mut reasserts = 0;
     if now != target {
-        let settle = raise_foreground(target as HWND);
+        raise_foreground(target as HWND);
         reasserts = 1;
         now = unsafe { GetForegroundWindow() } as usize;
-        tray_debug(
-            logger,
-            &format!(
-                "tray: guard: reassert 1 at +0 ms: target=0x{target:X} topped={} set={} route={} attached_set={} foreground_now=0x{now:X}",
-                settle.topped, settle.set_result, settle.route, settle.attached_set
-            ),
-        );
     }
     // The guard starts here and runs from this thread's message
     // loop (hook events, plus the timer below for the deadline),
     // so this function returns and the loop pumps again. A guard
     // cannot still be running in practice — a new hide requires
     // the window to have been shown again, which ends a guard —
-    // but a leftover is ended loudly rather than overwritten
-    // silently.
+    // but a leftover is ended rather than overwritten silently:
+    // its queued events belong to the old landing.
     if let Ok(mut guard) = shared.guard.lock() {
-        if let Some(old) = guard.active.take() {
-            let elapsed = unsafe { GetTickCount() }.wrapping_sub(old.started_tick);
-            tray_debug(
-                logger,
-                &format!(
-                    "tray: guard: end: outcome=superseded-by-new-handoff target=0x{:X} foreground_now=0x{now:X} reasserts={} elapsed={elapsed} ms",
-                    old.target, old.reasserts
-                ),
-            );
-        }
+        guard.active.take();
         guard.events.clear();
         guard.active = Some(HandoffGuard {
             target,
-            target_title: target_desc.title.clone(),
-            target_class: target_desc.class_name.clone(),
             started_tick: unsafe { GetTickCount() },
             reasserts,
             last_foreground: now,
         });
     }
-    let timer = unsafe { SetTimer(tray_hwnd, GUARD_TIMER_ID, GUARD_TIMER_MS, None) };
-    tray_debug(
-        logger,
-        &format!(
-            "tray: guard: started: target=0x{target:X} title=\"{}\" class=\"{}\" window={} ms",
-            target_desc.title, target_desc.class_name, GUARD_WINDOW_MS
-        ),
-    );
-    if timer == 0 {
-        tray_debug(
-            logger,
-            "tray: guard: the deadline timer failed to start; the guard ends only on a foreground event",
-        );
-    }
+    unsafe { SetTimer(tray_hwnd, GUARD_TIMER_ID, GUARD_TIMER_MS, None) };
 }
 
 /// The root owner window of a window, the same normalization
@@ -2824,13 +2197,11 @@ fn process_guard_events(
 
 /// One foreground switch under the guard, judged by the one
 /// reaction rule (guard_reaction) and acted on here, in the
-/// window proc: logged with its time since the hand-off, the
-/// window's identity and the input gap, then kept, re-asserted
-/// against, or taken as the guard's end. Switches from before
-/// the hand-off landed are the world the initial attempt
-/// already answered — they queue while perform_handoff is
-/// still running, because the hook's delivery waits for this
-/// thread's loop — so they are logged as superseded and change
+/// window proc: kept, re-asserted against, or taken as the
+/// guard's end. Switches from before the hand-off landed are
+/// the world the initial attempt already answered — they queue
+/// while perform_handoff is still running, because the hook's
+/// delivery waits for this thread's loop — so they change
 /// nothing.
 #[cfg(windows)]
 fn guard_on_event(
@@ -2842,7 +2213,6 @@ fn guard_on_event(
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
 
-    let logger = &shared.logger;
     let (target, started_tick, reasserts) = {
         let Ok(guard) = shared.guard.lock() else {
             return;
@@ -2852,19 +2222,11 @@ fn guard_on_event(
         };
         (active.target, active.started_tick, active.reasserts)
     };
-    let rel = event_tick.wrapping_sub(started_tick) as i32;
-    let desc = describe_window(fg);
-    if rel < 0 {
-        tray_debug(
-            logger,
-            &format!(
-                "tray: guard: event {rel} ms: foreground=0x{fg:X} title=\"{}\" class=\"{}\" process=\"{}\" decision=superseded-by-handoff",
-                desc.title, desc.class_name, desc.process_name
-            ),
-        );
+    // A switch timestamped before the hand-off landed belongs
+    // to the world the initial attempt already answered.
+    if (event_tick.wrapping_sub(started_tick) as i32) < 0 {
         return;
     }
-    let rel = rel as u32;
     let main = shared
         .channel
         .main_hwnd
@@ -2875,20 +2237,6 @@ fn guard_on_event(
         && (fg == main || root == main || unsafe { IsWindowVisible(main as HWND) } != 0);
     let delta = input_delta_ms(event_tick);
     let reaction = guard_reaction(is_target, main_shown, delta, reasserts);
-    let decision = match reaction {
-        GuardReaction::Keep => "keep",
-        GuardReaction::Reassert => "reassert",
-        GuardReaction::EndUser => "end-user",
-        GuardReaction::EndShown => "end-shown",
-        GuardReaction::EndCap => "end-cap",
-    };
-    tray_debug(
-        logger,
-        &format!(
-            "tray: guard: event +{rel} ms: foreground=0x{fg:X} title=\"{}\" class=\"{}\" process=\"{}\" input_delta={delta} ms decision={decision}",
-            desc.title, desc.class_name, desc.process_name
-        ),
-    );
     if let Ok(mut guard) = shared.guard.lock() {
         if let Some(active) = guard.active.as_mut() {
             active.last_foreground = fg;
@@ -2897,7 +2245,7 @@ fn guard_on_event(
     match reaction {
         GuardReaction::Keep => {}
         GuardReaction::Reassert => {
-            let count = {
+            {
                 let Ok(mut guard) = shared.guard.lock() else {
                     return;
                 };
@@ -2905,35 +2253,17 @@ fn guard_on_event(
                     return;
                 };
                 active.reasserts += 1;
-                active.reasserts
-            };
-            let attempt = raise_foreground(target as HWND);
+            }
+            raise_foreground(target as HWND);
             let now = unsafe { GetForegroundWindow() } as usize;
-            tray_debug(
-                logger,
-                &format!(
-                    "tray: guard: reassert {count} at +{rel} ms: target=0x{target:X} topped={} set={} route={} attached_set={} foreground_now=0x{now:X}",
-                    attempt.topped, attempt.set_result, attempt.route, attempt.attached_set
-                ),
-            );
             if let Ok(mut guard) = shared.guard.lock() {
                 if let Some(active) = guard.active.as_mut() {
                     active.last_foreground = now;
                 }
             }
         }
-        GuardReaction::EndUser => {
-            end_guard(shared, tray_hwnd, "user-took-over", fg);
-        }
-        GuardReaction::EndShown => {
-            end_guard(shared, tray_hwnd, "aborted-window-shown", fg);
-        }
-        GuardReaction::EndCap => {
-            let outcome = format!(
-                "taken-by-0x{fg:X} title=\"{}\" class=\"{}\" process=\"{}\"",
-                desc.title, desc.class_name, desc.process_name
-            );
-            end_guard(shared, tray_hwnd, &outcome, fg);
+        GuardReaction::EndUser | GuardReaction::EndShown | GuardReaction::EndCap => {
+            end_guard(shared, tray_hwnd);
         }
     }
 }
@@ -2943,8 +2273,8 @@ fn guard_on_event(
 /// no foreground switch of its own, runs a foreground change
 /// the hook has not delivered yet through the same reaction
 /// path as a hook event, and enforces the deadline — at
-/// GUARD_WINDOW_MS the guard ends, held if the target still
-/// has the foreground, taken-by whoever has it otherwise.
+/// GUARD_WINDOW_MS the guard ends, whether the target still
+/// holds the foreground or not.
 #[cfg(windows)]
 fn guard_on_timer(
     shared: &TrayShared,
@@ -2956,7 +2286,7 @@ fn guard_on_timer(
         GetForegroundWindow, IsWindowVisible, KillTimer,
     };
 
-    let (target, started_tick, last_foreground) = {
+    let (started_tick, last_foreground) = {
         let Ok(guard) = shared.guard.lock() else {
             return;
         };
@@ -2966,15 +2296,14 @@ fn guard_on_timer(
             unsafe { KillTimer(tray_hwnd, GUARD_TIMER_ID) };
             return;
         };
-        (active.target, active.started_tick, active.last_foreground)
+        (active.started_tick, active.last_foreground)
     };
     let main = shared
         .channel
         .main_hwnd
         .load(std::sync::atomic::Ordering::SeqCst);
     if main != 0 && unsafe { IsWindowVisible(main as HWND) } != 0 {
-        let now = unsafe { GetForegroundWindow() } as usize;
-        end_guard(shared, tray_hwnd, "aborted-window-shown", now);
+        end_guard(shared, tray_hwnd);
         return;
     }
     let now_tick = unsafe { GetTickCount() };
@@ -2990,55 +2319,24 @@ fn guard_on_timer(
         .map(|guard| guard.active.is_some())
         .unwrap_or(false);
     if still_active && now_tick.wrapping_sub(started_tick) >= GUARD_WINDOW_MS {
-        let fg_now = unsafe { GetForegroundWindow() } as usize;
-        if fg_now == target || root_owner(fg_now) == target {
-            end_guard(shared, tray_hwnd, "held", fg_now);
-        } else {
-            let desc = describe_window(fg_now);
-            let outcome = format!(
-                "taken-by-0x{fg_now:X} title=\"{}\" class=\"{}\" process=\"{}\"",
-                desc.title, desc.class_name, desc.process_name
-            );
-            end_guard(shared, tray_hwnd, &outcome, fg_now);
-        }
+        end_guard(shared, tray_hwnd);
     }
 }
 
-/// Ends the guard: takes the state out, stops the deadline
-/// timer, and logs the final state — the outcome, the target,
-/// the foreground at the end, how many re-asserts were spent,
-/// and how long the guard ran. `outcome` carries the taker's
-/// identity for taken-by-* (the caller formats it; it has the
-/// window's description at hand).
+/// Ends the guard: takes the state out and stops the deadline
+/// timer. Why it ended (the target held to the deadline, the
+/// user took the foreground, the main window came back, the
+/// re-assert cap was spent, or a hand-off or exit superseded
+/// it) is the callers' business; the state does not record it.
 #[cfg(windows)]
-fn end_guard(
-    shared: &TrayShared,
-    tray_hwnd: windows_sys::Win32::Foundation::HWND,
-    outcome: &str,
-    foreground_now: usize,
-) {
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+fn end_guard(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
 
-    let taken = {
-        let Ok(mut guard) = shared.guard.lock() else {
-            return;
-        };
+    if let Ok(mut guard) = shared.guard.lock() {
         guard.events.clear();
-        guard.active.take()
-    };
+        guard.active.take();
+    }
     unsafe { KillTimer(tray_hwnd, GUARD_TIMER_ID) };
-    let Some(active) = taken else {
-        return;
-    };
-    let elapsed = unsafe { GetTickCount() }.wrapping_sub(active.started_tick);
-    tray_debug(
-        &shared.logger,
-        &format!(
-            "tray: guard: end: outcome={outcome} target=0x{:X} title=\"{}\" class=\"{}\" foreground_now=0x{foreground_now:X} reasserts={} elapsed={elapsed} ms",
-            active.target, active.target_title, active.target_class, active.reasserts
-        ),
-    );
 }
 
 /// Wakes the main window for a tray Exit with plain Win32 calls,
@@ -3078,10 +2376,6 @@ fn wake_main_window(shared: &TrayShared) {
         // can only happen if the tray is used before that — leave
         // the flag set (the app polls it whenever a frame does run)
         // and fall back to the repaint request.
-        tray_debug(
-            &shared.logger,
-            "tray: wake: main window handle unknown; repaint requested only",
-        );
         shared.ctx.request_repaint();
         return;
     }
@@ -3090,10 +2384,6 @@ fn wake_main_window(shared: &TrayShared) {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
         ShowWindow(hwnd, SW_SHOW);
     }
-    tray_debug(
-        &shared.logger,
-        &format!("tray: wake: WM_CLOSE posted, window shown: main window 0x{:X}", hwnd as usize),
-    );
     shared.ctx.request_repaint();
 }
 
@@ -3186,7 +2476,7 @@ fn add_tray_icon(
     if unsafe { Shell_NotifyIconW(NIM_ADD, &mut data) } == 0 {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         if let Some(logger) = logger {
-            tray_debug(logger, &format!("tray: {what}: NIM_ADD failed (error {err})"));
+            logger.push(format!("tray: {what}: NIM_ADD failed (error {err})"));
         }
         return false;
     }
@@ -3194,8 +2484,8 @@ fn add_tray_icon(
     // the one tray_wnd_proc decodes, not whatever the shell default
     // is. A failed version call counts as a failed registration:
     // the decoder accepts the legacy layout too, but a pin that
-    // silently did not take is exactly what the diagnostics exist
-    // to surface, and clicks must not depend on an unknown layout.
+    // silently did not take must not leave clicks depending on an
+    // unknown layout.
     let mut version: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     version.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     version.hWnd = hwnd;
@@ -3204,10 +2494,9 @@ fn add_tray_icon(
     if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &mut version) } == 0 {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         if let Some(logger) = logger {
-            tray_debug(
-                logger,
-                &format!("tray: {what}: NIM_ADD ok, NIM_SETVERSION failed (error {err})"),
-            );
+            logger.push(format!(
+                "tray: {what}: NIM_ADD ok, NIM_SETVERSION failed (error {err})"
+            ));
         }
         // The add already created the icon; remove it again, or
         // the shell keeps a ghost icon — no window and no icon
@@ -3216,12 +2505,6 @@ fn add_tray_icon(
         // handle, neither of which reaches the shell's copy.
         remove_tray_icon(hwnd);
         return false;
-    }
-    if let Some(logger) = logger {
-        tray_debug(
-            logger,
-            &format!("tray: {what}: NIM_ADD ok, NIM_SETVERSION ok (version 4)"),
-        );
     }
     true
 }
@@ -3354,12 +2637,6 @@ mod tests {
         assert!(channel.pinned_target.lock().unwrap().is_none());
         assert!(channel.pending_handoff.lock().unwrap().is_none());
         assert!(!channel.exit_latched.load(Ordering::SeqCst));
-        // The foreground-event diagnostics start off: the lines
-        // name other apps' windows, so the config's hidden switch
-        // (copied here by the app at startup) is the only way in.
-        assert!(!channel.log_foreground_events.load(Ordering::SeqCst));
-        channel.log_foreground_events.store(true, Ordering::SeqCst);
-        assert!(channel.log_foreground_events.load(Ordering::SeqCst));
         channel.show_requested.store(true, Ordering::SeqCst);
         channel.exit_requested.store(true, Ordering::SeqCst);
         channel.show_activation.store(

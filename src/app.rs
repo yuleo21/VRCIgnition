@@ -199,11 +199,6 @@ pub struct OscRelayApp {
     stop_apps_on_exit: bool,
     start_on_login: bool,
     minimize_to_tray: bool,
-    // The config's hidden foreground-diagnostics switch, kept in
-    // the live state only so a config save writes it back
-    // unchanged (there is no UI for it); the tray channel carries
-    // the copy the hook reads.
-    log_foreground_events: bool,
     // Tray icon thread, present only while minimize_to_tray is on and
     // the icon was created. Runtime state only.
     tray: Option<TrayIcon>,
@@ -425,7 +420,6 @@ impl OscRelayApp {
         let stop_apps_on_exit = loaded.config.stop_apps_on_exit;
         let start_on_login = loaded.config.start_on_login;
         let minimize_to_tray = loaded.config.minimize_to_tray;
-        let log_foreground_events = loaded.config.log_foreground_events;
         let folders = loaded.config.folders.clone();
 
         // Keep the Run registry value pointing at this exe. Done before
@@ -484,7 +478,6 @@ impl OscRelayApp {
             stop_apps_on_exit,
             start_on_login,
             minimize_to_tray,
-            log_foreground_events,
             tray: None,
             tray_channel: Arc::new(TrayChannel::new()),
             allow_exit: AtomicBool::new(false),
@@ -533,20 +526,13 @@ impl OscRelayApp {
             app.logger.push(i18n::t("log.app.no_apps"));
         }
 
-        // Publish the config's foreground-diagnostics switch
-        // into the channel before anything tray-side can read
-        // it (the seed below is one of the gated log sites).
-        app.tray_channel
-            .log_foreground_events
-            .store(app.log_foreground_events, Ordering::SeqCst);
-
         // Seed the tray channel's foreground history with the
         // window the user was on when the process started
         // (captured in main() before this window existed; see
         // tray.rs), so the first hide into the tray already has
         // a hand-off candidate.
         #[cfg(windows)]
-        crate::tray::seed_startup_foreground(&app.tray_channel, &app.logger);
+        crate::tray::seed_startup_foreground(&app.tray_channel);
 
         if app.minimize_to_tray {
             app.tray = TrayIcon::spawn(
@@ -666,7 +652,6 @@ impl OscRelayApp {
             stop_apps_on_exit: self.stop_apps_on_exit,
             start_on_login: self.start_on_login,
             minimize_to_tray: self.minimize_to_tray,
-            log_foreground_events: self.log_foreground_events,
             last_update_check_unix: self.last_update_check_unix,
             dismissed_update_version: self.dismissed_update_version.clone(),
             ui_language: self.ui_language.clone(),
@@ -2344,20 +2329,9 @@ impl eframe::App for OscRelayApp {
             self.tray_channel
                 .exit_latched
                 .store(true, Ordering::SeqCst);
-            let hidden = self.window_hidden.load(Ordering::SeqCst);
-            let line = i18n::tf(
-                "log.app.tray_exit_observed",
-                &[
-                    ("minimize", &self.minimize_to_tray.to_string()),
-                    ("tray", &self.tray_available().to_string()),
-                    ("hidden", &hidden.to_string()),
-                ],
-            );
-            crate::tray::debug_mirror(&self.logger, &line);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.tray_channel.show_requested.swap(false, Ordering::SeqCst) {
-            self.logger.push(i18n::t("log.app.tray_show_observed"));
             self.window_hidden.store(false, Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             // The tray thread already unhid the window and tried
@@ -2401,34 +2375,9 @@ impl eframe::App for OscRelayApp {
         // has allow_exit latched by the poll above, so it goes
         // through as a real exit. Without a tray icon there would be
         // no way back, so the close only hides when the icon exists.
-        // The decision and the values that decided it are logged on
-        // every close request (they are rare: one per real close
-        // attempt), mirrored to tray-debug.txt, so a close that does
-        // not do what the user asked leaves its own evidence.
         if ctx.input(|i| i.viewport().close_requested()) {
             let allow_exit = self.allow_exit.load(Ordering::SeqCst);
             let hide = close_should_hide(self.minimize_to_tray, self.tray_available(), allow_exit);
-            let line = i18n::tf(
-                "log.app.close_decision",
-                &[
-                    ("minimize", &self.minimize_to_tray.to_string()),
-                    ("tray", &self.tray_available().to_string()),
-                    ("allow", &allow_exit.to_string()),
-                    (
-                        "hidden",
-                        &self.window_hidden.load(Ordering::SeqCst).to_string(),
-                    ),
-                    (
-                        "result",
-                        if hide {
-                            i18n::t("log.app.close_result_hide")
-                        } else {
-                            i18n::t("log.app.close_result_exit")
-                        },
-                    ),
-                ],
-            );
-            crate::tray::debug_mirror(&self.logger, &line);
             if hide {
                 // Record the focus hand-off for the tray thread
                 // (see tray.rs): the foreground goes back to the
@@ -2442,7 +2391,7 @@ impl eframe::App for OscRelayApp {
                 // pending hand-off and post the tray window a
                 // message.
                 #[cfg(windows)]
-                crate::tray::request_foreground_handoff(&self.tray_channel, &self.logger);
+                crate::tray::request_foreground_handoff(&self.tray_channel);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_hidden.store(true, Ordering::SeqCst);
@@ -3080,9 +3029,6 @@ impl eframe::App for OscRelayApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // The last link of the exit chain: if a future failure stops
-        // before this line, the chain broke upstream of on_exit.
-        crate::tray::debug_mirror(&self.logger, i18n::t("log.app.on_exit"));
         // Stop the relay explicitly so the OSCQuery goodbye goes out
         // here, not only when the controller drops after on_exit.
         self.relay.stop();
