@@ -161,6 +161,25 @@ pub fn prune_profile_app_id(profiles: &mut [VrchatProfile], app_id: &str) -> usi
     removed
 }
 
+/// Applies one app checkbox in a preset's start set: selecting
+/// adds the id (once), deselecting removes it. Returns whether the
+/// set changed. The preset editor's checkboxes go through here so
+/// each app toggles on its own id only.
+pub fn toggle_profile_app_id(app_ids: &mut Vec<String>, dest_id: &str, selected: bool) -> bool {
+    if selected {
+        if app_ids.iter().any(|id| id == dest_id) {
+            false
+        } else {
+            app_ids.push(dest_id.to_string());
+            true
+        }
+    } else {
+        let before = app_ids.len();
+        app_ids.retain(|id| id != dest_id);
+        app_ids.len() != before
+    }
+}
+
 /// The ids in a preset's start set that no longer name a registered
 /// app, in the preset's order. Saved presets are pruned to existing
 /// apps, so a stale id shows up only between an app's removal and
@@ -446,6 +465,27 @@ mod tests {
         assert!(profiles[1].app_ids.is_empty());
         // An id no profile references removes nothing.
         assert_eq!(prune_profile_app_id(&mut profiles, "app-9"), 0);
+    }
+
+    #[test]
+    fn toggle_profile_app_id_toggles_each_id_independently() {
+        let mut app_ids: Vec<String> = Vec::new();
+        // Selecting one app adds only its id; the membership test
+        // the editor runs for another app stays false.
+        assert!(toggle_profile_app_id(&mut app_ids, "app-1", true));
+        assert_eq!(app_ids, vec!["app-1".to_string()]);
+        assert!(!app_ids.iter().any(|id| id == "app-2"));
+        // Re-selecting the same app changes nothing (no duplicate).
+        assert!(!toggle_profile_app_id(&mut app_ids, "app-1", true));
+        assert_eq!(app_ids.len(), 1);
+        // A second app toggles on its own id.
+        assert!(toggle_profile_app_id(&mut app_ids, "app-2", true));
+        assert_eq!(app_ids.len(), 2);
+        // Deselecting one leaves the other in place.
+        assert!(toggle_profile_app_id(&mut app_ids, "app-1", false));
+        assert_eq!(app_ids, vec!["app-2".to_string()]);
+        // Deselecting an absent app changes nothing.
+        assert!(!toggle_profile_app_id(&mut app_ids, "app-1", false));
     }
 
     #[test]

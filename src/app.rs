@@ -9,7 +9,7 @@ use crate::app_state::{
     display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
     index_after_removal, missing_preset_app_ids, move_destination, move_destination_next_to,
     move_destination_to_folder, prune_profile_app_id, restore_deleted, selected_entry_ids,
-    start_on_launch_ids,
+    start_on_launch_ids, toggle_profile_app_id,
 };
 use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, Requirement, TriggerAction, VrchatArgs,
@@ -268,6 +268,11 @@ pub struct OscRelayApp {
     relay: RelayController,
     launcher: Launcher,
     watcher: HmdWatcher,
+    // The watcher snapshot logic() took on its latest pass. ui()
+    // renders from this copy rather than polling the watcher
+    // again, so a painted frame shows exactly the state its
+    // trigger evaluation acted on.
+    frame_hmd_status: HmdStatus,
     last_hmd_connected: bool,
     last_steamvr_running: bool,
     logger: Logger,
@@ -566,6 +571,7 @@ impl OscRelayApp {
             relay,
             launcher: Launcher::default(),
             watcher,
+            frame_hmd_status: HmdStatus::default(),
             last_hmd_connected: false,
             last_steamvr_running: false,
             logger,
@@ -1518,9 +1524,15 @@ impl OscRelayApp {
             let path_str = path.to_string_lossy().to_string();
             let stem = app_name_from_path(&path);
 
+            // Through add_destination, not a direct push: it is the
+            // one place that hands a fresh config id to an app that
+            // has none. destination_from_file leaves the id empty,
+            // and entries pushed with it kept the empty id — every
+            // dropped app then shared one id, so the preset editor's
+            // per-app checkboxes (keyed on the config id) all
+            // toggled together.
             let cfg = destination_from_file(&path, self.next_available_port());
-            let id = self.alloc_id();
-            self.destinations.push(DestinationEntry::from_config(id, cfg));
+            self.add_destination(cfg);
             self.logger.push(i18n::tf(
                 "log.app.added_app",
                 &[("name", &stem), ("path", &path_str)],
@@ -1753,10 +1765,13 @@ impl OscRelayApp {
 
     /// Fires the delayed trigger actions whose deadline has
     /// arrived, through the same path as immediate ones, and
-    /// schedules a frame for the next deadline. Like the immediate
-    /// transitions above, this runs in update(): while no frames
-    /// run (the tray-hidden question of SPEC section 8), a due
-    /// action waits for the next frame.
+    /// schedules a frame for the next deadline. This runs in
+    /// logic(): since eframe 0.34, a logic pass also runs while
+    /// the window is hidden in the tray whenever a repaint was
+    /// requested (throttled to a 100 ms floor), and the repaint
+    /// armed below for the next deadline is such a request, so a
+    /// due action fires while hidden too, at most the throttle
+    /// interval late.
     fn fire_due_triggers(&mut self, ctx: &egui::Context) {
         let now = self.trigger_now();
         for item in self.trigger_scheduler.take_due(now) {
@@ -1770,12 +1785,12 @@ impl OscRelayApp {
         }
     }
 
-    fn show_top_panel(&mut self, ctx: &egui::Context, hmd_status: HmdStatus) {
+    fn show_top_panel(&mut self, ui: &mut egui::Ui, hmd_status: HmdStatus) {
         let is_relay_running = self.relay.is_running();
         let relay_mode = self.relay.mode();
         let discovery_stage = self.relay.discovery_stage();
 
-        egui::TopBottomPanel::top("top_controls").show(ctx, |ui| {
+        egui::Panel::top("top_controls").show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(i18n::t("top.listen_port"));
@@ -2018,7 +2033,7 @@ impl OscRelayApp {
                         if self.minimize_to_tray {
                             if self.tray.is_none() {
                                 self.tray = TrayIcon::spawn(
-                                    ctx.clone(),
+                                    ui.ctx().clone(),
                                     Arc::clone(&self.tray_channel),
                                     self.logger.clone(),
                                 );
@@ -2194,12 +2209,12 @@ impl OscRelayApp {
         });
     }
 
-    fn show_log_panel(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("log_panel")
+    fn show_log_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("log_panel")
             .resizable(true)
-            .default_height(160.0)
-            .min_height(80.0)
-            .show(ctx, |ui| {
+            .default_size(160.0)
+            .min_size(80.0)
+            .show_inside(ui, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.strong(i18n::t("log.title"));
@@ -2438,12 +2453,9 @@ impl OscRelayApp {
                         let profile = &mut self.vrchat_profiles[idx];
                         let mut checked = profile.app_ids.iter().any(|id| id == &dest_id);
                         if ui.checkbox(&mut checked, dest_name).changed() {
-                            if checked {
-                                profile.app_ids.push(dest_id);
-                            } else {
-                                profile.app_ids.retain(|id| id != &dest_id);
+                            if toggle_profile_app_id(&mut profile.app_ids, &dest_id, checked) {
+                                *config_dirty = true;
                             }
-                            *config_dirty = true;
                         }
                     }
                 });
@@ -2471,7 +2483,18 @@ fn should_act_on_exit_request(exit_requested: bool, allow_exit: bool) -> bool {
 }
 
 impl eframe::App for OscRelayApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    // The per-frame work is split the way eframe 0.34 divides it:
+    // logic() holds everything that is not painting — tray channel
+    // and exit handling, watcher transitions, the trigger and
+    // condition schedulers, process polling, the config save
+    // debounce, update events — and ui() below holds the rendering
+    // and the actions the widgets asked for. eframe runs logic()
+    // before each painted frame, and also while the window is
+    // hidden in the tray whenever a repaint was requested
+    // (throttled to a 100 ms floor by eframe), so the schedulers
+    // and the exit path keep working while hidden; ui() runs only
+    // for frames that are actually painted.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Publish the main window handle for the tray thread's Win32
         // wake (see tray.rs): the tray shows the window and posts
         // WM_CLOSE with plain window calls, because commands queued
@@ -2644,6 +2667,7 @@ impl eframe::App for OscRelayApp {
         }
 
         let hmd_status = self.watcher.status();
+        self.frame_hmd_status = hmd_status;
 
         self.handle_trigger_transition(
             TriggerSource::Hmd,
@@ -2719,6 +2743,13 @@ impl eframe::App for OscRelayApp {
         if self.launcher.has_running() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // An owned clone: a borrowed ctx would hold the root Ui
+        // immutably for the whole body, and the panels below need
+        // it mutably.
+        let ctx = ui.ctx().clone();
 
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let pointer_pos = ctx.input(|i| {
@@ -2727,9 +2758,10 @@ impl eframe::App for OscRelayApp {
                 .or_else(|| i.pointer.hover_pos())
                 .or_else(|| i.pointer.latest_pos())
         });
-        self.show_top_panel(ctx, hmd_status);
+        let hmd_status = self.frame_hmd_status;
+        self.show_top_panel(ui, hmd_status);
 
-        self.show_log_panel(ctx);
+        self.show_log_panel(ui);
 
         let mut config_dirty = false;
         let mut profile_actions: Vec<PendingProfileAction> = Vec::new();
@@ -2753,7 +2785,7 @@ impl eframe::App for OscRelayApp {
         let mut clear_selection = false;
         let mut cancel_rename = false;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             // Solid scroll bars in this panel: egui's default
             // floating bar reserves no width and is hit-tested
             // over the content's right edge — exactly where the
@@ -3027,12 +3059,12 @@ impl eframe::App for OscRelayApp {
                         // interacts, so the drop detection below is
                         // unaffected by it.
                         let tile_anchor_id = egui::Id::new("drag_tile_anchor");
-                        if egui::DragAndDrop::payload::<u64>(ctx).is_none() {
+                        if egui::DragAndDrop::payload::<u64>(&ctx).is_none() {
                             ctx.data_mut(|d| {
                                 d.remove_temp::<(u64, egui::Vec2, f32)>(tile_anchor_id)
                             });
                         }
-                        if let Some(payload) = egui::DragAndDrop::payload::<u64>(ctx) {
+                        if let Some(payload) = egui::DragAndDrop::payload::<u64>(&ctx) {
                             let dragged_id = *payload;
                             if let Some(pos) = pointer_pos {
                                 let painter = ui.painter();
@@ -3119,12 +3151,13 @@ impl eframe::App for OscRelayApp {
                                         visuals.widgets.noninteractive.bg_stroke;
                                     tile_painter.rect(
                                         tile,
-                                        visuals.widgets.noninteractive.rounding,
+                                        visuals.widgets.noninteractive.corner_radius,
                                         fade(visuals.widgets.noninteractive.weak_bg_fill),
                                         egui::Stroke::new(
                                             group_stroke.width,
                                             fade(group_stroke.color),
                                         ),
+                                        egui::StrokeKind::Inside,
                                     );
                                     let text_painter = tile_painter.with_clip_rect(tile);
                                     let text_min = tile.min + egui::vec2(margin, margin);
@@ -4299,7 +4332,7 @@ fn show_destination(
             );
             ui.painter().rect_filled(
                 inner.response.rect,
-                ui.visuals().widgets.noninteractive.rounding,
+                ui.visuals().widgets.noninteractive.corner_radius,
                 fade,
             );
         }
@@ -4432,6 +4465,7 @@ fn section_drop(ui: &egui::Ui, rect: egui::Rect, pointer_pos: Option<egui::Pos2>
         rect,
         4.0_f32,
         egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 170, 255)),
+        egui::StrokeKind::Middle,
     );
     if ui.ctx().input(|i| i.pointer.any_released()) {
         Some(*payload)
@@ -4727,8 +4761,14 @@ mod tests {
         let Some(definitions) = jp_font_definitions(None) else {
             return;
         };
-        let fonts = egui::epaint::text::Fonts::new(1.0, 1024, definitions);
-        let galley = fonts.layout(
+        let mut fonts = egui::epaint::text::Fonts::new(
+            egui::epaint::text::TextOptions {
+                max_texture_side: 1024,
+                ..Default::default()
+            },
+            definitions,
+        );
+        let galley = fonts.with_pixels_per_point(1.0).layout(
             "あああああ".to_owned(),
             egui::FontId::proportional(14.0),
             egui::Color32::WHITE,

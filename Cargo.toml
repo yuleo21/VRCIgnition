@@ -8,7 +8,16 @@ name = "VRCIgnition"
 path = "src/main.rs"
 
 [dependencies]
-eframe = "0.29"
+# default-features off so the renderer stays glow: eframe 0.34's
+# defaults switch it to wgpu. The feature set mirrors what 0.29's
+# defaults gave this app (minus the wasm-only screen reader).
+eframe = { version = "0.34", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
 tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
