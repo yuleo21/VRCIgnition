@@ -1,4 +1,4 @@
-; VRC Ignition installer (NSIS, per-user, no administrator rights).
+﻿; VRC Ignition installer (NSIS, per-user, no administrator rights).
 ;
 ; The product name lives in the single define below (plus the exe
 ; file name); a rename changes it here and in the Rust PRODUCT_NAME
