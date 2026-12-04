@@ -2,10 +2,11 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use sysinfo::System;
@@ -52,6 +53,7 @@ pub struct HmdStatus {
 
 pub struct HmdWatcher {
     status: Arc<Mutex<HmdStatus>>,
+    first_poll_complete: Arc<AtomicBool>,
     stop_tx: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -61,27 +63,48 @@ impl HmdWatcher {
         let interval = Duration::from_millis(interval_ms.max(100));
         let status = Arc::new(Mutex::new(HmdStatus::default()));
         let shared_status = Arc::clone(&status);
+        let first_poll_complete = Arc::new(AtomicBool::new(false));
+        let shared_first_poll_complete = Arc::clone(&first_poll_complete);
         let (stop_tx, stop_rx) = mpsc::channel();
 
         let handle = thread::Builder::new()
             .name("hmd-watcher".to_string())
             .spawn(move || {
-                watch_loop(interval, stop_rx, shared_status, logger, repaint_ctx);
+                watch_loop(
+                    interval,
+                    stop_rx,
+                    shared_status,
+                    shared_first_poll_complete,
+                    logger,
+                    repaint_ctx,
+                );
             })
             .ok();
 
         Self {
             status,
+            first_poll_complete,
             stop_tx: Some(stop_tx),
             handle,
         }
     }
 
     pub fn status(&self) -> HmdStatus {
-        self.status
-            .lock()
-            .map(|guard| *guard)
-            .unwrap_or_default()
+        self.status.lock().map(|guard| *guard).unwrap_or_default()
+    }
+
+    /// Waits briefly for the first OS process/device poll. Runtime
+    /// handoffs use this to seed their previous source state, preventing
+    /// an already-active source from being mistaken for a new event.
+    pub fn wait_for_initial_poll(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.first_poll_complete.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
     }
 }
 
@@ -100,6 +123,7 @@ fn watch_loop(
     interval: Duration,
     stop_rx: mpsc::Receiver<()>,
     shared_status: Arc<Mutex<HmdStatus>>,
+    first_poll_complete: Arc<AtomicBool>,
     logger: Logger,
     repaint_ctx: Option<egui::Context>,
 ) {
@@ -120,19 +144,13 @@ fn watch_loop(
                     .method
                     .map(|m| m.to_string())
                     .unwrap_or_else(|| i18n::t("log.watcher.unknown").to_string());
-                logger.push(i18n::tf(
-                    "log.watcher.hmd_connected",
-                    &[("via", &via)],
-                ));
+                logger.push(i18n::tf("log.watcher.hmd_connected", &[("via", &via)]));
             } else if prev.hmd_connected && !next.hmd_connected {
                 let via = prev
                     .method
                     .map(|m| m.to_string())
                     .unwrap_or_else(|| i18n::t("log.watcher.unknown").to_string());
-                logger.push(i18n::tf(
-                    "log.watcher.hmd_disconnected",
-                    &[("via", &via)],
-                ));
+                logger.push(i18n::tf("log.watcher.hmd_disconnected", &[("via", &via)]));
             }
 
             if !prev.vrchat_running && next.vrchat_running {
@@ -146,6 +164,8 @@ fn watch_loop(
             }
             prev = next;
         }
+
+        first_poll_complete.store(true, Ordering::Release);
 
         if wait_for_stop(&stop_rx, interval) {
             break;

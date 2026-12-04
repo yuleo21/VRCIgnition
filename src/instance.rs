@@ -19,6 +19,13 @@ static EXIT_EVENT_HANDLE: OnceLock<usize> = OnceLock::new();
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const EXIT_EVENT_NAME: &str = "Local\\VRCIgnitionExitRequest";
 
+/// A second launch while headless requests a return to the GUI. The
+/// headless process creates this auto-reset event; a duplicate GUI
+/// launch signals it and exits, and the service hands runtime state
+/// back to a GUI process after releasing the single-instance lock.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const OPEN_GUI_EVENT_NAME: &str = "Local\\VRCIgnitionOpenGuiRequest";
+
 /// The NUL-terminated UTF-16 form of a kernel object name, shared
 /// by the single-instance mutex and the exit event.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -48,33 +55,171 @@ pub fn check_single_instance() -> bool {
     true
 }
 
-#[cfg(windows)]
+/// Shows a small native notice when a duplicate GUI launch cannot be
+/// routed to an existing headless instance.
 pub fn notify_already_running() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONINFORMATION, MB_OK,
-    };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+        };
+        let message: Vec<u16> = "VRC Ignition is already running."
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let title: Vec<u16> = "VRC Ignition"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+}
 
-    let text: Vec<u16> = crate::i18n::t("instance.already_running")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let caption: Vec<u16> = "VRC Ignition"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        );
+/// Waits for the previous process in a GUI/headless handoff to exit.
+/// The handoff child does not take the single-instance mutex until
+/// this returns, preventing both processes from reading/writing the
+/// shared config or owning the relay at once.
+#[cfg(windows)]
+pub fn wait_for_process_exit(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_INVALID_PARAMETER {
+            // OpenProcess reports an invalid PID when the parent already
+            // exited before this child reached its first instruction.
+            return Ok(());
+        }
+        return Err(std::io::Error::from_raw_os_error(error as i32).to_string());
+    }
+    let waited = unsafe { WaitForSingleObject(process, u32::MAX) };
+    unsafe { CloseHandle(process as HANDLE) };
+    if waited == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
     }
 }
 
 #[cfg(not(windows))]
-pub fn notify_already_running() {
-    eprintln!("{}", crate::i18n::t("instance.already_running"));
+pub fn wait_for_process_exit(_pid: u32) -> Result<(), String> {
+    Err("process handoff is only supported on Windows".to_string())
+}
+
+/// Starts the other runtime mode, configured to wait for this process
+/// to exit and then take over its single-instance lock. This function
+/// is called only for graceful GUI/headless transitions, never for a
+/// normal app start.
+pub fn spawn_after_current_exit(
+    start_headless: bool,
+    handoff: &crate::handoff::RuntimeHandoff,
+) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let mut command = Command::new(exe);
+    if start_headless {
+        command.arg("--headless");
+    }
+    command
+        .arg("--wait-for-parent")
+        .arg(std::process::id().to_string())
+        .arg("--handoff-state")
+        .arg(handoff.encode())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    return Err("process handoff is only supported on Windows".to_string());
+    #[cfg(windows)]
+    command.spawn().map(|_| ()).map_err(|err| err.to_string())
+}
+
+/// A handle to the headless process's open-GUI request event.
+pub struct OpenGuiRequestEvent {
+    #[cfg(windows)]
+    handle: usize,
+}
+
+impl OpenGuiRequestEvent {
+    pub fn poll(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            unsafe { WaitForSingleObject(self.handle as HANDLE, 0) == WAIT_OBJECT_0 }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OpenGuiRequestEvent {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        unsafe { CloseHandle(self.handle as HANDLE) };
+    }
+}
+
+/// Creates the auto-reset event polled by headless mode. Non-Windows
+/// platforms have no Windows launch/reopen integration.
+pub fn create_open_gui_request_event() -> Option<OpenGuiRequestEvent> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let name = wide_name(OPEN_GUI_EVENT_NAME);
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+        (!handle.is_null()).then_some(OpenGuiRequestEvent {
+            handle: handle as usize,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Signals an already-running headless process to switch back to the
+/// GUI. Returns false when no headless event is registered.
+pub fn request_open_gui() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+        let name = wide_name(OPEN_GUI_EVENT_NAME);
+        let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if event.is_null() {
+            return false;
+        }
+        let signaled = unsafe { SetEvent(event) } != 0;
+        unsafe { CloseHandle(event as HANDLE) };
+        signaled
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Creates the exit-request event and starts the thread that
@@ -142,6 +287,11 @@ mod tests {
     #[test]
     fn exit_event_name_matches_the_installer_contract() {
         assert_eq!(EXIT_EVENT_NAME, "Local\\VRCIgnitionExitRequest");
+    }
+
+    #[test]
+    fn open_gui_event_name_is_stable() {
+        assert_eq!(OPEN_GUI_EVENT_NAME, "Local\\VRCIgnitionOpenGuiRequest");
     }
 
     #[test]

@@ -15,6 +15,8 @@ cargo build --release
 
 Produces a single exe, VRCIgnition.exe, which can be run as-is. Settings are saved to config.json in the same folder as the exe.
 
+Run `VRCIgnition.exe --headless` to start the runtime without creating a window. It uses the same config file and appends logs to `headless.log` beside it. Ctrl+C requests a graceful exit when the process is attached to a console. If the config enables minimize-to-tray, the lightweight native tray icon remains available; Show hands the runtime back to a GUI process, and Exit follows the normal shutdown settings.
+
 ## Installing a source build
 
 A source build produces the same exe directly, with two ways to run it:

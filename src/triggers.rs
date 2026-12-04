@@ -141,6 +141,12 @@ impl TriggerScheduler {
         Self::default()
     }
 
+    /// Whether a delayed event or condition action is still waiting.
+    /// A process handoff must not discard these in-memory deadlines.
+    pub fn has_pending_actions(&self) -> bool {
+        !self.pending.is_empty() || !self.rule_pending.is_empty()
+    }
+
     /// Source `source` transitioned; `entries` is every app's
     /// (id, action, delay in seconds) for the direction that just
     /// happened, in list order. Waiting entries for the source are
@@ -323,7 +329,6 @@ impl TriggerScheduler {
             )
             .min()
     }
-
 }
 
 #[cfg(test)]
@@ -479,10 +484,7 @@ mod tests {
         scheduler.on_transition(
             TriggerSource::Hmd,
             "HMD connect",
-            [
-                (1, TriggerAction::Start, 60),
-                (2, TriggerAction::Stop, 60),
-            ],
+            [(1, TriggerAction::Start, 60), (2, TriggerAction::Stop, 60)],
             at(0),
         );
         scheduler.on_transition(
@@ -581,21 +583,26 @@ mod tests {
         );
         let rules = [(1_u64, &r)];
         // Baseline: one source still up, the condition is false.
-        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(0));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(0));
         assert!(outcome.due.is_empty());
         // The edge: the last source goes down.
-        let outcome = scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(10));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(10));
         assert_eq!(outcome.due.len(), 1);
         assert_eq!(outcome.due[0].entry_id, 1);
         assert_eq!(outcome.due[0].rule_id, "rule-1");
         assert_eq!(outcome.due[0].action, TriggerAction::Stop);
         // Staying true does not refire.
-        let outcome = scheduler.evaluate_conditions(rules, states(false, false, true), "Conditions", at(20));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(false, false, true), "Conditions", at(20));
         assert!(outcome.due.is_empty());
         // Going false re-arms; the next edge fires again.
-        let outcome = scheduler.evaluate_conditions(rules, states(false, true, false), "Conditions", at(30));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(false, true, false), "Conditions", at(30));
         assert!(outcome.due.is_empty());
-        let outcome = scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(40));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(40));
         assert_eq!(outcome.due.len(), 1);
     }
 
@@ -613,11 +620,13 @@ mod tests {
         let rules = [(1_u64, &r)];
         // Already true when first seen (the app just launched):
         // recorded, not fired.
-        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(0));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(0));
         assert!(outcome.due.is_empty());
         assert!(outcome.scheduled.is_empty());
         // And it does not fire later while it simply stays true.
-        let outcome = scheduler.evaluate_conditions(rules, states(true, true, true), "Conditions", at(10));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, true, true), "Conditions", at(10));
         assert!(outcome.due.is_empty());
     }
 
@@ -641,15 +650,18 @@ mod tests {
         scheduler.forget_app_rule_states(1);
         // First evaluation after the forget, condition holding:
         // baseline, no fire.
-        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(10));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(10));
         assert!(outcome.due.is_empty());
         // The next real edge fires as usual.
         scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(20));
-        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(30));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(30));
         assert_eq!(outcome.due.len(), 1);
         // Forgetting another app's states changes nothing here.
         scheduler.forget_app_rule_states(2);
-        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(40));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(40));
         assert!(outcome.due.is_empty());
     }
 
@@ -666,7 +678,8 @@ mod tests {
         );
         let rules = [(1_u64, &r)];
         scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(0));
-        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(10));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(10));
         assert!(outcome.due.is_empty());
         assert_eq!(outcome.scheduled.len(), 1);
         assert_eq!(outcome.scheduled[0].deadline, at(40));
@@ -707,7 +720,8 @@ mod tests {
         assert!(scheduler.take_due_rules(at(60)).is_empty());
         // The condition still holds, so nothing refires; the rule
         // needs a fresh edge.
-        let outcome = scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(70));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(70));
         assert!(outcome.due.is_empty());
         assert!(outcome.scheduled.is_empty());
     }
@@ -723,8 +737,18 @@ mod tests {
             TriggerAction::Start,
             60,
         );
-        scheduler.evaluate_conditions([(1_u64, &r)], states(false, false, false), "Conditions", at(0));
-        scheduler.evaluate_conditions([(1_u64, &r)], states(true, false, false), "Conditions", at(0));
+        scheduler.evaluate_conditions(
+            [(1_u64, &r)],
+            states(false, false, false),
+            "Conditions",
+            at(0),
+        );
+        scheduler.evaluate_conditions(
+            [(1_u64, &r)],
+            states(true, false, false),
+            "Conditions",
+            at(0),
+        );
         assert_eq!(scheduler.next_delay(at(0)), Some(at(60)));
         // The next evaluation no longer contains the rule.
         let no_rules: [(u64, &ConditionRule); 0] = [];

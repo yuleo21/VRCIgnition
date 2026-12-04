@@ -17,6 +17,21 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Attaches a GUI-subsystem process to the console that launched it.
+/// The release executable is detached from parent consoles by default,
+/// so headless mode must do this before registering its Ctrl+C handler.
+#[cfg(windows)]
+pub fn attach_parent_console() -> bool {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn attach_parent_console() -> bool {
+    true
+}
+
 /// The Run value data for an exe path: the path in double quotes, so a
 /// path containing spaces still starts correctly at login.
 // Only called on Windows; kept for the unit tests on other platforms.

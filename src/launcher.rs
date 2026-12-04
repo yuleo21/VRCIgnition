@@ -88,6 +88,9 @@ struct ManagedProcess {
     // Always None on other platforms.
     #[cfg_attr(not(windows), allow(dead_code))]
     job: Option<usize>,
+    /// Named job object for reopening ownership in the next runtime.
+    #[cfg(windows)]
+    job_name: Option<String>,
     // True only for a process started through the error-740 retry,
     // which runs with administrator rights. This launcher cannot
     // terminate such a process; the stop log says so instead of
@@ -116,10 +119,9 @@ impl ManagedProcess {
                 // Display form remains only for a Unix signal
                 // death, which has no code to name.
                 Ok(Some(status)) => Some(Ok(match status.code() {
-                    Some(code) => i18n::tf(
-                        "log.launcher.exit_status",
-                        &[("code", &code.to_string())],
-                    ),
+                    Some(code) => {
+                        i18n::tf("log.launcher.exit_status", &[("code", &code.to_string())])
+                    }
                     None => status.to_string(),
                 })),
                 Ok(None) => None,
@@ -214,11 +216,25 @@ impl Drop for ManagedProcess {
 /// the plain per-process stop, as before). Assignment can fail for
 /// elevated processes and processes already in a restrictive job.
 #[cfg(windows)]
-fn job_for_process(process: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
+fn job_for_process(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    app_id: u64,
+    pid: u32,
+) -> Option<(usize, String)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
 
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    static JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let job_name = format!("Local\\VRCIgnitionJob_{app_id}_{pid}_{nonce}_{counter}");
+    let wide_name: Vec<u16> = job_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), wide_name.as_ptr()) };
     if job.is_null() {
         return None;
     }
@@ -226,7 +242,17 @@ fn job_for_process(process: windows_sys::Win32::Foundation::HANDLE) -> Option<us
         unsafe { CloseHandle(job) };
         return None;
     }
-    Some(job as usize)
+    Some((job as usize, job_name))
+}
+
+#[cfg(windows)]
+fn open_job_object(name: &str) -> Option<usize> {
+    use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
+    const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let job = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE, 0, wide_name.as_ptr()) };
+    (!job.is_null()).then_some(job as usize)
 }
 
 #[cfg(windows)]
@@ -241,7 +267,9 @@ impl ShellProcess {
 
         let waited = unsafe { WaitForSingleObject(self.handle(), 0) };
         if waited == WAIT_FAILED {
-            return Some(Err(i18n::t("log.launcher.status_check_failed_plain").to_string()));
+            return Some(Err(
+                i18n::t("log.launcher.status_check_failed_plain").to_string()
+            ));
         }
         if waited != WAIT_OBJECT_0 {
             return None;
@@ -358,10 +386,7 @@ impl Launcher {
 
         let exe = cfg.exe_path.trim();
         if exe.is_empty() {
-            logger.push(i18n::tf(
-                "log.launcher.empty_path",
-                &[("name", &cfg.name)],
-            ));
+            logger.push(i18n::tf("log.launcher.empty_path", &[("name", &cfg.name)]));
             return;
         }
 
@@ -387,7 +412,9 @@ impl Launcher {
         if !is_direct_executable(exe) {
             match shell_start(exe, &args, working_dir) {
                 Ok(shell) => {
-                    let job = job_for_process(shell.handle());
+                    let (job, job_name) = job_for_process(shell.handle(), id, shell.pid)
+                        .map(|(handle, name)| (Some(handle), Some(name)))
+                        .unwrap_or((None, None));
                     self.register_started(
                         id,
                         ManagedProcess {
@@ -395,6 +422,7 @@ impl Launcher {
                             exe_path: exe.to_string(),
                             backend: ProcessBackend::Shell(shell),
                             job,
+                            job_name,
                             elevated: false,
                         },
                         logger,
@@ -432,20 +460,12 @@ impl Launcher {
         if elevated {
             logger.push(i18n::tf(
                 "log.launcher.started_admin",
-                &[
-                    ("name", &name),
-                    ("pid", &pid.to_string()),
-                    ("exe", &exe),
-                ],
+                &[("name", &name), ("pid", &pid.to_string()), ("exe", &exe)],
             ));
         } else {
             logger.push(i18n::tf(
                 "log.launcher.started",
-                &[
-                    ("name", &name),
-                    ("pid", &pid.to_string()),
-                    ("exe", &exe),
-                ],
+                &[("name", &name), ("pid", &pid.to_string()), ("exe", &exe)],
             ));
         }
     }
@@ -462,14 +482,7 @@ impl Launcher {
             return;
         }
         let working_dir = default_working_dir(exe);
-        self.spawn_direct(
-            id,
-            "VRChat",
-            exe,
-            args,
-            working_dir.as_deref(),
-            logger,
-        );
+        self.spawn_direct(id, "VRChat", exe, args, working_dir.as_deref(), logger);
     }
 
     /// Spawns an exe directly (no shell association) and tracks it.
@@ -492,9 +505,15 @@ impl Launcher {
         match cmd.spawn() {
             Ok(child) => {
                 #[cfg(windows)]
-                let job = {
+                let (job, job_name) = {
                     use std::os::windows::io::AsRawHandle;
-                    job_for_process(child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE)
+                    job_for_process(
+                        child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                        id,
+                        child.id(),
+                    )
+                    .map(|(handle, name)| (Some(handle), Some(name)))
+                    .unwrap_or((None, None))
                 };
                 #[cfg(not(windows))]
                 let job = None;
@@ -505,6 +524,8 @@ impl Launcher {
                         exe_path: exe.to_string(),
                         backend: ProcessBackend::Child(child),
                         job,
+                        #[cfg(windows)]
+                        job_name,
                         elevated: false,
                     },
                     logger,
@@ -521,7 +542,9 @@ impl Launcher {
                 if err.raw_os_error() == Some(740) {
                     match shell_start(exe, args, working_dir) {
                         Ok(shell) => {
-                            let job = job_for_process(shell.handle());
+                            let (job, job_name) = job_for_process(shell.handle(), id, shell.pid)
+                                .map(|(handle, name)| (Some(handle), Some(name)))
+                                .unwrap_or((None, None));
                             self.register_started(
                                 id,
                                 ManagedProcess {
@@ -529,6 +552,7 @@ impl Launcher {
                                     exe_path: exe.to_string(),
                                     backend: ProcessBackend::Shell(shell),
                                     job,
+                                    job_name,
                                     elevated: true,
                                 },
                                 logger,
@@ -537,11 +561,7 @@ impl Launcher {
                         Err(shell_err) => {
                             logger.push(i18n::tf(
                                 "log.launcher.start_failed",
-                                &[
-                                    ("name", name),
-                                    ("exe", exe),
-                                    ("error", &shell_err),
-                                ],
+                                &[("name", name), ("exe", exe), ("error", &shell_err)],
                             ));
                         }
                     }
@@ -549,11 +569,7 @@ impl Launcher {
                 }
                 logger.push(i18n::tf(
                     "log.launcher.start_failed",
-                    &[
-                        ("name", name),
-                        ("exe", exe),
-                        ("error", &err.to_string()),
-                    ],
+                    &[("name", name), ("exe", exe), ("error", &err.to_string())],
                 ));
             }
         }
@@ -564,16 +580,79 @@ impl Launcher {
         self.processes.keys().copied().collect()
     }
 
+    /// The tracked app IDs and process IDs, used only during a
+    /// same-user handoff to another VRC Ignition process.
+    pub fn running_processes(&self) -> Vec<(u64, u32, Option<String>)> {
+        self.processes
+            .iter()
+            .map(|(&id, proc)| {
+                #[cfg(windows)]
+                let job_name = proc.job_name.clone();
+                #[cfg(not(windows))]
+                let job_name = None;
+                (id, proc.pid(), job_name)
+            })
+            .collect()
+    }
+
+    /// Reattaches management to an already-running process after a
+    /// GUI/headless transition. The process itself is not restarted.
+    pub fn adopt_existing(
+        &mut self,
+        id: u64,
+        pid: u32,
+        name: String,
+        exe_path: String,
+        job_name: Option<String>,
+    ) -> Result<(), String> {
+        if self.processes.contains_key(&id) {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            };
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+
+            let access = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+            let handle = unsafe { OpenProcess(access, 0, pid) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let job = job_name.as_deref().and_then(open_job_object);
+            let job_name = if job.is_some() { job_name } else { None };
+            self.processes.insert(
+                id,
+                ManagedProcess {
+                    name,
+                    exe_path,
+                    backend: ProcessBackend::Shell(ShellProcess {
+                        handle: handle as usize,
+                        pid,
+                    }),
+                    // Reopen the named job when it survived the handoff;
+                    // a missing job falls back to per-process management.
+                    job,
+                    job_name,
+                    elevated: false,
+                },
+            );
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pid, name, exe_path, job_name);
+            Err("process adoption is only supported on Windows".to_string())
+        }
+    }
+
     /// Stops every process this launcher started and still tracks.
     pub fn stop_all(&mut self, logger: &Logger) {
         let targets: Vec<(u64, String)> = self
             .running_ids()
             .into_iter()
-            .filter_map(|id| {
-                self.processes
-                    .get(&id)
-                    .map(|proc| (id, proc.name.clone()))
-            })
+            .filter_map(|id| self.processes.get(&id).map(|proc| (id, proc.name.clone())))
             .collect();
         for (id, name) in targets {
             self.stop(id, &name, logger);
@@ -616,11 +695,7 @@ impl Launcher {
                 } else {
                     logger.push(i18n::tf(
                         "log.launcher.stop_failed",
-                        &[
-                            ("name", name),
-                            ("path", &proc.exe_path),
-                            ("error", &err),
-                        ],
+                        &[("name", name), ("path", &proc.exe_path), ("error", &err)],
                     ));
                 }
                 self.processes.insert(id, proc);
@@ -840,7 +915,10 @@ mod tests {
     fn quoting_plain_args_stay_unquoted() {
         assert_eq!(quote_arg("abc"), "abc");
         assert_eq!(quote_arg(r"C:\path\file"), r"C:\path\file");
-        assert_eq!(join_params(&["/ReceivePort:9001".to_string()]), "/ReceivePort:9001");
+        assert_eq!(
+            join_params(&["/ReceivePort:9001".to_string()]),
+            "/ReceivePort:9001"
+        );
     }
 
     #[test]
@@ -880,20 +958,14 @@ mod tests {
     #[test]
     fn split_args_backslash_before_quote_follows_windows_rules() {
         // An odd run makes the quote a literal character.
-        assert_eq!(
-            split_args(r#""a\"b""#),
-            vec!["a\"b".to_string()]
-        );
+        assert_eq!(split_args(r#""a\"b""#), vec!["a\"b".to_string()]);
         // An even run yields half the backslashes and the quote groups.
         assert_eq!(
             split_args(r#""C:\dir\\" x"#),
             vec!["C:\\dir\\".to_string(), "x".to_string()]
         );
         // Backslashes not before a quote are kept as they are.
-        assert_eq!(
-            split_args(r"C:\a\\b"),
-            vec![r"C:\a\\b".to_string()]
-        );
+        assert_eq!(split_args(r"C:\a\\b"), vec![r"C:\a\\b".to_string()]);
     }
 
     #[test]

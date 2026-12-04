@@ -15,14 +15,15 @@ use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, Requirement, TriggerAction, VrchatArgs,
     VrchatProfile, VrchatSettings,
 };
+use crate::handoff::RuntimeHandoff;
 use crate::i18n;
 use crate::launcher::Launcher;
 use crate::logger::Logger;
 use crate::platform;
-use crate::update::ReleaseInfo;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::tray::{TrayChannel, TrayIcon};
 use crate::triggers::{SourceStates, TriggerScheduler, TriggerSource};
+use crate::update::ReleaseInfo;
 use crate::vrchat;
 use crate::watcher::{HmdStatus, HmdWatcher};
 
@@ -53,7 +54,10 @@ impl VrchatArgsEditor {
             osc_in_text: args.osc_in_port.to_string(),
             osc_out_text: args.osc_out_port.to_string(),
             width_text: args.screen_width.map(|v| v.to_string()).unwrap_or_default(),
-            height_text: args.screen_height.map(|v| v.to_string()).unwrap_or_default(),
+            height_text: args
+                .screen_height
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
             args,
         }
     }
@@ -135,9 +139,7 @@ fn opt_u32_text_valid(text: &str) -> bool {
 /// A port field must hold a nonzero port number; anything else
 /// keeps the last value instead of the typed one.
 fn port_text_valid(text: &str) -> bool {
-    text.trim()
-        .parse::<u16>()
-        .is_ok_and(|p| p > 0)
+    text.trim().parse::<u16>().is_ok_and(|p| p > 0)
 }
 
 pub(crate) struct DestinationEntry {
@@ -328,6 +330,14 @@ pub struct OscRelayApp {
     // Start-on-launch apps still waiting to be started. Drained one per
     // frame so a slow launch cannot stall the UI for the rest of them.
     pending_launch_ids: std::collections::VecDeque<u64>,
+    // State passed by a headless process returning to the GUI. When
+    // present, launch actions are resumed from the inherited PIDs rather
+    // than re-running the normal start-on-launch queue.
+    runtime_handoff: Option<RuntimeHandoff>,
+    handoff_trigger_seed_pending: bool,
+    // A close-to-background transition intentionally leaves managed apps
+    // alive; ordinary Exit still honors stop_apps_on_exit.
+    handing_off_to_headless: bool,
     // Apps of a launched profile still waiting to be started, with
     // the profile's log context. Drained one per frame through the
     // same staggering as the start-on-launch queue, so a profile
@@ -460,7 +470,7 @@ enum PendingProfileAction {
 }
 
 impl OscRelayApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, runtime_handoff: Option<RuntimeHandoff>) -> Self {
         let logger = Logger::new();
         logger.set_egui_ctx(cc.egui_ctx.clone());
 
@@ -551,10 +561,8 @@ impl OscRelayApp {
             .filter(|d| d.config.use_osc && d.config.enabled)
             .map(DestinationEntry::to_relay_target)
             .collect();
-        let synced_target_keys: Vec<(String, u16)> = targets
-            .iter()
-            .map(|t| (t.host.clone(), t.port))
-            .collect();
+        let synced_target_keys: Vec<(String, u16)> =
+            targets.iter().map(|t| (t.host.clone(), t.port)).collect();
         relay.update_targets(targets);
 
         let watcher = HmdWatcher::start(
@@ -562,6 +570,23 @@ impl OscRelayApp {
             logger.clone(),
             Some(cc.egui_ctx.clone()),
         );
+        let (
+            last_hmd_connected,
+            last_steamvr_running,
+            last_vrchat_running,
+            handoff_trigger_seed_pending,
+        ) = if runtime_handoff.is_some() {
+            let initial_poll_ready = watcher.wait_for_initial_poll(Duration::from_secs(2));
+            let initial = watcher.status();
+            (
+                initial.hmd_connected,
+                initial.steamvr_running,
+                initial.vrchat_running,
+                !initial_poll_ready,
+            )
+        } else {
+            (false, false, false, false)
+        };
 
         let mut app = Self {
             config_path: loaded.path,
@@ -574,8 +599,8 @@ impl OscRelayApp {
             launcher: Launcher::default(),
             watcher,
             frame_hmd_status: HmdStatus::default(),
-            last_hmd_connected: false,
-            last_steamvr_running: false,
+            last_hmd_connected,
+            last_steamvr_running,
             logger,
             auto_oscquery_fallback,
             advertised_address_override,
@@ -599,6 +624,9 @@ impl OscRelayApp {
             deleted_snapshot: None,
             launch_actions_pending: true,
             pending_launch_ids: std::collections::VecDeque::new(),
+            runtime_handoff,
+            handoff_trigger_seed_pending,
+            handing_off_to_headless: false,
             pending_profile_start_ids: std::collections::VecDeque::new(),
             synced_target_keys,
             tray_hide_notice_logged: false,
@@ -608,7 +636,7 @@ impl OscRelayApp {
             vrchat_editor: VrchatArgsEditor::from_args(vrchat_settings.args.clone()),
             detected_vrchat_exe,
             vrchat_override_missing,
-            last_vrchat_running: false,
+            last_vrchat_running,
             trigger_scheduler: TriggerScheduler::new(),
             started_at: Instant::now(),
             vrchat_profiles,
@@ -624,6 +652,10 @@ impl OscRelayApp {
             ui_language,
             balloon_shown_for: None,
         };
+
+        if let Some(handoff) = app.runtime_handoff.clone() {
+            app.adopt_handoff_processes(&handoff);
+        }
 
         if ids_assigned > 0 || defaults_normalized || config_needs_save {
             app.mark_config_dirty();
@@ -674,9 +706,7 @@ impl OscRelayApp {
         let alive = self.tray.as_ref().is_some_and(|tray| tray.is_alive());
         crate::tray::tray_is_available(
             alive,
-            self.tray_channel
-                .icon_registered
-                .load(Ordering::SeqCst),
+            self.tray_channel.icon_registered.load(Ordering::SeqCst),
         )
     }
 
@@ -686,6 +716,43 @@ impl OscRelayApp {
     /// remaining apps.
     fn queue_launch_apps(&mut self) {
         self.pending_launch_ids = start_on_launch_ids(&self.destinations).into();
+    }
+
+    /// Reattaches management to processes inherited from headless mode.
+    /// Existing apps are never started again during a runtime handoff.
+    fn adopt_handoff_processes(&mut self, handoff: &RuntimeHandoff) {
+        for (id, pid, job_name) in &handoff.processes {
+            let (id, pid) = (*id, *pid);
+            let (name, exe_path) = if id == VRCHAT_ENTRY_ID {
+                let configured = self.vrchat_exe_override.trim();
+                (
+                    "VRChat".to_string(),
+                    if configured.is_empty() {
+                        "VRChat.exe".to_string()
+                    } else {
+                        configured.to_string()
+                    },
+                )
+            } else if let Some(destination) = self.destinations.iter().find(|entry| entry.id == id)
+            {
+                (
+                    destination.config.name.clone(),
+                    destination.config.exe_path.clone(),
+                )
+            } else {
+                continue;
+            };
+
+            if let Err(error) =
+                self.launcher
+                    .adopt_existing(id, pid, name, exe_path, job_name.clone())
+            {
+                self.logger.push(i18n::tf(
+                    "log.launcher.handoff_adopt_failed",
+                    &[("pid", &pid.to_string()), ("error", &error)],
+                ));
+            }
+        }
     }
 
     /// Starts the next queued start-on-launch app that is not already
@@ -713,8 +780,8 @@ impl OscRelayApp {
     fn next_available_port(&self) -> u16 {
         let mut port = 9001_u16;
         for _ in 0..1000 {
-            let used = port == self.listen_port
-                || self.destinations.iter().any(|d| d.config.port == port);
+            let used =
+                port == self.listen_port || self.destinations.iter().any(|d| d.config.port == port);
             if !used {
                 return port;
             }
@@ -879,15 +946,17 @@ impl OscRelayApp {
     /// checked, or the last successful check is over 24 hours old.
     fn update_check_due(&self) -> bool {
         self.last_update_check_unix == 0
-            || now_unix().saturating_sub(self.last_update_check_unix)
-                >= UPDATE_CHECK_INTERVAL_SECS
+            || now_unix().saturating_sub(self.last_update_check_unix) >= UPDATE_CHECK_INTERVAL_SECS
     }
 
     /// Starts a version check on a worker thread. `manual` checks
     /// report their outcome next to the button as well as in the
     /// log. Does nothing while a check or download is in flight.
     fn start_update_check(&mut self, manual: bool, ctx: &egui::Context) {
-        if !matches!(self.update_state, UpdateState::Idle | UpdateState::Available(_)) {
+        if !matches!(
+            self.update_state,
+            UpdateState::Idle | UpdateState::Available(_)
+        ) {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
@@ -942,11 +1011,8 @@ impl OscRelayApp {
                     let _ = progress_tx.send(UpdateEvent::Progress { done, total });
                     progress_ctx.request_repaint();
                 };
-                let event = match crate::update::download(
-                    &info.installer_url,
-                    &dest,
-                    &mut progress,
-                ) {
+                let event = match crate::update::download(&info.installer_url, &dest, &mut progress)
+                {
                     Ok(_) => {
                         if crate::update::verify_installer(&dest, info.installer_size) {
                             UpdateEvent::DownloadDone(dest)
@@ -1017,34 +1083,26 @@ impl OscRelayApp {
                                                     ),
                                                 );
                                             }
-                                            self.balloon_shown_for =
-                                                Some(info.version.clone());
+                                            self.balloon_shown_for = Some(info.version.clone());
                                         }
-                                        self.update_state =
-                                            UpdateState::Available(info);
+                                        self.update_state = UpdateState::Available(info);
                                     }
                                 }
                                 None => {
                                     if manual {
                                         self.logger.push(i18n::tf(
                                             "log.update.up_to_date",
-                                            &[(
-                                                "version",
-                                                env!("CARGO_PKG_VERSION"),
-                                            )],
+                                            &[("version", env!("CARGO_PKG_VERSION"))],
                                         ));
-                                        self.update_status = Some(
-                                            i18n::t("update.status_latest").to_string(),
-                                        );
+                                        self.update_status =
+                                            Some(i18n::t("update.status_latest").to_string());
                                     }
                                 }
                             }
                         }
                         Err(err) => {
-                            self.logger.push(i18n::tf(
-                                "log.update.check_failed",
-                                &[("error", &err)],
-                            ));
+                            self.logger
+                                .push(i18n::tf("log.update.check_failed", &[("error", &err)]));
                             if manual {
                                 self.update_status =
                                     Some(i18n::t("update.status_failed").to_string());
@@ -1093,15 +1151,11 @@ impl OscRelayApp {
                     // is already in hand. The failed status stays
                     // next to the button so the reason remains
                     // visible behind the returning banner.
-                    let state =
-                        std::mem::replace(&mut self.update_state, UpdateState::Idle);
+                    let state = std::mem::replace(&mut self.update_state, UpdateState::Idle);
                     self.update_state = after_download_failure(state);
-                    self.logger.push(i18n::tf(
-                        "log.update.download_failed",
-                        &[("error", &err)],
-                    ));
-                    self.update_status =
-                        Some(i18n::t("update.status_failed").to_string());
+                    self.logger
+                        .push(i18n::tf("log.update.download_failed", &[("error", &err)]));
+                    self.update_status = Some(i18n::t("update.status_failed").to_string());
                 }
                 UpdateEvent::DownloadBadInstaller => {
                     self.update_rx = None;
@@ -1168,10 +1222,8 @@ impl OscRelayApp {
         // address this run actually advertises.
         self.cached_advertised_ip = resolved.ip;
         if let Some(text) = &resolved.invalid {
-            self.logger.push(i18n::tf(
-                "log.app.invalid_override",
-                &[("text", text)],
-            ));
+            self.logger
+                .push(i18n::tf("log.app.invalid_override", &[("text", text)]));
         }
         let advertised_ip = resolved.ip;
         match self
@@ -1192,10 +1244,7 @@ impl OscRelayApp {
                 for name in names {
                     self.logger.push(i18n::tf(
                         "log.app.fallback_skip",
-                        &[
-                            ("name", &name),
-                            ("port", &self.listen_port.to_string()),
-                        ],
+                        &[("name", &name), ("port", &self.listen_port.to_string())],
                     ));
                 }
             }
@@ -1236,7 +1285,8 @@ impl OscRelayApp {
             cfg.id = config::fresh_destination_id(&existing);
         }
         let id = self.alloc_id();
-        self.destinations.push(DestinationEntry::from_config(id, cfg));
+        self.destinations
+            .push(DestinationEntry::from_config(id, cfg));
         self.sync_relay_targets();
         self.mark_config_dirty();
     }
@@ -1247,8 +1297,7 @@ impl OscRelayApp {
     fn refresh_vrchat_detection(&mut self) {
         self.detected_vrchat_exe = vrchat::detect_vrchat_exe(&self.vrchat_exe_override);
         let trimmed = self.vrchat_exe_override.trim();
-        self.vrchat_override_missing =
-            !trimmed.is_empty() && !Path::new(trimmed).is_file();
+        self.vrchat_override_missing = !trimmed.is_empty() && !Path::new(trimmed).is_file();
     }
 
     /// Launches VRChat with one argument setup. When VRChat is
@@ -1449,8 +1498,7 @@ impl OscRelayApp {
                     // the indexes are still valid, then remove and
                     // rebuild the selection without another write-back
                     // (indexes shift in the removal).
-                    if let (Some(sel), Some(editor)) =
-                        (self.selected_profile, &self.profile_editor)
+                    if let (Some(sel), Some(editor)) = (self.selected_profile, &self.profile_editor)
                     {
                         if let Some(profile) = self.vrchat_profiles.get_mut(sel) {
                             profile.args = editor.args.clone();
@@ -1736,12 +1784,9 @@ impl OscRelayApp {
             .collect();
         // An empty set is fine to pass: it reconciles the state of
         // rules and apps that were deleted since the last frame.
-        let outcome = self.trigger_scheduler.evaluate_conditions(
-            rules,
-            states,
-            &context,
-            self.trigger_now(),
-        );
+        let outcome =
+            self.trigger_scheduler
+                .evaluate_conditions(rules, states, &context, self.trigger_now());
         for item in &outcome.scheduled {
             if let Some(entry) = self.destinations.iter().find(|d| d.id == item.entry_id) {
                 let seconds = item.delay_secs.to_string();
@@ -1867,10 +1912,9 @@ impl OscRelayApp {
                 ui.label(i18n::t("top.hmd"));
                 if hmd_status.hmd_connected {
                     let text = match hmd_status.method {
-                        Some(method) => i18n::tf(
-                            "top.connected_method",
-                            &[("method", &method.to_string())],
-                        ),
+                        Some(method) => {
+                            i18n::tf("top.connected_method", &[("method", &method.to_string())])
+                        }
                         None => i18n::t("common.connected").to_string(),
                     };
                     ui.colored_label(egui::Color32::from_rgb(80, 200, 120), text);
@@ -1903,7 +1947,10 @@ impl OscRelayApp {
 
             ui.horizontal(|ui| {
                 if ui
-                    .checkbox(&mut self.auto_start_relay, i18n::t("settings.auto_start_relay"))
+                    .checkbox(
+                        &mut self.auto_start_relay,
+                        i18n::t("settings.auto_start_relay"),
+                    )
                     .on_hover_text(i18n::t("settings.auto_start_relay_hover"))
                     .changed()
                 {
@@ -1943,11 +1990,8 @@ impl OscRelayApp {
                     });
                 if selected != current {
                     self.ui_language = selected.to_string();
-                    let resolved = i18n::resolve_language(
-                        Some(selected),
-                        None,
-                        platform::os_is_japanese(),
-                    );
+                    let resolved =
+                        i18n::resolve_language(Some(selected), None, platform::os_is_japanese());
                     i18n::set_language(resolved);
                     self.mark_config_dirty();
                 }
@@ -2018,10 +2062,8 @@ impl OscRelayApp {
                                 // The registry does not match the checkbox;
                                 // put the flag back so the UI stays true.
                                 self.start_on_login = !self.start_on_login;
-                                self.logger.push(i18n::tf(
-                                    "log.app.login_failed",
-                                    &[("error", &err)],
-                                ));
+                                self.logger
+                                    .push(i18n::tf("log.app.login_failed", &[("error", &err)]));
                             }
                         }
                     }
@@ -2042,8 +2084,7 @@ impl OscRelayApp {
                                     self.logger.clone(),
                                 );
                                 if self.tray.is_none() {
-                                    self.logger
-                                        .push(i18n::t("log.app.tray_create_failed"));
+                                    self.logger.push(i18n::t("log.app.tray_create_failed"));
                                 }
                             }
                         } else if let Some(tray) = self.tray.take() {
@@ -2125,9 +2166,7 @@ impl OscRelayApp {
                 Launching,
             }
             let banner = match &self.update_state {
-                UpdateState::Available(info)
-                    if info.version != self.dismissed_update_version =>
-                {
+                UpdateState::Available(info) if info.version != self.dismissed_update_version => {
                     UpdateBanner::Available(info.version.clone())
                 }
                 UpdateState::Downloading { done, total, .. } => {
@@ -2157,15 +2196,11 @@ impl OscRelayApp {
                     let text = match total {
                         Some(total) => i18n::tf(
                             "update.downloading",
-                            &[
-                                ("done", &done.to_string()),
-                                ("total", &total.to_string()),
-                            ],
+                            &[("done", &done.to_string()), ("total", &total.to_string())],
                         ),
-                        None => i18n::tf(
-                            "update.downloading_unknown",
-                            &[("done", &done.to_string())],
-                        ),
+                        None => {
+                            i18n::tf("update.downloading_unknown", &[("done", &done.to_string())])
+                        }
                     };
                     ui.label(text);
                 }
@@ -2185,15 +2220,13 @@ impl OscRelayApp {
                     };
                     let mut text = i18n::tf(
                         "conflict.text",
-                        &[
-                            ("port", &conflict.port.to_string()),
-                            ("owner", &owner_text),
-                        ],
+                        &[("port", &conflict.port.to_string()), ("owner", &owner_text)],
                     );
                     let local_ip = self.effective_advertised_ip();
-                    let has_port_destination = self.destinations.iter().any(|d| {
-                        self.destination_points_at_listen_port(&d.config, local_ip)
-                    });
+                    let has_port_destination = self
+                        .destinations
+                        .iter()
+                        .any(|d| self.destination_points_at_listen_port(&d.config, local_ip));
                     if has_port_destination {
                         text.push_str(&i18n::tf(
                             "conflict.note_skipped",
@@ -2550,12 +2583,14 @@ impl eframe::App for OscRelayApp {
             // the tray thread in return: the fix36 design had
             // on_exit wait for a tray confirmation and deadlocked
             // against the tray thread's own wake (see tray.rs).
-            self.tray_channel
-                .exit_latched
-                .store(true, Ordering::SeqCst);
+            self.tray_channel.exit_latched.store(true, Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.tray_channel.show_requested.swap(false, Ordering::SeqCst) {
+        if self
+            .tray_channel
+            .show_requested
+            .swap(false, Ordering::SeqCst)
+        {
             self.window_hidden.store(false, Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             // The tray thread already unhid the window and tried
@@ -2602,34 +2637,61 @@ impl eframe::App for OscRelayApp {
             }
         }
 
-        // With minimize-to-tray on, a window close hides the window
-        // instead of exiting. A close the tray menu asked for (Exit)
-        // has allow_exit latched by the poll above, so it goes
-        // through as a real exit. Without a tray icon there would be
-        // no way back, so the close only hides when the icon exists.
+        // With minimize-to-tray on, a window close hands the runtime
+        // to the lightweight process. If a delayed action is pending
+        // or the child cannot start, the established tray-hide path is
+        // retained. A tray-menu Exit has allow_exit latched above and
+        // remains a real exit; without a live tray there is no handoff.
         if ctx.input(|i| i.viewport().close_requested()) {
             let allow_exit = self.allow_exit.load(Ordering::SeqCst);
             let hide = close_should_hide(self.minimize_to_tray, self.tray_available(), allow_exit);
             if hide {
-                // Record the focus hand-off for the tray thread
-                // (see tray.rs): the foreground goes back to the
-                // window the user was on before this one, but the
-                // activation itself runs there, after the window
-                // has actually hidden. An activation issued here,
-                // before the Visible(false) below drains, is
-                // overwritten when the hide lands and the OS runs
-                // its own foreground re-selection; all this frame
-                // does is snapshot the hook-tracked history as the
-                // pending hand-off and post the tray window a
-                // message.
-                #[cfg(windows)]
-                crate::tray::request_foreground_handoff(&self.tray_channel);
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.window_hidden.store(true, Ordering::SeqCst);
-                if !self.tray_hide_notice_logged {
-                    self.tray_hide_notice_logged = true;
-                    self.logger.push(i18n::t("log.app.tray_hidden"));
+                let mut fallback_to_tray = false;
+                if self.trigger_scheduler.has_pending_actions() {
+                    self.logger
+                        .push(i18n::t("log.app.headless_handoff_deferred"));
+                    fallback_to_tray = true;
+                } else {
+                    self.launcher.poll_exits(&self.logger);
+                    let handoff = RuntimeHandoff {
+                        relay_mode: if self.relay.is_running() {
+                            self.relay.mode()
+                        } else {
+                            None
+                        },
+                        processes: self.launcher.running_processes(),
+                    };
+                    match crate::instance::spawn_after_current_exit(true, &handoff) {
+                        Ok(()) => {
+                            // The new headless process waits for this GUI to
+                            // flush config and release the instance mutex.
+                            // Do not cancel the close request or stop managed
+                            // apps from on_exit.
+                            self.handing_off_to_headless = true;
+                            self.logger
+                                .push(i18n::t("log.app.headless_handoff_started"));
+                        }
+                        Err(error) => {
+                            self.logger.push(i18n::tf(
+                                "log.app.headless_handoff_failed",
+                                &[("error", &error)],
+                            ));
+                            fallback_to_tray = true;
+                        }
+                    }
+                }
+                if fallback_to_tray {
+                    // Preserve delayed automations and keep the existing
+                    // recovery route if the lightweight process failed.
+                    #[cfg(windows)]
+                    crate::tray::request_foreground_handoff(&self.tray_channel);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.window_hidden.store(true, Ordering::SeqCst);
+                    if !self.tray_hide_notice_logged {
+                        self.tray_hide_notice_logged = true;
+                        self.logger.push(i18n::t("log.app.tray_hidden"));
+                    }
                 }
             }
         }
@@ -2642,10 +2704,18 @@ impl eframe::App for OscRelayApp {
         // ports from their arguments start.
         if self.launch_actions_pending {
             self.launch_actions_pending = false;
-            if self.auto_start_relay {
+            if let Some(handoff) = self.runtime_handoff.as_ref() {
+                match handoff.relay_mode {
+                    Some(crate::relay::RelayMode::Fixed) => self.start_relay_on_launch(),
+                    Some(crate::relay::RelayMode::OscQueryFallback) => self.start_fallback_flow(),
+                    None => {}
+                }
+            } else if self.auto_start_relay {
                 self.start_relay_on_launch();
             }
-            self.queue_launch_apps();
+            if self.runtime_handoff.is_none() {
+                self.queue_launch_apps();
+            }
             if self.update_check_due() {
                 self.start_update_check(false, ctx);
             }
@@ -2673,42 +2743,55 @@ impl eframe::App for OscRelayApp {
         let hmd_status = self.watcher.status();
         self.frame_hmd_status = hmd_status;
 
-        self.handle_trigger_transition(
-            TriggerSource::Hmd,
-            self.last_hmd_connected,
-            hmd_status.hmd_connected,
-            i18n::t("ctx.hmd_connect"),
-            i18n::t("ctx.hmd_disconnect"),
-            |c| (c.on_hmd_connect, c.on_hmd_connect_delay_secs),
-            |c| (c.on_hmd_disconnect, c.on_hmd_disconnect_delay_secs),
-        );
-        self.last_hmd_connected = hmd_status.hmd_connected;
+        if self.handoff_trigger_seed_pending
+            && self.watcher.wait_for_initial_poll(Duration::from_millis(0))
+        {
+            self.last_hmd_connected = hmd_status.hmd_connected;
+            self.last_steamvr_running = hmd_status.steamvr_running;
+            self.last_vrchat_running = hmd_status.vrchat_running;
+            self.handoff_trigger_seed_pending = false;
+        }
 
-        self.handle_trigger_transition(
-            TriggerSource::SteamVr,
-            self.last_steamvr_running,
-            hmd_status.steamvr_running,
-            i18n::t("ctx.steamvr_start"),
-            i18n::t("ctx.steamvr_stop"),
-            |c| (c.on_steamvr_start, c.on_steamvr_start_delay_secs),
-            |c| (c.on_steamvr_stop, c.on_steamvr_stop_delay_secs),
-        );
-        self.last_steamvr_running = hmd_status.steamvr_running;
+        if self.handoff_trigger_seed_pending {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            self.handle_trigger_transition(
+                TriggerSource::Hmd,
+                self.last_hmd_connected,
+                hmd_status.hmd_connected,
+                i18n::t("ctx.hmd_connect"),
+                i18n::t("ctx.hmd_disconnect"),
+                |c| (c.on_hmd_connect, c.on_hmd_connect_delay_secs),
+                |c| (c.on_hmd_disconnect, c.on_hmd_disconnect_delay_secs),
+            );
+            self.last_hmd_connected = hmd_status.hmd_connected;
 
-        self.handle_trigger_transition(
-            TriggerSource::VrChat,
-            self.last_vrchat_running,
-            hmd_status.vrchat_running,
-            i18n::t("ctx.vrchat_start"),
-            i18n::t("ctx.vrchat_exit"),
-            |c| (c.on_vrchat_start, c.on_vrchat_start_delay_secs),
-            |c| (c.on_vrchat_stop, c.on_vrchat_stop_delay_secs),
-        );
-        self.last_vrchat_running = hmd_status.vrchat_running;
+            self.handle_trigger_transition(
+                TriggerSource::SteamVr,
+                self.last_steamvr_running,
+                hmd_status.steamvr_running,
+                i18n::t("ctx.steamvr_start"),
+                i18n::t("ctx.steamvr_stop"),
+                |c| (c.on_steamvr_start, c.on_steamvr_start_delay_secs),
+                |c| (c.on_steamvr_stop, c.on_steamvr_stop_delay_secs),
+            );
+            self.last_steamvr_running = hmd_status.steamvr_running;
 
-        self.evaluate_condition_rules(hmd_status);
+            self.handle_trigger_transition(
+                TriggerSource::VrChat,
+                self.last_vrchat_running,
+                hmd_status.vrchat_running,
+                i18n::t("ctx.vrchat_start"),
+                i18n::t("ctx.vrchat_exit"),
+                |c| (c.on_vrchat_start, c.on_vrchat_start_delay_secs),
+                |c| (c.on_vrchat_stop, c.on_vrchat_stop_delay_secs),
+            );
+            self.last_vrchat_running = hmd_status.vrchat_running;
 
-        self.fire_due_triggers(ctx);
+            self.evaluate_condition_rules(hmd_status);
+
+            self.fire_due_triggers(ctx);
+        }
 
         // One hint per relay run when nothing arrives for a while:
         // the usual cause is OSC being off in VRChat, which otherwise
@@ -2716,8 +2799,7 @@ impl eframe::App for OscRelayApp {
         if self.relay.is_running() {
             match self.relay_start_mark {
                 None => {
-                    self.relay_start_mark =
-                        Some((Instant::now(), self.relay.stats().rx()));
+                    self.relay_start_mark = Some((Instant::now(), self.relay.stats().rx()));
                     self.relay_rx_hint_done = false;
                 }
                 Some((started, rx_at_start)) => {
@@ -2737,7 +2819,6 @@ impl eframe::App for OscRelayApp {
         } else {
             self.relay_start_mark = None;
         }
-
 
         // The relay needs no timer: incoming packets and discovery
         // stage changes request repaints themselves, and the conflict
@@ -2811,73 +2892,73 @@ impl eframe::App for OscRelayApp {
                 .id_salt("central_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                self.show_vrchat_panel(
-                    ui,
-                    hmd_status,
-                    &mut config_dirty,
-                    &mut profile_actions,
-                    &mut launch_manual,
-                    &mut stop_vrchat,
-                    &mut launch_default_profile,
-                );
-                ui.horizontal(|ui| {
-                    ui.strong(i18n::t("apps.title"));
-                    if ui.button(i18n::t("apps.add")).clicked() {
-                        self.add_app_from_dialog();
-                    }
-                    if self.deleted_snapshot.is_some() {
-                        if ui
-                            .button(i18n::t("apps.undo_delete"))
-                            .on_hover_text(i18n::t("apps.undo_delete_hover"))
-                            .clicked()
-                        {
-                            undo_delete = true;
-                        }
-                    }
-                    if is_hovering_files {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(90, 170, 255),
-                            i18n::t("apps.drop_hint"),
-                        );
-                    } else {
-                        ui.label(egui::RichText::new(i18n::t("apps.drop_hint")).weak());
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(i18n::t("common.folder"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_folder_text)
-                            .desired_width(120.0)
-                            .hint_text(i18n::t("apps.folder_name_hint")),
+                    self.show_vrchat_panel(
+                        ui,
+                        hmd_status,
+                        &mut config_dirty,
+                        &mut profile_actions,
+                        &mut launch_manual,
+                        &mut stop_vrchat,
+                        &mut launch_default_profile,
                     );
-                    if ui.button(i18n::t("apps.create_folder")).clicked() {
-                        let name = self.new_folder_text.trim().to_string();
-                        if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
-                            self.new_folder_text.clear();
-                            config_dirty = true;
-                        } else {
-                            self.logger.push(i18n::t("log.app.folder_not_added"));
+                    ui.horizontal(|ui| {
+                        ui.strong(i18n::t("apps.title"));
+                        if ui.button(i18n::t("apps.add")).clicked() {
+                            self.add_app_from_dialog();
                         }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button(i18n::t("apps.start_selected")).clicked() {
-                        start_selected = true;
-                    }
-                    if ui.button(i18n::t("apps.stop_selected")).clicked() {
-                        stop_selected = true;
-                    }
+                        if self.deleted_snapshot.is_some() {
+                            if ui
+                                .button(i18n::t("apps.undo_delete"))
+                                .on_hover_text(i18n::t("apps.undo_delete_hover"))
+                                .clicked()
+                            {
+                                undo_delete = true;
+                            }
+                        }
+                        if is_hovering_files {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(90, 170, 255),
+                                i18n::t("apps.drop_hint"),
+                            );
+                        } else {
+                            ui.label(egui::RichText::new(i18n::t("apps.drop_hint")).weak());
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::t("common.folder"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_folder_text)
+                                .desired_width(120.0)
+                                .hint_text(i18n::t("apps.folder_name_hint")),
+                        );
+                        if ui.button(i18n::t("apps.create_folder")).clicked() {
+                            let name = self.new_folder_text.trim().to_string();
+                            if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
+                                self.new_folder_text.clear();
+                                config_dirty = true;
+                            } else {
+                                self.logger.push(i18n::t("log.app.folder_not_added"));
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n::t("apps.start_selected")).clicked() {
+                            start_selected = true;
+                        }
+                        if ui.button(i18n::t("apps.stop_selected")).clicked() {
+                            stop_selected = true;
+                        }
+                        ui.separator();
+                        if ui.button(i18n::t("apps.select_all")).clicked() {
+                            select_all = true;
+                        }
+                        if ui.button(i18n::t("apps.clear_selection")).clicked() {
+                            clear_selection = true;
+                        }
+                    });
                     ui.separator();
-                    if ui.button(i18n::t("apps.select_all")).clicked() {
-                        select_all = true;
-                    }
-                    if ui.button(i18n::t("apps.clear_selection")).clicked() {
-                        clear_selection = true;
-                    }
-                });
-                ui.separator();
 
-                ui.push_id("dest_scroll", |ui| {
+                    ui.push_id("dest_scroll", |ui| {
                         if self.destinations.is_empty() {
                             ui.add_space(12.0);
                             ui.label(egui::RichText::new(i18n::t("apps.empty")).weak());
@@ -2909,7 +2990,9 @@ impl eframe::App for OscRelayApp {
                                 .destinations
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, d)| effective_folder(&self.folders, &d.config).is_none())
+                                .filter(|(_, d)| {
+                                    effective_folder(&self.folders, &d.config).is_none()
+                                })
                                 .map(|(i, _)| i)
                                 .collect();
                             if !ungrouped.is_empty() {
@@ -2938,22 +3021,22 @@ impl eframe::App for OscRelayApp {
                                                         folder_actions.push(
                                                             PendingFolderAction::Rename {
                                                                 old: name.clone(),
-                                                                new: self
-                                                                    .rename_buffer
-                                                                    .clone(),
+                                                                new: self.rename_buffer.clone(),
                                                             },
                                                         );
                                                     }
-                                                    if ui.button(i18n::t("common.cancel")).clicked() {
+                                                    if ui.button(i18n::t("common.cancel")).clicked()
+                                                    {
                                                         cancel_rename = true;
                                                     }
                                                 } else {
-                                                    if ui.button(i18n::t("folder.rename")).clicked() {
-                                                        self.renaming_folder =
-                                                            Some(name.clone());
+                                                    if ui.button(i18n::t("folder.rename")).clicked()
+                                                    {
+                                                        self.renaming_folder = Some(name.clone());
                                                         self.rename_buffer = name.clone();
                                                     }
-                                                    if ui.button(i18n::t("folder.delete")).clicked() {
+                                                    if ui.button(i18n::t("folder.delete")).clicked()
+                                                    {
                                                         folder_actions.push(
                                                             PendingFolderAction::Delete(
                                                                 name.clone(),
@@ -2961,14 +3044,20 @@ impl eframe::App for OscRelayApp {
                                                         );
                                                     }
                                                     ui.separator();
-                                                    if ui.button(i18n::t("folder.start_all")).clicked() {
+                                                    if ui
+                                                        .button(i18n::t("folder.start_all"))
+                                                        .clicked()
+                                                    {
                                                         folder_actions.push(
                                                             PendingFolderAction::StartAll(
                                                                 name.clone(),
                                                             ),
                                                         );
                                                     }
-                                                    if ui.button(i18n::t("folder.stop_all")).clicked() {
+                                                    if ui
+                                                        .button(i18n::t("folder.stop_all"))
+                                                        .clicked()
+                                                    {
                                                         folder_actions.push(
                                                             PendingFolderAction::StopAll(
                                                                 name.clone(),
@@ -2995,9 +3084,7 @@ impl eframe::App for OscRelayApp {
                                     if let Some(body) = &section.body_response {
                                         rect = rect.union(body.rect);
                                     }
-                                    if let Some(dragged_id) =
-                                        section_drop(ui, rect, pointer_pos)
-                                    {
+                                    if let Some(dragged_id) = section_drop(ui, rect, pointer_pos) {
                                         pending_drop = Some((dragged_id, Some(name.clone())));
                                     }
                                 }
@@ -3018,22 +3105,22 @@ impl eframe::App for OscRelayApp {
                                     } else {
                                         let section =
                                             egui::CollapsingHeader::new(i18n::t("apps.ungrouped"))
-                                            .id_salt("ungrouped_section")
-                                            .default_open(true)
-                                            .show(ui, |ui| {
-                                                self.show_destination_entries(
-                                                    ui,
-                                                    idxs,
-                                                    &mut config_dirty,
-                                                    &mut start_idx,
-                                                    &mut stop_idx,
-                                                    &mut remove_idx,
-                                                    &mut move_up_idx,
-                                                    &mut move_down_idx,
-                                                    &mut test_idx,
-                                                    &mut row_rects,
-                                                );
-                                            });
+                                                .id_salt("ungrouped_section")
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    self.show_destination_entries(
+                                                        ui,
+                                                        idxs,
+                                                        &mut config_dirty,
+                                                        &mut start_idx,
+                                                        &mut stop_idx,
+                                                        &mut remove_idx,
+                                                        &mut move_up_idx,
+                                                        &mut move_down_idx,
+                                                        &mut test_idx,
+                                                        &mut row_rects,
+                                                    );
+                                                });
                                         let mut rect = section.header_response.rect;
                                         if let Some(body) = &section.body_response {
                                             rect = rect.union(body.rect);
@@ -3089,11 +3176,8 @@ impl eframe::App for OscRelayApp {
                                     let stored = ctx.data_mut(|d| {
                                         d.get_temp::<(u64, egui::Vec2, f32)>(tile_anchor_id)
                                     });
-                                    let (grab_offset, tile_width) = match (stored, source_rect)
-                                    {
-                                        (Some((id, offset, width)), rect)
-                                            if id == dragged_id =>
-                                        {
+                                    let (grab_offset, tile_width) = match (stored, source_rect) {
+                                        (Some((id, offset, width)), rect) if id == dragged_id => {
                                             (offset, rect.map_or(width, |r| r.width()))
                                         }
                                         (_, Some(rect)) => {
@@ -3124,11 +3208,10 @@ impl eframe::App for OscRelayApp {
                                     // matching the row's own box.
                                     let margin = 6.0;
                                     let text_width = (tile_width - 2.0 * margin).max(0.0);
-                                    let tile_painter =
-                                        ctx.layer_painter(egui::LayerId::new(
-                                            egui::Order::Foreground,
-                                            egui::Id::new("drag_tile"),
-                                        ));
+                                    let tile_painter = ctx.layer_painter(egui::LayerId::new(
+                                        egui::Order::Foreground,
+                                        egui::Id::new("drag_tile"),
+                                    ));
                                     let name_galley = tile_painter.layout(
                                         entry.config.name.clone(),
                                         font.clone(),
@@ -3142,17 +3225,13 @@ impl eframe::App for OscRelayApp {
                                         text_width,
                                     );
                                     let name_height = name_galley.size().y;
-                                    let tile_height = margin
-                                        + name_height
-                                        + 2.0
-                                        + path_galley.size().y
-                                        + margin;
+                                    let tile_height =
+                                        margin + name_height + 2.0 + path_galley.size().y + margin;
                                     let tile = egui::Rect::from_min_size(
                                         pos - grab_offset,
                                         egui::vec2(tile_width, tile_height),
                                     );
-                                    let group_stroke =
-                                        visuals.widgets.noninteractive.bg_stroke;
+                                    let group_stroke = visuals.widgets.noninteractive.bg_stroke;
                                     tile_painter.rect(
                                         tile,
                                         visuals.widgets.noninteractive.corner_radius,
@@ -3183,7 +3262,8 @@ impl eframe::App for OscRelayApp {
                                 if let Some((target_id, rect)) = row_target {
                                     if target_id != dragged_id {
                                         let before = pos.y < rect.center().y;
-                                        let line_y = if before { rect.top() } else { rect.bottom() };
+                                        let line_y =
+                                            if before { rect.top() } else { rect.bottom() };
                                         painter.hline(
                                             rect.x_range(),
                                             line_y,
@@ -3193,18 +3273,16 @@ impl eframe::App for OscRelayApp {
                                             ),
                                         );
                                         if ctx.input(|i| i.pointer.any_released()) {
-                                            pending_reorder =
-                                                Some((dragged_id, target_id, before));
+                                            pending_reorder = Some((dragged_id, target_id, before));
                                             pending_drop = None;
                                         }
                                     }
                                 }
                             }
                         }
+                    });
                 });
-            });
         });
-
 
         for action in profile_actions {
             self.apply_profile_action(action);
@@ -3259,8 +3337,7 @@ impl eframe::App for OscRelayApp {
             // would linger until the next save pruned them, and a
             // new app handed the freed id in between would silently
             // join the replaced app's presets.
-            if let Some((replaced, _)) =
-                self.deleted_snapshot.replace((entry.config.clone(), idx))
+            if let Some((replaced, _)) = self.deleted_snapshot.replace((entry.config.clone(), idx))
             {
                 prune_profile_app_id(&mut self.vrchat_profiles, &replaced.id);
             }
@@ -3272,10 +3349,8 @@ impl eframe::App for OscRelayApp {
                 let id = self.alloc_id();
                 let name = cfg.name.clone();
                 restore_deleted(&mut self.destinations, cfg, index, id);
-                self.logger.push(i18n::tf(
-                    "log.app.restored",
-                    &[("name", &name)],
-                ));
+                self.logger
+                    .push(i18n::tf("log.app.restored", &[("name", &name)]));
                 config_dirty = true;
             }
         }
@@ -3438,7 +3513,7 @@ impl eframe::App for OscRelayApp {
         // Stop the relay explicitly so the OSCQuery goodbye goes out
         // here, not only when the controller drops after on_exit.
         self.relay.stop();
-        if self.stop_apps_on_exit {
+        if self.stop_apps_on_exit && !self.handing_off_to_headless {
             self.launcher.stop_all(&self.logger);
         }
         // No exit hand-off is waited for here: a tray Exit out
@@ -3543,10 +3618,7 @@ fn show_vrchat_args_editor(
             }
             ui.label(i18n::t("args.osc_send_label"));
             if ui
-                .add(
-                    egui::TextEdit::singleline(&mut editor.args.osc_out_ip)
-                        .desired_width(104.0),
-                )
+                .add(egui::TextEdit::singleline(&mut editor.args.osc_out_ip).desired_width(104.0))
                 .changed()
             {
                 changed = true;
@@ -3570,7 +3642,11 @@ fn show_vrchat_args_editor(
 
     ui.horizontal(|ui| {
         ui.label(i18n::t("args.priority"));
-        if priority_combo(ui, &format!("{id_prefix}_process_priority"), &mut editor.args.process_priority) {
+        if priority_combo(
+            ui,
+            &format!("{id_prefix}_process_priority"),
+            &mut editor.args.process_priority,
+        ) {
             changed = true;
         }
         ui.separator();
@@ -3600,7 +3676,10 @@ fn show_vrchat_args_editor(
             changed = true;
         }
         if ui
-            .checkbox(&mut editor.args.udon_debug_logging, i18n::t("args.udon_log"))
+            .checkbox(
+                &mut editor.args.udon_debug_logging,
+                i18n::t("args.udon_log"),
+            )
             .on_hover_text(i18n::t("args.udon_log_hover"))
             .changed()
         {
@@ -3628,7 +3707,10 @@ fn show_vrchat_args_editor(
             changed = true;
         }
         if ui
-            .checkbox(&mut editor.args.watch_avatars, i18n::t("args.watch_avatars"))
+            .checkbox(
+                &mut editor.args.watch_avatars,
+                i18n::t("args.watch_avatars"),
+            )
             .on_hover_text(i18n::t("args.watch_avatars_hover"))
             .changed()
         {
@@ -3662,7 +3744,11 @@ fn show_vrchat_args_editor(
             changed = true;
         }
         ui.label(i18n::t("args.fullscreen_label"));
-        if fullscreen_combo(ui, &format!("{id_prefix}_fullscreen"), &mut editor.args.fullscreen) {
+        if fullscreen_combo(
+            ui,
+            &format!("{id_prefix}_fullscreen"),
+            &mut editor.args.fullscreen,
+        ) {
             changed = true;
         }
     });
@@ -3697,10 +3783,7 @@ fn show_vrchat_args_editor(
     if !invalid.is_empty() {
         ui.colored_label(
             invalid_color,
-            i18n::tf(
-                "args.invalid_numbers",
-                &[("fields", &invalid.join(", "))],
-            ),
+            i18n::tf("args.invalid_numbers", &[("fields", &invalid.join(", "))]),
         );
     }
 
@@ -3945,8 +4028,7 @@ fn show_destination(
                 ui.add_enabled_ui(use_osc, |ui| {
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut entry.config.host)
-                                .desired_width(110.0),
+                            egui::TextEdit::singleline(&mut entry.config.host).desired_width(110.0),
                         )
                         .changed()
                     {
@@ -4125,13 +4207,13 @@ fn show_destination(
                             (entry.id, "hmd_connect"),
                             &mut entry.automation_draft.on_hmd_connect,
                             &mut entry.automation_draft.on_hmd_connect_delay_secs,
-                            );
+                        );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "hmd_disconnect"),
                             &mut entry.automation_draft.on_hmd_disconnect,
                             &mut entry.automation_draft.on_hmd_disconnect_delay_secs,
-                            );
+                        );
                         ui.end_row();
 
                         ui.label("SteamVR");
@@ -4140,13 +4222,13 @@ fn show_destination(
                             (entry.id, "steamvr_start"),
                             &mut entry.automation_draft.on_steamvr_start,
                             &mut entry.automation_draft.on_steamvr_start_delay_secs,
-                            );
+                        );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "steamvr_stop"),
                             &mut entry.automation_draft.on_steamvr_stop,
                             &mut entry.automation_draft.on_steamvr_stop_delay_secs,
-                            );
+                        );
                         ui.end_row();
 
                         ui.label("VRChat");
@@ -4155,13 +4237,13 @@ fn show_destination(
                             (entry.id, "vrchat_start"),
                             &mut entry.automation_draft.on_vrchat_start,
                             &mut entry.automation_draft.on_vrchat_start_delay_secs,
-                            );
+                        );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "vrchat_stop"),
                             &mut entry.automation_draft.on_vrchat_stop,
                             &mut entry.automation_draft.on_vrchat_stop_delay_secs,
-                            );
+                        );
                         ui.end_row();
                     });
                 ui.add_space(4.0);
@@ -4204,24 +4286,18 @@ fn show_destination(
                                     i18n::t("common.running"),
                                     i18n::t("common.stopped"),
                                 );
-                                egui::ComboBox::from_id_salt((
-                                    entry.id,
-                                    "cond_action",
-                                    rule_id,
-                                ))
-                                .selected_text(rule.action.label())
-                                .width(72.0)
-                                .show_ui(ui, |ui| {
-                                    for option in
-                                        [TriggerAction::Start, TriggerAction::Stop]
-                                    {
-                                        ui.selectable_value(
-                                            &mut rule.action,
-                                            option,
-                                            option.label(),
-                                        );
-                                    }
-                                });
+                                egui::ComboBox::from_id_salt((entry.id, "cond_action", rule_id))
+                                    .selected_text(rule.action.label())
+                                    .width(72.0)
+                                    .show_ui(ui, |ui| {
+                                        for option in [TriggerAction::Start, TriggerAction::Stop] {
+                                            ui.selectable_value(
+                                                &mut rule.action,
+                                                option,
+                                                option.label(),
+                                            );
+                                        }
+                                    });
                                 ui.add(
                                     egui::DragValue::new(&mut rule.delay_secs)
                                         .range(0..=3600)
@@ -4256,10 +4332,7 @@ fn show_destination(
                         apply_draft = true;
                     }
                     if ui
-                        .add_enabled(
-                            automation_dirty,
-                            egui::Button::new(i18n::t("row.discard")),
-                        )
+                        .add_enabled(automation_dirty, egui::Button::new(i18n::t("row.discard")))
                         .on_hover_text(i18n::t("row.discard_hover"))
                         .clicked()
                     {
@@ -4280,12 +4353,13 @@ fn show_destination(
 
         ui.horizontal(|ui| {
             ui.label(i18n::t("common.folder"));
-            let mut selected =
-                if !entry.config.folder.is_empty() && folders.iter().any(|f| f == &entry.config.folder) {
-                    entry.config.folder.clone()
-                } else {
-                    String::new()
-                };
+            let mut selected = if !entry.config.folder.is_empty()
+                && folders.iter().any(|f| f == &entry.config.folder)
+            {
+                entry.config.folder.clone()
+            } else {
+                String::new()
+            };
             let selected_text = if selected.is_empty() {
                 i18n::t("apps.ungrouped").to_string()
             } else {
@@ -4297,11 +4371,7 @@ fn show_destination(
                 .width(140.0)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_value(
-                            &mut selected,
-                            String::new(),
-                            i18n::t("apps.ungrouped"),
-                        )
+                        .selectable_value(&mut selected, String::new(), i18n::t("apps.ungrouped"))
                         .changed()
                     {
                         picked = true;
@@ -4377,11 +4447,7 @@ fn trigger_combo_cell(
         if *action != TriggerAction::None {
             ui.label(i18n::t("row.delay"));
             let resp = ui
-                .add(
-                    egui::DragValue::new(delay_secs)
-                        .range(0..=3600)
-                        .speed(1.0),
-                )
+                .add(egui::DragValue::new(delay_secs).range(0..=3600).speed(1.0))
                 .on_hover_text(i18n::t("row.delay_hover"));
             if resp.changed() {
                 changed = true;

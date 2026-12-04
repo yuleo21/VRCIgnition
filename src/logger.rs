@@ -1,4 +1,7 @@
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 #[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,10 +15,22 @@ pub struct Logger {
     inner: Arc<Mutex<LoggerInner>>,
 }
 
-#[derive(Default)]
 struct LoggerInner {
     lines: VecDeque<String>,
     ctx: Option<egui::Context>,
+    file: Option<File>,
+    buffer_lines: bool,
+}
+
+impl Default for LoggerInner {
+    fn default() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            ctx: None,
+            file: None,
+            buffer_lines: true,
+        }
+    }
 }
 
 impl Logger {
@@ -29,18 +44,51 @@ impl Logger {
         }
     }
 
+    /// Stops retaining log lines in memory and releases any already buffered lines.
+    /// File logging remains enabled when configured.
+    pub fn disable_in_memory_buffering(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.buffer_lines = false;
+            guard.lines.clear();
+        }
+    }
+
+    /// Appends every subsequent log line to `path`. Used by headless
+    /// mode, where there is no log panel to display the in-memory lines.
+    pub fn set_log_file(&self, path: &Path) -> io::Result<()> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("logger lock poisoned"))?;
+        guard.file = Some(file);
+        Ok(())
+    }
+
     pub fn push(&self, message: impl AsRef<str>) {
         let line = format!("[{}] {}", current_timestamp(), message.as_ref());
-        let ctx = {
+        let (ctx, file_error) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
-            if guard.lines.len() >= MAX_LOG_LINES {
-                guard.lines.pop_front();
+            if guard.buffer_lines {
+                if guard.lines.len() >= MAX_LOG_LINES {
+                    guard.lines.pop_front();
+                }
+                guard.lines.push_back(line.clone());
             }
-            guard.lines.push_back(line);
-            guard.ctx.clone()
+            let file_error = guard
+                .file
+                .as_mut()
+                .and_then(|file| writeln!(file, "{line}").err());
+            if file_error.is_some() {
+                guard.file = None;
+            }
+            (guard.ctx.clone(), file_error)
         };
+        if let Some(err) = file_error {
+            let _ = writeln!(io::stderr().lock(), "headless log write failed: {err}");
+        }
         if let Some(ctx) = ctx {
             ctx.request_repaint();
         }
@@ -60,7 +108,10 @@ impl Logger {
     }
 
     pub fn line_count(&self) -> usize {
-        self.inner.lock().map(|guard| guard.lines.len()).unwrap_or(0)
+        self.inner
+            .lock()
+            .map(|guard| guard.lines.len())
+            .unwrap_or(0)
     }
 
     /// Copies only the lines in `range` (clamped to what exists), so
@@ -105,10 +156,7 @@ fn current_timestamp() -> String {
         wMilliseconds: 0,
     };
     unsafe { GetLocalTime(&mut time) };
-    format!(
-        "{:02}:{:02}:{:02}",
-        time.wHour, time.wMinute, time.wSecond
-    )
+    format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
 }
 
 #[cfg(not(windows))]
@@ -124,4 +172,56 @@ fn current_timestamp() -> String {
     let minutes = (day_secs % 3_600) / 60;
     let seconds = day_secs % 60;
     format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_log_appends_lines_written_after_setup() {
+        let path = std::env::temp_dir().join(format!(
+            "vrc_ignition_logger_test_{}.log",
+            std::process::id()
+        ));
+        let logger = Logger::new();
+        logger.set_log_file(&path).expect("open log file");
+        logger.push("first line");
+        logger.push("second line");
+        drop(logger);
+
+        let contents = std::fs::read_to_string(&path).expect("read log file");
+        assert!(contents.contains("first line"));
+        assert!(contents.contains("second line"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn disabling_buffering_keeps_file_logging_but_does_not_retain_lines() {
+        let path = std::env::temp_dir().join(format!(
+            "vrc_ignition_logger_headless_test_{}.log",
+            std::process::id()
+        ));
+        let logger = Logger::new();
+        logger.disable_in_memory_buffering();
+        logger.set_log_file(&path).expect("open log file");
+        logger.push("headless line");
+
+        assert_eq!(logger.line_count(), 0);
+        assert!(logger.snapshot().is_empty());
+        drop(logger);
+
+        let contents = std::fs::read_to_string(&path).expect("read log file");
+        assert!(contents.contains("headless line"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn default_logger_still_buffers_lines_for_the_gui() {
+        let logger = Logger::new();
+        logger.push("gui line");
+
+        assert_eq!(logger.line_count(), 1);
+        assert!(logger.snapshot()[0].contains("gui line"));
+    }
 }

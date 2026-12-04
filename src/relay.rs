@@ -11,9 +11,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::i18n;
 use crate::logger::Logger;
-use crate::oscquery::{
-    DiscoveryStage, DiscoveryState, OscQueryService, SharedDiscoveryState,
-};
+use crate::oscquery::{DiscoveryStage, DiscoveryState, OscQueryService, SharedDiscoveryState};
 use crate::portowner::{udp_port_owner, PortOwner};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +129,7 @@ impl RelayController {
         }
         // Literal addresses are already resolved; send what we have
         // now so the relay never waits on name resolution.
-        let _ = self.targets_tx.send(targets.clone());
+        self.targets_tx.send_replace(targets.clone());
         if !targets
             .iter()
             .any(|t| t.resolved_ip.is_none() && !t.host.is_empty())
@@ -156,7 +154,7 @@ impl RelayController {
                     for error in errors {
                         logger.push(error);
                     }
-                    let _ = tx.send(resolved);
+                    tx.send_replace(resolved);
                 }
             });
         if let Err(err) = spawned {
@@ -336,18 +334,31 @@ impl RelayController {
         oscquery: Option<OscQueryService>,
         blocked: Option<(u16, std::net::Ipv4Addr)>,
     ) -> Result<(), String> {
-        let send_v4 = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(
-            |err| {
+        let send_v4 =
+            std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(|err| {
                 let msg = i18n::tf(
                     "log.relay.send_socket_failed",
                     &[("error", &err.to_string())],
                 );
                 self.logger.push(&msg);
                 msg
-            },
-        )?;
+            })?;
 
         let send_v6 = std::net::UdpSocket::bind("[::]:0").ok();
+
+        // Tokio's from_std sockets must be non-blocking. Otherwise the
+        // first receive can block the runtime thread in the kernel after
+        // a packet arrives, preventing both later packets and stop signals.
+        for socket in std::iter::once(&recv_socket)
+            .chain(std::iter::once(&send_v4))
+            .chain(send_v6.iter())
+        {
+            if let Err(err) = socket.set_nonblocking(true) {
+                let msg = i18n::tf("log.relay.sockets_failed", &[("error", &err.to_string())]);
+                self.logger.push(&msg);
+                return Err(msg);
+            }
+        }
 
         let (stop_tx, stop_rx) = oneshot::channel();
         let targets_rx = self.targets_tx.subscribe();
@@ -378,9 +389,8 @@ impl RelayController {
                     }
                 };
                 runtime.block_on(async move {
-                    let converted = UdpSocket::from_std(recv_socket).and_then(|recv| {
-                        UdpSocket::from_std(send_v4).map(|send| (recv, send))
-                    });
+                    let converted = UdpSocket::from_std(recv_socket)
+                        .and_then(|recv| UdpSocket::from_std(send_v4).map(|send| (recv, send)));
                     match converted {
                         Ok((recv_socket, send_v4)) => {
                             let send_v6 =
@@ -507,6 +517,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn targets_updated_before_relay_starts_are_available_to_later_subscribers() {
+        let controller = RelayController::new(Logger::new(), None);
+        let targets = vec![RelayTarget::new(
+            "sink".to_string(),
+            "127.0.0.1".to_string(),
+            9002,
+            true,
+        )];
+
+        controller.update_targets(targets.clone());
+
+        assert_eq!(controller.targets_tx.borrow().clone(), targets);
+        let receiver = controller.targets_tx.subscribe();
+        assert_eq!(receiver.borrow().clone(), targets);
+    }
+
+    #[test]
+    fn relay_forwards_repeated_packets_and_stops_cleanly_after_receiving() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP sink");
+        sink.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set sink timeout");
+        let sink_port = sink.local_addr().expect("read sink address").port();
+
+        let port_probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe relay port");
+        let listen_port = port_probe.local_addr().expect("read probe address").port();
+        drop(port_probe);
+
+        let mut relay = RelayController::new(Logger::new(), None);
+        relay.update_targets(vec![RelayTarget::new(
+            "sink".to_string(),
+            "127.0.0.1".to_string(),
+            sink_port,
+            true,
+        )]);
+        assert!(matches!(relay.start(listen_port), StartOutcome::Started));
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind packet sender");
+        let destination = SocketAddr::from(([127, 0, 0, 1], listen_port));
+        let payloads: [&[u8]; 3] = [b"first packet", b"second packet", b"third packet"];
+        for payload in payloads {
+            sender.send_to(payload, destination).expect("send to relay");
+            let mut received = [0_u8; 64];
+            let (len, _) = sink
+                .recv_from(&mut received)
+                .expect("receive forwarded packet");
+            assert_eq!(&received[..len], payload);
+        }
+
+        relay.stop();
+        assert!(
+            std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], listen_port))).is_ok(),
+            "relay must release its UDP port after stopping"
+        );
+    }
+
+    #[test]
     fn resolve_fills_localhost_and_keeps_literals() {
         let mut targets = vec![
             RelayTarget::new("host".to_string(), "localhost".to_string(), 9000, true),
@@ -543,10 +609,7 @@ mod tests {
     fn osc_message_pads_address_and_type_tags() {
         // "/ping" is 5 bytes: +NUL, padded to 8. Type tags "," + NUL,
         // padded to 4.
-        assert_eq!(
-            osc_message_no_args("/ping"),
-            b"/ping\0\0\0,\0\0\0".to_vec()
-        );
+        assert_eq!(osc_message_no_args("/ping"), b"/ping\0\0\0,\0\0\0".to_vec());
         // "/a" is 2 bytes: +NUL, padded to 4.
         assert_eq!(osc_message_no_args("/a"), b"/a\0\0,\0\0\0".to_vec());
         // An address already a multiple of 4 still gets its NUL and a
@@ -656,13 +719,15 @@ pub fn osc_message_no_args(address: &str) -> Vec<u8> {
 /// says the packet was sent, never that it arrived.
 pub fn send_test_packet(name: &str, host: &str, port: u16, logger: &Logger) {
     if host.trim().is_empty() || port == 0 {
-        logger.push(i18n::tf(
-            "log.relay.test_not_sent",
-            &[("name", name)],
-        ));
+        logger.push(i18n::tf("log.relay.test_not_sent", &[("name", name)]));
         return;
     }
-    let mut targets = [RelayTarget::new(name.to_string(), host.to_string(), port, true)];
+    let mut targets = [RelayTarget::new(
+        name.to_string(),
+        host.to_string(),
+        port,
+        true,
+    )];
     // A resolve failure is reported here directly: this is a one-shot
     // user action, so the concrete error is the result.
     for error in resolve_target_ips(&mut targets) {
@@ -705,9 +770,7 @@ fn is_local_host(host: &str, local_ip: std::net::Ipv4Addr) -> bool {
         return true;
     }
     match trimmed.parse::<IpAddr>() {
-        Ok(ip) => {
-            ip.is_loopback() || ip.is_unspecified() || ip == IpAddr::V4(local_ip)
-        }
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified() || ip == IpAddr::V4(local_ip),
         Err(_) => false,
     }
 }

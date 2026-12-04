@@ -206,6 +206,9 @@ pub const KEYS: &[&str] = &[
     "log.app.fallback_skip",
     "log.app.folder_not_added",
     "log.app.folder_rename_rejected",
+    "log.app.headless_handoff_deferred",
+    "log.app.headless_handoff_failed",
+    "log.app.headless_handoff_started",
     "log.app.invalid_override",
     "log.app.login_failed",
     "log.app.login_registered",
@@ -247,11 +250,18 @@ pub const KEYS: &[&str] = &[
     "log.copy",
     "log.copy_hover",
     "log.font.candidate_skipped",
+    "log.font.loaded",
+    "log.headless.gui_handoff_failed",
+    "log.headless.gui_handoff_waiting",
+    "log.headless.no_console",
+    "log.headless.started",
+    "log.headless.stopped",
     "log.launcher.already_exited",
     "log.launcher.already_running",
     "log.launcher.empty_path",
     "log.launcher.exited",
     "log.launcher.exit_status",
+    "log.launcher.handoff_adopt_failed",
     "log.launcher.shell_failed",
     "log.launcher.shell_no_handle",
     "log.launcher.shell_no_pid",
@@ -723,7 +733,10 @@ mod tests {
                 }
             }
         }
-        assert!(!files.is_empty(), "scan found no sources; the scan is broken");
+        assert!(
+            !files.is_empty(),
+            "scan found no sources; the scan is broken"
+        );
 
         let mut used: Vec<String> = Vec::new();
         let mut tf_sites: Vec<(String, BTreeSet<String>, std::path::PathBuf)> = Vec::new();
@@ -759,14 +772,16 @@ mod tests {
             }
         }
         assert!(!used.is_empty(), "scan found no keys; the scan is broken");
-        assert!(!tf_sites.is_empty(), "scan found no tf calls; the scan is broken");
+        assert!(
+            !tf_sites.is_empty(),
+            "scan found no tf calls; the scan is broken"
+        );
         let ja_json = LOCALES
             .iter()
             .find(|locale| locale.code == "ja")
             .expect("the Japanese locale ships")
             .json;
-        let map: HashMap<String, String> =
-            serde_json::from_str(ja_json).expect("locale parses");
+        let map: HashMap<String, String> = serde_json::from_str(ja_json).expect("locale parses");
         for key in &used {
             assert!(
                 map.contains_key(key.as_str()),
@@ -776,7 +791,8 @@ mod tests {
         for (key, names, path) in &tf_sites {
             let expected = json_placeholders(&map[key.as_str()]);
             assert_eq!(
-                *names, expected,
+                *names,
+                expected,
                 "tf placeholders for {key} in {} differ from ja.json",
                 path.display()
             );

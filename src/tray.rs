@@ -6,16 +6,16 @@
 //! the foreground window, which the tray menu needs for reliable
 //! dismissal.
 //!
-//! Delivery: Show and Exit are NOT sent to the app as egui viewport
-//! commands. A command queued into the context from this thread is
-//! only drained when a frame runs, and a window hidden into the
-//! tray runs no frames, so a queued command can sit undrained
-//! forever. This thread therefore only sets flags in the shared
-//! TrayChannel and wakes the window with plain Win32 (ShowWindow
-//! for Show; a posted WM_CLOSE plus a show for Exit — see
-//! exit_from_hidden for the hidden case). The app polls the flags
-//! at the top of update() and acts on them itself, in a running
-//! frame.
+//! Delivery: GUI Show and Exit are NOT sent to the app as egui
+//! viewport commands. A command queued into the context from this
+//! thread is only drained when a frame runs, and a window hidden into
+//! the tray runs no frames, so a queued command can sit undrained
+//! forever. In GUI mode this thread sets flags in the shared
+//! TrayChannel and wakes the window with plain Win32 (ShowWindow for
+//! Show; a posted WM_CLOSE plus a show for Exit — see exit_from_hidden
+//! for the hidden case); the app polls and acts on them in a frame.
+//! Headless mode has no app window or egui context: Show signals the
+//! existing open-GUI event, and Exit sets the service's stop flag.
 //!
 //! Showing also foregrounds the window, and that cannot wait for a
 //! frame either: a background process holds no foreground right of
@@ -227,6 +227,13 @@ impl TrayIcon {
     pub fn spawn(
         _ctx: eframe::egui::Context,
         _channel: Arc<TrayChannel>,
+        _logger: crate::logger::Logger,
+    ) -> Option<Self> {
+        None
+    }
+
+    pub fn spawn_headless(
+        _stop_requested: Arc<std::sync::atomic::AtomicBool>,
         _logger: crate::logger::Logger,
     ) -> Option<Self> {
         None
@@ -776,11 +783,7 @@ pub(crate) fn request_foreground_handoff(channel: &TrayChannel) {
         return;
     }
 
-    let pinned = channel
-        .pinned_target
-        .lock()
-        .map(|pin| *pin)
-        .unwrap_or(None);
+    let pinned = channel.pinned_target.lock().map(|pin| *pin).unwrap_or(None);
     let history = channel
         .foreground_history
         .lock()
@@ -811,7 +814,10 @@ struct TrayShared {
     // is set). It is the app's real context, but a repaint request
     // alone cannot make a hidden window run a frame, so the Win32
     // wake in wake_main_window is the one the delivery relies on.
-    ctx: eframe::egui::Context,
+    // Headless mode has no GUI context; it uses the tray solely to
+    // request the existing process handoff and stop the service.
+    ctx: Option<eframe::egui::Context>,
+    headless_stop_requested: Option<Arc<std::sync::atomic::AtomicBool>>,
     channel: Arc<TrayChannel>,
     // Tray failures (a failed registration, a failed hook
     // install) are pushed here.
@@ -821,6 +827,15 @@ struct TrayShared {
     // window proc, which runs the reactions and the deadline —
     // reach it through here, and both run on the tray thread.
     guard: std::sync::Mutex<GuardShared>,
+}
+
+#[cfg(windows)]
+impl TrayShared {
+    fn request_repaint(&self) {
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// The tray thread's post-hand-off guard state: the active
@@ -856,6 +871,30 @@ impl TrayIcon {
         channel: Arc<TrayChannel>,
         logger: crate::logger::Logger,
     ) -> Option<Self> {
+        Self::spawn_inner(Some(ctx), None, channel, logger)
+    }
+
+    /// Starts the native icon without an eframe context. Show asks the
+    /// Headless service to hand runtime state to a GUI process; Exit
+    /// stops the service through its normal exit path.
+    pub fn spawn_headless(
+        stop_requested: Arc<std::sync::atomic::AtomicBool>,
+        logger: crate::logger::Logger,
+    ) -> Option<Self> {
+        Self::spawn_inner(
+            None,
+            Some(stop_requested),
+            Arc::new(TrayChannel::new()),
+            logger,
+        )
+    }
+
+    fn spawn_inner(
+        ctx: Option<eframe::egui::Context>,
+        headless_stop_requested: Option<Arc<std::sync::atomic::AtomicBool>>,
+        channel: Arc<TrayChannel>,
+        logger: crate::logger::Logger,
+    ) -> Option<Self> {
         use std::sync::mpsc;
 
         let (ready_tx, ready_rx) = mpsc::channel::<usize>();
@@ -868,6 +907,7 @@ impl TrayIcon {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let shared = Box::new(TrayShared {
             ctx,
+            headless_stop_requested,
             channel,
             logger,
             guard: std::sync::Mutex::new(GuardShared::default()),
@@ -906,7 +946,7 @@ impl TrayIcon {
     /// handle and id.
     pub fn show_balloon(&self, title: &str, text: &str) {
         use windows_sys::Win32::UI::Shell::{
-            Shell_NotifyIconW, NIM_MODIFY, NIF_INFO, NIIF_INFO, NOTIFYICONDATAW,
+            Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
         };
 
         fn copy_into<const N: usize>(dst: &mut [u16; N], text: &str) {
@@ -1016,11 +1056,7 @@ fn gather_foreground(hwnd: usize) -> GatheredForeground {
 
     let raw = hwnd as HWND;
     let root_hwnd = unsafe { GetAncestor(raw, GA_ROOTOWNER) };
-    let root = if root_hwnd.is_null() {
-        raw
-    } else {
-        root_hwnd
-    };
+    let root = if root_hwnd.is_null() { raw } else { root_hwnd };
     let mut pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(root, &mut pid) };
     let mut cloaked: u32 = 0;
@@ -1054,8 +1090,7 @@ fn gather_foreground(hwnd: usize) -> GatheredForeground {
 /// belonged to this process — impossible before the window
 /// exists, but the check costs nothing).
 #[cfg(windows)]
-static STARTUP_FOREGROUND: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static STARTUP_FOREGROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Captures the current foreground window as the seed for the
 /// foreground history. Called from main() before the app window
@@ -1159,9 +1194,7 @@ unsafe extern "system" fn foreground_event_proc(
         if guard.active.is_some() {
             guard.events.push_back((fg, event_time));
             drop(guard);
-            let tray = channel
-                .tray_hwnd
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let tray = channel.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst);
             if tray != 0 {
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -1174,9 +1207,7 @@ unsafe extern "system" fn foreground_event_proc(
             }
         }
     }
-    let main = channel
-        .main_hwnd
-        .load(std::sync::atomic::Ordering::SeqCst);
+    let main = channel.main_hwnd.load(std::sync::atomic::Ordering::SeqCst);
     if main != 0 && fg == main {
         // Our window just became the foreground: pin the window
         // the user came from — the filtered history's head at
@@ -1311,7 +1342,9 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     }
 
     use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
-    unsafe { SetWindowLongPtrW(hwnd, -21 /* GWLP_USERDATA */, shared_ptr as isize) };
+    unsafe {
+        SetWindowLongPtrW(hwnd, -21 /* GWLP_USERDATA */, shared_ptr as isize)
+    };
     let shared_ref = unsafe { &*(shared_ptr as *const TrayShared) };
     // Publish this window's handle so the foreground tracking can
     // tell it apart from a foreign window (it becomes the
@@ -1347,33 +1380,33 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
         .channel
         .icon_registered
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    // The foreground history's only writer: an out-of-context
-    // WinEvent hook for foreground changes, installed on this
-    // thread, whose message loop below is what delivers the
-    // callbacks. It goes in before the loop starts, so no switch
-    // is missed once the icon is up, and comes out when the loop
-    // ends, before the shared state is dropped. A failed install
-    // is logged and the tray carries on without a history (a
-    // hand-off then finds nothing remembered and skips).
-    FOREGROUND_HOOK_SHARED.store(shared_ptr, std::sync::atomic::Ordering::SeqCst);
-    let fg_hook = unsafe {
-        windows_sys::Win32::UI::Accessibility::SetWinEventHook(
-            windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND,
-            windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND,
-            std::ptr::null_mut(),
-            Some(foreground_event_proc),
-            0,
-            0,
-            windows_sys::Win32::UI::WindowsAndMessaging::WINEVENT_OUTOFCONTEXT,
-        )
+    // Only GUI mode needs foreground history to hand focus back when
+    // it hides its window. Headless mode has no app window and skips
+    // both the hook and its callback state entirely.
+    let fg_hook = if shared_ref.ctx.is_some() {
+        FOREGROUND_HOOK_SHARED.store(shared_ptr, std::sync::atomic::Ordering::SeqCst);
+        let hook = unsafe {
+            windows_sys::Win32::UI::Accessibility::SetWinEventHook(
+                windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND,
+                windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND,
+                std::ptr::null_mut(),
+                Some(foreground_event_proc),
+                0,
+                0,
+                windows_sys::Win32::UI::WindowsAndMessaging::WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_null() {
+            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            shared_ref.logger.push(crate::i18n::tf(
+                "log.tray.hook_failed",
+                &[("error", &err.to_string())],
+            ));
+        }
+        hook
+    } else {
+        std::ptr::null_mut()
     };
-    if fg_hook.is_null() {
-        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        shared_ref.logger.push(crate::i18n::tf(
-            "log.tray.hook_failed",
-            &[("error", &err.to_string())],
-        ));
-    }
     let _ = ready.send(hwnd as usize);
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -1434,8 +1467,9 @@ fn tray_wnd_proc(
         WM_DESTROY, WM_NCDESTROY, WM_TIMER,
     };
 
-    let shared_ptr =
-        unsafe { GetWindowLongPtrW(hwnd, -21 /* GWLP_USERDATA */) } as *mut TrayShared;
+    let shared_ptr = unsafe {
+        GetWindowLongPtrW(hwnd, -21 /* GWLP_USERDATA */)
+    } as *mut TrayShared;
 
     // When Explorer restarts, the notification area loses the icon and
     // the shell broadcasts TaskbarCreated to every window. Re-register
@@ -1645,6 +1679,15 @@ fn cursor_position() -> (i32, i32) {
 /// the wake that makes a frame run for that poll.
 #[cfg(windows)]
 fn request_show(shared: &TrayShared) {
+    if shared.headless_stop_requested.is_some() {
+        if !crate::instance::request_open_gui() {
+            shared.logger.push(crate::i18n::tf(
+                "log.headless.gui_handoff_failed",
+                &[("error", "request event unavailable")],
+            ));
+        }
+        return;
+    }
     let outcome = activate_main_window(shared);
     shared.channel.show_activation.store(
         activation_code(outcome),
@@ -1654,7 +1697,7 @@ fn request_show(shared: &TrayShared) {
         .channel
         .show_requested
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    shared.ctx.request_repaint();
+    shared.request_repaint();
 }
 
 /// Records an Exit request from the tray menu and wakes the main
@@ -1667,6 +1710,10 @@ fn request_show(shared: &TrayShared) {
 /// no-flash wake (see exit_from_hidden).
 #[cfg(windows)]
 fn request_exit(shared: &TrayShared) {
+    if let Some(stop_requested) = &shared.headless_stop_requested {
+        stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
@@ -1703,7 +1750,8 @@ pub(crate) fn request_exit_installer(
     logger: &crate::logger::Logger,
 ) {
     let shared = TrayShared {
-        ctx: ctx.clone(),
+        ctx: Some(ctx.clone()),
+        headless_stop_requested: None,
         channel: Arc::clone(channel),
         logger: logger.clone(),
         guard: std::sync::Mutex::new(GuardShared::default()),
@@ -1916,7 +1964,7 @@ fn wake_main_window_offscreen(shared: &TrayShared, main: usize) -> Option<(i32, 
         ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
     }
-    shared.ctx.request_repaint();
+    shared.request_repaint();
     origin
 }
 
@@ -2076,10 +2124,7 @@ fn pick_live_target(candidates: &[usize]) -> Option<usize> {
 /// guard starts, exactly as that old watch did; everything
 /// after it goes through the guard's one reaction rule.
 #[cfg(windows)]
-fn perform_handoff(
-    shared: &TrayShared,
-    tray_hwnd: windows_sys::Win32::Foundation::HWND,
-) {
+fn perform_handoff(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWND) {
     use std::time::Duration;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
@@ -2220,10 +2265,7 @@ fn input_delta_ms(event_tick: u32) -> u32 {
 /// reaction can end the guard, after which the rest of the
 /// queue is moot and dropped.
 #[cfg(windows)]
-fn process_guard_events(
-    shared: &TrayShared,
-    tray_hwnd: windows_sys::Win32::Foundation::HWND,
-) {
+fn process_guard_events(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWND) {
     loop {
         let event = {
             let Ok(mut guard) = shared.guard.lock() else {
@@ -2280,8 +2322,8 @@ fn guard_on_event(
         .load(std::sync::atomic::Ordering::SeqCst);
     let root = root_owner(fg);
     let is_target = fg == target || root == target;
-    let main_shown = main != 0
-        && (fg == main || root == main || unsafe { IsWindowVisible(main as HWND) } != 0);
+    let main_shown =
+        main != 0 && (fg == main || root == main || unsafe { IsWindowVisible(main as HWND) } != 0);
     let delta = input_delta_ms(event_tick);
     let reaction = guard_reaction(is_target, main_shown, delta, reasserts);
     if let Ok(mut guard) = shared.guard.lock() {
@@ -2323,10 +2365,7 @@ fn guard_on_event(
 /// GUARD_WINDOW_MS the guard ends, whether the target still
 /// holds the foreground or not.
 #[cfg(windows)]
-fn guard_on_timer(
-    shared: &TrayShared,
-    tray_hwnd: windows_sys::Win32::Foundation::HWND,
-) {
+fn guard_on_timer(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -2423,7 +2462,7 @@ fn wake_main_window(shared: &TrayShared) {
         // can only happen if the tray is used before that — leave
         // the flag set (the app polls it whenever a frame does run)
         // and fall back to the repaint request.
-        shared.ctx.request_repaint();
+        shared.request_repaint();
         return;
     }
     let hwnd = hwnd as HWND;
@@ -2431,20 +2470,16 @@ fn wake_main_window(shared: &TrayShared) {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
         ShowWindow(hwnd, SW_SHOW);
     }
-    shared.ctx.request_repaint();
+    shared.request_repaint();
 }
 
 /// Shows the tray context menu at the callback's anchor point and
 /// returns the picked command id.
 #[cfg(windows)]
-fn show_tray_menu(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    x: i32,
-    y: i32,
-) -> Option<usize> {
+fn show_tray_menu(hwnd: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) -> Option<usize> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenu,
-        MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenu, MF_STRING,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON,
     };
 
     let menu = unsafe { CreatePopupMenu() };
@@ -2473,10 +2508,8 @@ fn show_tray_menu(
         // Recommended by the notification-icon guidance so the menu
         // dismisses correctly on the next click elsewhere.
         windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-            hwnd,
-            0, // WM_NULL
-            0,
-            0,
+            hwnd, 0, // WM_NULL
+            0, 0,
         );
         DestroyMenu(menu);
     }
@@ -2495,8 +2528,8 @@ fn add_tray_icon(
     context: &str,
 ) -> bool {
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIM_ADD, NIM_SETVERSION, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP,
-        NIF_TIP, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_SETVERSION,
+        NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
     };
 
     // The shell reads cbSize to know how much of the struct it may
@@ -2617,15 +2650,7 @@ fn create_app_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
         }
     }
 
-    let color = unsafe {
-        CreateBitmap(
-            SIZE,
-            SIZE,
-            1,
-            32,
-            pixels.as_ptr().cast(),
-        )
-    };
+    let color = unsafe { CreateBitmap(SIZE, SIZE, 1, 32, pixels.as_ptr().cast()) };
     if color.is_null() {
         return std::ptr::null_mut();
     }
@@ -2650,15 +2675,13 @@ fn create_app_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
 mod tests {
     use super::{
         activation_code, activation_fallback_needed, activation_from_code, activation_outcome,
-        decode_tray_callback, exit_wake, guard_reaction, handoff_candidates,
-        in_frame_focus_needed, judge_foreground, preferred_handoff_candidate, tray_anchor,
-        tray_event, tray_is_available, tray_menu_action, we_hold_foreground, ActivationOutcome,
-        ExitWake, ForegroundFacts, ForegroundHistory, ForegroundReject, GuardReaction, TrayIntent,
-        TrayMenuAction, ACTIVATION_NONE, FOREGROUND_CLASS_DENYLIST, FOREGROUND_HISTORY_CAP,
-        GUARD_FRESH_INPUT_MS, GUARD_MAX_REASSERTS, MENU_EXIT, MENU_SHOW, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW,
+        decode_tray_callback, exit_wake, guard_reaction, handoff_candidates, in_frame_focus_needed,
+        judge_foreground, preferred_handoff_candidate, tray_anchor, tray_event, tray_is_available,
+        tray_menu_action, we_hold_foreground, ActivationOutcome, ExitWake, ForegroundFacts,
+        ForegroundHistory, ForegroundReject, GuardReaction, TrayIntent, TrayMenuAction,
+        ACTIVATION_NONE, FOREGROUND_CLASS_DENYLIST, FOREGROUND_HISTORY_CAP, GUARD_FRESH_INPUT_MS,
+        GUARD_MAX_REASSERTS, MENU_EXIT, MENU_SHOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
-
 
     #[test]
     fn exit_wake_takes_the_handoff_path_only_for_a_known_hidden_window() {
@@ -2733,7 +2756,6 @@ mod tests {
         assert_eq!(preferred_handoff_candidate(&[]), None);
     }
 
-
     #[test]
     fn foreground_history_is_newest_first_deduped_and_capped() {
         // The hook's records, in the order the OS reported the
@@ -2787,17 +2809,11 @@ mod tests {
         // is never a target, whatever else is true of it.
         let mut facts = work_window_facts();
         facts.pid_is_ours = true;
-        assert_eq!(
-            judge_foreground(&facts),
-            Err(ForegroundReject::OurProcess)
-        );
+        assert_eq!(judge_foreground(&facts), Err(ForegroundReject::OurProcess));
         // The process check outranks the rest of the table.
         facts.visible = false;
         facts.cloaked = true;
-        assert_eq!(
-            judge_foreground(&facts),
-            Err(ForegroundReject::OurProcess)
-        );
+        assert_eq!(judge_foreground(&facts), Err(ForegroundReject::OurProcess));
     }
 
     #[test]
@@ -2826,10 +2842,7 @@ mod tests {
     fn judge_foreground_rejects_invisible_cloaked_and_owned_windows() {
         let mut facts = work_window_facts();
         facts.visible = false;
-        assert_eq!(
-            judge_foreground(&facts),
-            Err(ForegroundReject::NotVisible)
-        );
+        assert_eq!(judge_foreground(&facts), Err(ForegroundReject::NotVisible));
 
         let mut facts = work_window_facts();
         facts.cloaked = true;
@@ -2884,7 +2897,6 @@ mod tests {
         assert_eq!(handoff_candidates(Some(0), &[0, 0x100]), vec![0x100]);
     }
 
-
     #[test]
     fn guard_keeps_watching_while_the_target_holds() {
         // The target in the foreground is the state the guard
@@ -2892,10 +2904,7 @@ mod tests {
         // anything — not even a spent cap or a fresh-input
         // reading (the user clicking the target window itself
         // is not a theft).
-        assert_eq!(
-            guard_reaction(true, false, 10_000, 0),
-            GuardReaction::Keep
-        );
+        assert_eq!(guard_reaction(true, false, 10_000, 0), GuardReaction::Keep);
         assert_eq!(
             guard_reaction(true, false, 0, GUARD_MAX_REASSERTS),
             GuardReaction::Keep
@@ -2915,10 +2924,7 @@ mod tests {
             guard_reaction(false, true, 10_000, 0),
             GuardReaction::EndShown
         );
-        assert_eq!(
-            guard_reaction(false, true, 0, 0),
-            GuardReaction::EndShown
-        );
+        assert_eq!(guard_reaction(false, true, 0, 0), GuardReaction::EndShown);
         assert_eq!(
             guard_reaction(false, true, 10_000, GUARD_MAX_REASSERTS),
             GuardReaction::EndShown
@@ -2986,9 +2992,18 @@ mod tests {
 
     #[test]
     fn activation_outcome_combines_both_routes() {
-        assert_eq!(activation_outcome(true, false), ActivationOutcome::Foreground);
-        assert_eq!(activation_outcome(false, true), ActivationOutcome::Foreground);
-        assert_eq!(activation_outcome(true, true), ActivationOutcome::Foreground);
+        assert_eq!(
+            activation_outcome(true, false),
+            ActivationOutcome::Foreground
+        );
+        assert_eq!(
+            activation_outcome(false, true),
+            ActivationOutcome::Foreground
+        );
+        assert_eq!(
+            activation_outcome(true, true),
+            ActivationOutcome::Foreground
+        );
         assert_eq!(activation_outcome(false, false), ActivationOutcome::Denied);
     }
 
@@ -3003,7 +3018,10 @@ mod tests {
         }
         // The channel's resting value and unknown codes both mean
         // "nothing is known to have landed".
-        assert_eq!(activation_from_code(ACTIVATION_NONE), ActivationOutcome::NoWindow);
+        assert_eq!(
+            activation_from_code(ACTIVATION_NONE),
+            ActivationOutcome::NoWindow
+        );
         assert_eq!(activation_from_code(99), ActivationOutcome::NoWindow);
     }
 
