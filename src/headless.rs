@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{self, AppConfig, DestinationConfig, TriggerAction};
 use crate::exit_lifecycle::{decide_headless_flow, HeadlessFlow};
-use crate::handoff::RuntimeHandoff;
+use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
 use crate::instance;
 use crate::launcher::Launcher;
@@ -120,17 +120,33 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     let watcher = HmdWatcher::start(settings.watch_interval_ms, logger.clone(), None);
     let mut launcher = Launcher::default();
     if let Some(handoff) = &handoff {
+        let destination_ids: Vec<(String, u64)> = settings
+            .destinations
+            .iter()
+            .enumerate()
+            .map(|(index, destination)| (destination.id.clone(), runtime_entry_id(index)))
+            .collect();
         for (entry_id, pid, job_name) in &handoff.processes {
-            let (entry_id, pid) = (*entry_id, *pid);
-            let (name, exe_path) = if entry_id == u64::MAX {
-                ("VRChat".to_string(), "VRChat.exe".to_string())
-            } else if let Some(destination) = destination_for_id(&settings.destinations, entry_id) {
-                (destination.name.clone(), destination.exe_path.clone())
-            } else {
+            let Some(runtime_id) =
+                handoff::runtime_id_for_entry(entry_id, u64::MAX, &destination_ids)
+            else {
                 continue;
             };
+            let (name, exe_path) = match entry_id {
+                HandoffEntryId::VrChat => ("VRChat".to_string(), "VRChat.exe".to_string()),
+                HandoffEntryId::Destination(config_id) => {
+                    let Some(destination) = settings
+                        .destinations
+                        .iter()
+                        .find(|destination| &destination.id == config_id)
+                    else {
+                        continue;
+                    };
+                    (destination.name.clone(), destination.exe_path.clone())
+                }
+            };
             if let Err(error) =
-                launcher.adopt_existing(entry_id, pid, name, exe_path, job_name.clone())
+                launcher.adopt_existing(runtime_id, *pid, name, exe_path, job_name.clone())
             {
                 logger.push(i18n::tf(
                     "log.launcher.handoff_adopt_failed",
@@ -227,9 +243,19 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             } else {
                 None
             };
+            let destination_ids: Vec<(u64, String)> = settings
+                .destinations
+                .iter()
+                .enumerate()
+                .map(|(index, destination)| (runtime_entry_id(index), destination.id.clone()))
+                .collect();
             let state = RuntimeHandoff {
                 relay_mode,
-                processes: launcher.running_processes(),
+                processes: handoff::stable_processes(
+                    launcher.running_processes(),
+                    u64::MAX,
+                    &destination_ids,
+                ),
             };
             match instance::spawn_after_current_exit(false, &state) {
                 Ok(()) => {

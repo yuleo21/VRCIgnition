@@ -15,7 +15,7 @@ use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, Requirement, TriggerAction, VrchatArgs,
     VrchatProfile, VrchatSettings,
 };
-use crate::handoff::RuntimeHandoff;
+use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
 use crate::launcher::Launcher;
 use crate::logger::Logger;
@@ -721,31 +721,47 @@ impl OscRelayApp {
     /// Reattaches management to processes inherited from headless mode.
     /// Existing apps are never started again during a runtime handoff.
     fn adopt_handoff_processes(&mut self, handoff: &RuntimeHandoff) {
+        let destination_ids: Vec<(String, u64)> = self
+            .destinations
+            .iter()
+            .map(|entry| (entry.config.id.clone(), entry.id))
+            .collect();
         for (id, pid, job_name) in &handoff.processes {
-            let (id, pid) = (*id, *pid);
-            let (name, exe_path) = if id == VRCHAT_ENTRY_ID {
-                let configured = self.vrchat_exe_override.trim();
-                (
-                    "VRChat".to_string(),
-                    if configured.is_empty() {
-                        "VRChat.exe".to_string()
-                    } else {
-                        configured.to_string()
-                    },
-                )
-            } else if let Some(destination) = self.destinations.iter().find(|entry| entry.id == id)
-            {
-                (
-                    destination.config.name.clone(),
-                    destination.config.exe_path.clone(),
-                )
-            } else {
+            let Some(runtime_id) =
+                handoff::runtime_id_for_entry(id, VRCHAT_ENTRY_ID, &destination_ids)
+            else {
                 continue;
+            };
+            let (name, exe_path) = match id {
+                HandoffEntryId::VrChat => {
+                    let configured = self.vrchat_exe_override.trim();
+                    (
+                        "VRChat".to_string(),
+                        if configured.is_empty() {
+                            "VRChat.exe".to_string()
+                        } else {
+                            configured.to_string()
+                        },
+                    )
+                }
+                HandoffEntryId::Destination(config_id) => {
+                    let Some(destination) = self
+                        .destinations
+                        .iter()
+                        .find(|entry| &entry.config.id == config_id)
+                    else {
+                        continue;
+                    };
+                    (
+                        destination.config.name.clone(),
+                        destination.config.exe_path.clone(),
+                    )
+                }
             };
 
             if let Err(error) =
                 self.launcher
-                    .adopt_existing(id, pid, name, exe_path, job_name.clone())
+                    .adopt_existing(runtime_id, *pid, name, exe_path, job_name.clone())
             {
                 self.logger.push(i18n::tf(
                     "log.launcher.handoff_adopt_failed",
@@ -753,6 +769,20 @@ impl OscRelayApp {
                 ));
             }
         }
+    }
+
+    /// Converts this process's runtime IDs to stable config IDs for handoff.
+    fn handoff_processes(&self) -> Vec<(HandoffEntryId, u32, Option<String>)> {
+        let destination_ids: Vec<(u64, String)> = self
+            .destinations
+            .iter()
+            .map(|entry| (entry.id, entry.config.id.clone()))
+            .collect();
+        handoff::stable_processes(
+            self.launcher.running_processes(),
+            VRCHAT_ENTRY_ID,
+            &destination_ids,
+        )
     }
 
     /// Starts the next queued start-on-launch app that is not already
@@ -2674,7 +2704,7 @@ impl eframe::App for OscRelayApp {
                         } else {
                             None
                         },
-                        processes: self.launcher.running_processes(),
+                        processes: self.handoff_processes(),
                     };
                     match crate::instance::spawn_after_current_exit(true, &handoff) {
                         Ok(()) => {

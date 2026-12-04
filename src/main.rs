@@ -191,6 +191,7 @@ fn run_gui(handoff: Option<RuntimeHandoff>) -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handoff::HandoffEntryId;
 
     #[test]
     fn no_arguments_keep_the_gui_as_default() {
@@ -222,13 +223,13 @@ mod tests {
                 "--wait-for-parent".to_string(),
                 "123".to_string(),
                 "--handoff-state".to_string(),
-                "fixed|1:456".to_string(),
+                "fixed|d6170702d31:456".to_string(),
             ]),
             Ok(StartupMode::Headless {
                 wait_for_parent: Some(123),
                 handoff: Some(RuntimeHandoff {
                     relay_mode: Some(crate::relay::RelayMode::Fixed),
-                    processes: vec![(1, 456, None)],
+                    processes: vec![(HandoffEntryId::Destination("app-1".to_string()), 456, None)],
                 }),
             })
         );
