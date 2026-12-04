@@ -2519,6 +2519,17 @@ fn should_act_on_exit_request(exit_requested: bool, allow_exit: bool) -> bool {
     exit_requested && !allow_exit
 }
 
+// Desktop OpenGL drivers commonly report a 16K texture limit. epaint uses
+// that value as the font-atlas width and allocates a 32-pixel-high image
+// immediately, even though this UI only needs ordinary text glyphs. Keep
+// the atlas at egui's portable default; no app UI textures exceed this size.
+const MAX_UI_TEXTURE_SIDE: usize = 2048;
+
+fn cap_ui_texture_side(raw_input: &mut egui::RawInput) {
+    let supported = raw_input.max_texture_side.unwrap_or(MAX_UI_TEXTURE_SIDE);
+    raw_input.max_texture_side = Some(supported.min(MAX_UI_TEXTURE_SIDE));
+}
+
 impl eframe::App for OscRelayApp {
     // The per-frame work is split the way eframe 0.34 divides it:
     // logic() holds everything that is not painting — tray channel
@@ -2531,6 +2542,10 @@ impl eframe::App for OscRelayApp {
     // (throttled to a 100 ms floor by eframe), so the schedulers
     // and the exit path keep working while hidden; ui() runs only
     // for frames that are actually painted.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        cap_ui_texture_side(raw_input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Publish the main window handle for the tray thread's Win32
         // wake (see tray.rs): the tray shows the window and posts
@@ -4547,6 +4562,24 @@ fn section_drop(ui: &egui::Ui, rect: egui::Rect, pointer_pos: Option<egui::Pos2>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_texture_side_is_capped_without_exceeding_hardware_support() {
+        let mut raw_input = egui::RawInput {
+            max_texture_side: Some(16_384),
+            ..Default::default()
+        };
+        cap_ui_texture_side(&mut raw_input);
+        assert_eq!(raw_input.max_texture_side, Some(MAX_UI_TEXTURE_SIDE));
+
+        raw_input.max_texture_side = Some(1024);
+        cap_ui_texture_side(&mut raw_input);
+        assert_eq!(raw_input.max_texture_side, Some(1024));
+
+        raw_input.max_texture_side = None;
+        cap_ui_texture_side(&mut raw_input);
+        assert_eq!(raw_input.max_texture_side, Some(MAX_UI_TEXTURE_SIDE));
+    }
 
     #[test]
     fn flexible_field_tiles_the_row_and_grows_with_it() {
