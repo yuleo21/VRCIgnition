@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::i18n;
 
 pub const DEFAULT_LISTEN_PORT: u16 = 9001;
-pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 2000;
+pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 5000;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum TriggerAction {
@@ -672,6 +672,7 @@ mod tests {
         let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
         assert!(config.auto_oscquery_fallback);
         assert_eq!(config.listen_port, 9001);
+        assert_eq!(config.watch_interval_ms, 2000);
     }
 
     #[test]
@@ -684,6 +685,19 @@ mod tests {
     #[test]
     fn fresh_config_defaults_to_auto_fallback_on() {
         assert!(AppConfig::default().auto_oscquery_fallback);
+    }
+
+    #[test]
+    fn fresh_config_uses_five_second_watch_interval() {
+        assert_eq!(DEFAULT_WATCH_INTERVAL_MS, 5000);
+        assert_eq!(AppConfig::default().watch_interval_ms, 5000);
+    }
+
+    #[test]
+    fn config_without_watch_interval_uses_five_second_default() {
+        let config: AppConfig = serde_json::from_str(r#"{"destinations": []}"#)
+            .expect("config without watch interval must load");
+        assert_eq!(config.watch_interval_ms, 5000);
     }
 
     #[test]
