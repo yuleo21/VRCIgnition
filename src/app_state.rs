@@ -216,10 +216,7 @@ pub fn display_advertised_ip(
 pub fn format_preset_app_id(id: &str, deleted: Option<(&str, &str)>) -> String {
     match deleted {
         Some((deleted_id, name)) if deleted_id == id => {
-            crate::i18n::tf(
-                "app_state.deleted_app",
-                &[("id", id), ("name", name)],
-            )
+            crate::i18n::tf("app_state.deleted_app", &[("id", id), ("name", name)])
         }
         _ => id.to_string(),
     }
@@ -228,10 +225,7 @@ pub fn format_preset_app_id(id: &str, deleted: Option<(&str, &str)>) -> String {
 /// Renders the missing start-set ids for the preset launch log,
 /// through `format_preset_app_id` so both preset log sites render
 /// a deleted app's id the same way.
-pub fn format_missing_preset_ids(
-    missing: &[String],
-    deleted: Option<(&str, &str)>,
-) -> String {
+pub fn format_missing_preset_ids(missing: &[String], deleted: Option<(&str, &str)>) -> String {
     missing
         .iter()
         .map(|id| format_preset_app_id(id, deleted))
@@ -305,8 +299,10 @@ mod tests {
         assert_eq!(entries[0].config.folder, "Streaming");
 
         // Ungrouped onto Ungrouped is also a no-op, as is an unknown id.
-        let mut entries: Vec<DestinationEntry> =
-            vec![DestinationEntry::from_config(2, DestinationConfig::default())];
+        let mut entries: Vec<DestinationEntry> = vec![DestinationEntry::from_config(
+            2,
+            DestinationConfig::default(),
+        )];
         assert!(!move_destination_to_folder(&mut entries, &folders, 2, None));
         assert!(!move_destination_to_folder(
             &mut entries,
@@ -322,12 +318,16 @@ mod tests {
         let mut entries: Vec<DestinationEntry> = (1..=4)
             .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
             .collect();
-        let ids = |entries: &[DestinationEntry]| {
-            entries.iter().map(|d| d.id).collect::<Vec<u64>>()
-        };
+        let ids = |entries: &[DestinationEntry]| entries.iter().map(|d| d.id).collect::<Vec<u64>>();
 
         // Drag 1 to just after 3: [2, 3, 1, 4].
-        assert!(move_destination_next_to(&mut entries, &folders, 1, 3, false));
+        assert!(move_destination_next_to(
+            &mut entries,
+            &folders,
+            1,
+            3,
+            false
+        ));
         assert_eq!(ids(&entries), vec![2, 3, 1, 4]);
 
         // Drag 4 to just before 2: [4, 2, 3, 1].
@@ -335,13 +335,37 @@ mod tests {
         assert_eq!(ids(&entries), vec![4, 2, 3, 1]);
 
         // Already in place (4 immediately before 2, same folder): no-op.
-        assert!(!move_destination_next_to(&mut entries, &folders, 4, 2, true));
+        assert!(!move_destination_next_to(
+            &mut entries,
+            &folders,
+            4,
+            2,
+            true
+        ));
         assert_eq!(ids(&entries), vec![4, 2, 3, 1]);
 
         // Same id and unknown ids are no-ops.
-        assert!(!move_destination_next_to(&mut entries, &folders, 2, 2, true));
-        assert!(!move_destination_next_to(&mut entries, &folders, 99, 2, true));
-        assert!(!move_destination_next_to(&mut entries, &folders, 2, 99, false));
+        assert!(!move_destination_next_to(
+            &mut entries,
+            &folders,
+            2,
+            2,
+            true
+        ));
+        assert!(!move_destination_next_to(
+            &mut entries,
+            &folders,
+            99,
+            2,
+            true
+        ));
+        assert!(!move_destination_next_to(
+            &mut entries,
+            &folders,
+            2,
+            99,
+            false
+        ));
         assert_eq!(ids(&entries), vec![4, 2, 3, 1]);
     }
 
@@ -362,7 +386,13 @@ mod tests {
         assert_eq!(entries[1].config.folder, "Streaming");
 
         // Drag foldered 2 to just after ungrouped 1: it leaves the folder.
-        assert!(move_destination_next_to(&mut entries, &folders, 2, 1, false));
+        assert!(move_destination_next_to(
+            &mut entries,
+            &folders,
+            2,
+            1,
+            false
+        ));
         assert_eq!(entries[1].id, 2);
         assert_eq!(entries[1].config.folder, "");
     }
@@ -372,9 +402,7 @@ mod tests {
         let mut entries: Vec<DestinationEntry> = (1..=3)
             .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
             .collect();
-        let ids = |entries: &[DestinationEntry]| {
-            entries.iter().map(|e| e.id).collect::<Vec<u64>>()
-        };
+        let ids = |entries: &[DestinationEntry]| entries.iter().map(|e| e.id).collect::<Vec<u64>>();
 
         assert!(move_destination(&mut entries, 2, -1));
         assert_eq!(ids(&entries), vec![2, 1, 3]);
@@ -426,8 +454,10 @@ mod tests {
 
     #[test]
     fn restore_deleted_appends_when_list_shrank() {
-        let mut entries: Vec<DestinationEntry> =
-            vec![DestinationEntry::from_config(1, DestinationConfig::default())];
+        let mut entries: Vec<DestinationEntry> = vec![DestinationEntry::from_config(
+            1,
+            DestinationConfig::default(),
+        )];
         restore_deleted(&mut entries, DestinationConfig::default(), 7, 42);
         let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![1, 42]);

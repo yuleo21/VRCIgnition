@@ -23,10 +23,7 @@ pub fn udp_port_owner(port: u16) -> Option<PortOwner> {
         .process(sys_pid)
         .map(|p| p.name().to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    Some(PortOwner {
-        pid,
-        process_name,
-    })
+    Some(PortOwner { pid, process_name })
 }
 
 #[cfg(windows)]

@@ -765,7 +765,10 @@ mod tests {
         let mut reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
         reloaded.destinations[0].migrate_legacy_triggers();
         assert_eq!(reloaded.destinations[0].on_hmd_connect, TriggerAction::None);
-        assert_eq!(reloaded.destinations[0].on_steamvr_stop, TriggerAction::Stop);
+        assert_eq!(
+            reloaded.destinations[0].on_steamvr_stop,
+            TriggerAction::Stop
+        );
     }
 
     #[test]
@@ -828,10 +831,7 @@ mod tests {
             ..Default::default()
         };
         assert!(config.rename_folder("Old", "New"));
-        assert_eq!(
-            config.folders,
-            vec!["New".to_string(), "Other".to_string()]
-        );
+        assert_eq!(config.folders, vec!["New".to_string(), "Other".to_string()]);
         assert_eq!(config.destinations[0].folder, "New");
         assert_eq!(config.destinations[1].folder, "Other");
         assert_eq!(config.destinations[2].folder, "");
@@ -885,10 +885,8 @@ mod tests {
 
     #[test]
     fn save_config_roundtrips_and_leaves_no_temp_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "vrc_ignition_config_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vrc_ignition_config_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("config.json");
 
@@ -915,10 +913,8 @@ mod tests {
 
     #[test]
     fn corrupted_config_is_moved_aside_and_defaults_load() {
-        let dir = std::env::temp_dir().join(format!(
-            "vrc_ignition_corrupt_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vrc_ignition_corrupt_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("config.json");
         let broken = r#"{"listen_port": 9001, "destinations": [{"name": "App",}]}"#;
@@ -932,7 +928,10 @@ mod tests {
         // original path is free for the next save.
         assert!(!path.exists());
         let backup = dir.join("config.json.bak");
-        assert_eq!(std::fs::read_to_string(&backup).expect("read backup"), broken);
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("read backup"),
+            broken
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1228,11 +1227,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.assign_missing_ids(), 2);
-        let ids: Vec<&str> = config
-            .destinations
-            .iter()
-            .map(|d| d.id.as_str())
-            .collect();
+        let ids: Vec<&str> = config.destinations.iter().map(|d| d.id.as_str()).collect();
         // app-2 was taken, so the fresh ids skip it and stay unique.
         assert_eq!(ids, vec!["app-1", "app-2", "app-3"]);
         // A second pass assigns nothing.
@@ -1265,11 +1260,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.assign_missing_ids(), 1);
-        let ids: Vec<&str> = config
-            .destinations
-            .iter()
-            .map(|d| d.id.as_str())
-            .collect();
+        let ids: Vec<&str> = config.destinations.iter().map(|d| d.id.as_str()).collect();
         // The first occurrence keeps the id; the duplicate is
         // reassigned the next free one; unrelated ids are untouched.
         assert_eq!(ids, vec!["app-1", "app-2", "custom"]);

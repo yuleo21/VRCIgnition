@@ -452,7 +452,10 @@ mod tests {
 
     #[test]
     fn empty_setup_builds_no_arguments() {
-        assert_eq!(build_vrchat_args(&VrchatArgs::default()), Vec::<String>::new());
+        assert_eq!(
+            build_vrchat_args(&VrchatArgs::default()),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -594,15 +597,12 @@ mod tests {
     fn extra_launch_link_wins_over_world_field() {
         let args = VrchatArgs {
             world_link: "wrld_11111111-2222-3333-4444-555555555555".to_string(),
-            extra_args: "vrchat://launch?id=wrld_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-                .to_string(),
+            extra_args: "vrchat://launch?id=wrld_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
             ..Default::default()
         };
         assert_eq!(
             build_vrchat_args(&args),
-            vec![
-                "vrchat://launch?id=wrld_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()
-            ]
+            vec!["vrchat://launch?id=wrld_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()]
         );
     }
 
@@ -711,10 +711,7 @@ mod tests {
 	}
 }
 "#;
-        assert_eq!(
-            parse_library_folders(vdf),
-            vec![PathBuf::from(r"E:\Steam")]
-        );
+        assert_eq!(parse_library_folders(vdf), vec![PathBuf::from(r"E:\Steam")]);
         assert!(parse_library_folders("").is_empty());
     }
 
@@ -752,7 +749,9 @@ mod tests {
         // percent escapes are decoded, the old vrchat.net host and
         // the /home/launch path also convert.
         assert_eq!(
-            normalize_world_link("https://www.vrchat.net/home/launch?worldId=wrld_1234&ref=vrchat.com"),
+            normalize_world_link(
+                "https://www.vrchat.net/home/launch?worldId=wrld_1234&ref=vrchat.com"
+            ),
             Some("vrchat://launch?id=wrld_1234".to_string())
         );
         assert_eq!(
@@ -786,10 +785,8 @@ mod tests {
 
     impl ScratchDir {
         fn with_files(names: &[&str]) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "vrc-ignition-vrchat-test-{}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("vrc-ignition-vrchat-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("create scratch dir");
             for name in names {
@@ -832,10 +829,7 @@ mod tests {
         // No bootstrapper next to it: used as given.
         assert_eq!(preferred_launch_exe(&client), client);
         std::fs::write(scratch.0.join("launch.exe"), b"").expect("write bootstrapper");
-        assert_eq!(
-            preferred_launch_exe(&client),
-            scratch.0.join("launch.exe")
-        );
+        assert_eq!(preferred_launch_exe(&client), scratch.0.join("launch.exe"));
         // A file that is not the client is never swapped.
         let other = scratch.0.join("CustomBuild.exe");
         std::fs::write(&other, b"").expect("write other");

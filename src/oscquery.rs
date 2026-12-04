@@ -287,13 +287,12 @@ fn start_http_server(
     state: SharedDiscoveryState,
     logger: Logger,
 ) -> Result<HttpServer, String> {
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .map_err(|err| {
-            crate::i18n::tf(
-                "log.oscquery.http_start_failed",
-                &[("error", &err.to_string())],
-            )
-        })?;
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|err| {
+        crate::i18n::tf(
+            "log.oscquery.http_start_failed",
+            &[("error", &err.to_string())],
+        )
+    })?;
     let http_port = listener
         .local_addr()
         .map_err(|err| {
@@ -333,7 +332,6 @@ impl OscQueryService {
         state: SharedDiscoveryState,
         logger: Logger,
     ) -> Result<Self, String> {
-
         // HTTP server for the OSCQuery tree.
         let mut http = start_http_server(udp_port, ip, state, logger)?;
         let http_port = http.port;
@@ -367,22 +365,22 @@ impl OscQueryService {
             // to the host records on top of `ip`. That is what the
             // automatic mode wants, but an explicit override must be
             // the only advertised address, so it turns addr_auto off.
-            let info = match ServiceInfo::new(ty_domain, instance, &host, ip_str.as_str(), port, None)
-            {
-                Ok(info) if addr_auto => info.enable_addr_auto(),
-                Ok(info) => info,
-                Err(err) => {
-                    for name in &fullnames {
-                        let _ = daemon.unregister(name);
+            let info =
+                match ServiceInfo::new(ty_domain, instance, &host, ip_str.as_str(), port, None) {
+                    Ok(info) if addr_auto => info.enable_addr_auto(),
+                    Ok(info) => info,
+                    Err(err) => {
+                        for name in &fullnames {
+                            let _ = daemon.unregister(name);
+                        }
+                        let _ = daemon.shutdown();
+                        http.stop_and_join();
+                        return Err(crate::i18n::tf(
+                            "log.oscquery.mdns_build_failed",
+                            &[("error", &err.to_string())],
+                        ));
                     }
-                    let _ = daemon.shutdown();
-                    http.stop_and_join();
-                    return Err(crate::i18n::tf(
-                        "log.oscquery.mdns_build_failed",
-                        &[("error", &err.to_string())],
-                    ));
-                }
-            };
+                };
             let fullname = info.get_fullname().to_string();
             if let Err(err) = daemon.register(info) {
                 for name in &fullnames {
@@ -647,7 +645,10 @@ mod tests {
         assert!(root.contains("\"/avatar\""));
 
         let host_info = http_get(port, "/?HOST_INFO");
-        assert!(host_info.starts_with("HTTP/1.1 200"), "host_info: {host_info}");
+        assert!(
+            host_info.starts_with("HTTP/1.1 200"),
+            "host_info: {host_info}"
+        );
         assert!(host_info.contains("\"OSC_PORT\":49555"));
 
         let avatar = http_get(port, "/avatar");

@@ -84,8 +84,7 @@ fn compare_cores(a: &str, b: &str) -> Ordering {
 }
 
 fn compare_prereleases(a: &str, b: &str) -> Ordering {
-    let (ia, ib): (Vec<&str>, Vec<&str>) =
-        (a.split('.').collect(), b.split('.').collect());
+    let (ia, ib): (Vec<&str>, Vec<&str>) = (a.split('.').collect(), b.split('.').collect());
     for i in 0..ia.len().max(ib.len()) {
         let (Some(x), Some(y)) = (ia.get(i), ib.get(i)) else {
             // One suffix ran out: the shorter one is a prefix of
@@ -119,7 +118,10 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 /// `current_version` and it publishes the installer file for that
 /// version; Ok(None) when the release is not an update for this
 /// install (not newer, or no matching installer file).
-pub fn parse_latest_release(body: &str, current_version: &str) -> Result<Option<ReleaseInfo>, String> {
+pub fn parse_latest_release(
+    body: &str,
+    current_version: &str,
+) -> Result<Option<ReleaseInfo>, String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|err| format!("invalid release JSON: {err}"))?;
     let tag = value
@@ -169,7 +171,8 @@ pub fn verify_installer(path: &Path, expected_size: Option<u64>) -> bool {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return false;
     }
-    let pe_offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    let pe_offset =
+        u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
     bytes.len() >= pe_offset + 4 && &bytes[pe_offset..pe_offset + 4] == b"PE\0\0"
 }
 
@@ -361,9 +364,7 @@ fn http_open(url: &str) -> Result<HttpRequest, String> {
 
 #[cfg(windows)]
 fn query_number(request: &HttpRequest, info: u32) -> Option<u32> {
-    use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpQueryHeaders, WINHTTP_QUERY_FLAG_NUMBER,
-    };
+    use windows_sys::Win32::Networking::WinHttp::{WinHttpQueryHeaders, WINHTTP_QUERY_FLAG_NUMBER};
     let mut value: u32 = 0;
     let mut len = std::mem::size_of::<u32>() as u32;
     let ok = unsafe {
@@ -407,7 +408,14 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
 #[cfg(windows)]
 fn http_open_download(
     url: &str,
-) -> Result<(u32, Option<u64>, Box<dyn FnMut() -> Result<Vec<u8>, String>>), String> {
+) -> Result<
+    (
+        u32,
+        Option<u64>,
+        Box<dyn FnMut() -> Result<Vec<u8>, String>>,
+    ),
+    String,
+> {
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_STATUS_CODE,
     };
@@ -427,9 +435,7 @@ fn http_open_download(
 
 #[cfg(windows)]
 fn read_chunk(request: &HttpRequest) -> Result<Vec<u8>, String> {
-    use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpQueryDataAvailable, WinHttpReadData,
-    };
+    use windows_sys::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
     let mut available: u32 = 0;
     if unsafe { WinHttpQueryDataAvailable(request.request, &mut available) } == 0 {
         return Err(format!(
@@ -554,10 +560,8 @@ mod tests {
 
     #[test]
     fn installer_verification_checks_size_and_pe_signature() {
-        let dir = std::env::temp_dir().join(format!(
-            "vrc_ignition_update_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vrc_ignition_update_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("fake-setup.exe");
         // Minimal MZ + PE layout: magic at 0, e_lfanew at 0x3c
