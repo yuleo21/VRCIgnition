@@ -33,6 +33,63 @@ fn wide_name(name: &str) -> Vec<u16> {
     name.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Opens the process-wide Setup exit event early and keeps its handle
+/// alive. Manual reset keeps a request latched until every handoff child
+/// has opened the same event, even if the current watcher already woke.
+#[cfg(windows)]
+fn ensure_exit_request_event() -> Option<usize> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    if let Some(handle) = EXIT_EVENT_HANDLE.get() {
+        return Some(*handle);
+    }
+    let name = wide_name(EXIT_EVENT_NAME);
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    let handle = handle as usize;
+    match EXIT_EVENT_HANDLE.set(handle) {
+        Ok(()) => Some(handle),
+        Err(unused_handle) => {
+            unsafe { CloseHandle(unused_handle as HANDLE) };
+            EXIT_EVENT_HANDLE.get().copied()
+        }
+    }
+}
+
+/// Creates/opens the Setup exit event before startup initialization.
+/// Non-Windows builds have no Setup event integration.
+pub fn prepare_exit_request_event() -> bool {
+    #[cfg(windows)]
+    {
+        ensure_exit_request_event().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Checks the persistent Setup event without consuming its signal.
+pub fn exit_request_is_signaled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let Some(handle) = ensure_exit_request_event() else {
+            return false;
+        };
+        unsafe { WaitForSingleObject(handle as HANDLE, 0) == WAIT_OBJECT_0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 pub fn check_single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -235,21 +292,10 @@ pub fn spawn_exit_request_watcher(
     ctx: eframe::egui::Context,
     logger: crate::logger::Logger,
 ) {
-    use windows_sys::Win32::System::Threading::CreateEventW;
-
-    let name = wide_name(EXIT_EVENT_NAME);
-    // Auto-reset, initially unset: one signal wakes the one
-    // watcher, and a signal that lands before the thread starts
-    // waiting stays latched in the event until it does.
-    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
-    if handle.is_null() {
+    let Some(handle) = ensure_exit_request_event() else {
+        logger.push("Could not create the Setup exit-request event.");
         return;
-    }
-    // Keep the handle open for the lifetime of the process. It
-    // travels to the watcher thread as a usize: a raw HANDLE is
-    // not Send, the integer form is.
-    let handle = handle as usize;
-    let _ = EXIT_EVENT_HANDLE.set(handle);
+    };
     std::thread::spawn(move || exit_request_loop(handle, channel, ctx, logger));
 }
 
@@ -269,6 +315,9 @@ fn exit_request_loop(
             return;
         }
         crate::tray::request_exit_installer(&channel, &ctx, &logger);
+        // The event is manual-reset and remains signaled; this watcher
+        // only needs to dispatch the app's normal exit sequence once.
+        return;
     }
 }
 
@@ -279,29 +328,26 @@ fn exit_request_loop(
 #[cfg(windows)]
 pub fn spawn_headless_exit_request_watcher(
     stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+) -> bool {
     use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 
-    let name = wide_name(EXIT_EVENT_NAME);
-    // Auto-reset and initially unset, matching the GUI's exit event.
-    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
-    if handle.is_null() {
-        return;
-    }
-    let handle = handle as usize;
-    let _ = EXIT_EVENT_HANDLE.set(handle);
+    let Some(handle) = ensure_exit_request_event() else {
+        return false;
+    };
     std::thread::spawn(move || {
         if unsafe { WaitForSingleObject(handle as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
             stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     });
+    true
 }
 
 #[cfg(not(windows))]
 pub fn spawn_headless_exit_request_watcher(
     _stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+) -> bool {
+    true
 }
 
 #[cfg(not(windows))]

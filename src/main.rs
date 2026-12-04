@@ -3,6 +3,7 @@
 mod app;
 mod app_state;
 mod config;
+mod exit_lifecycle;
 mod handoff;
 mod headless;
 mod i18n;
@@ -99,6 +100,12 @@ fn main() {
         }
     };
 
+    // Create/open the persistent Setup exit event before waiting for a
+    // handoff parent or doing any slower runtime initialization.
+    if !matches!(&mode, StartupMode::Help) {
+        instance::prepare_exit_request_event();
+    }
+
     let wait_for_parent = match &mode {
         StartupMode::Gui {
             wait_for_parent, ..
@@ -113,6 +120,20 @@ fn main() {
             eprintln!("could not wait for the previous process to exit: {err}");
             std::process::exit(1);
         }
+    }
+
+    // A normal fresh launch has no adopted runtime to clean up, so it
+    // can honor an early Setup request before creating a GUI or services.
+    // Handoff launches must enter their runtime path to adopt and clean up
+    // the processes handed over by the previous process.
+    let has_handoff = match &mode {
+        StartupMode::Gui { handoff, .. } | StartupMode::Headless { handoff, .. } => {
+            handoff.is_some()
+        }
+        StartupMode::Help => false,
+    };
+    if !matches!(&mode, StartupMode::Help) && !has_handoff && instance::exit_request_is_signaled() {
+        return;
     }
 
     match mode {

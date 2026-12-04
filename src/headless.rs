@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{self, AppConfig, DestinationConfig, TriggerAction};
+use crate::exit_lifecycle::{decide_headless_flow, HeadlessFlow};
 use crate::handoff::RuntimeHandoff;
 use crate::i18n;
 use crate::instance;
@@ -39,6 +40,14 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     if !instance::check_single_instance() {
         logger.push(i18n::t("instance.already_running"));
         return Ok(());
+    }
+
+    // Start watching before loading settings or preparing runtime services.
+    // The event is manual-reset, so a Setup request arriving just before
+    // this thread begins waiting remains available to the watcher.
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    if !instance::spawn_headless_exit_request_watcher(Arc::clone(&stop_requested)) {
+        logger.push("Could not create the Setup exit-request event.");
     }
 
     let loaded = config::load_config();
@@ -77,14 +86,18 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         }
     }
 
-    let stop_requested = Arc::new(AtomicBool::new(false));
     let signal_flag = Arc::clone(&stop_requested);
     if let Err(err) = ctrlc::set_handler(move || signal_flag.store(true, Ordering::SeqCst)) {
         let message = format!("could not install Ctrl+C handler: {err}");
         logger.push(&message);
         return Err(message);
     }
-    instance::spawn_headless_exit_request_watcher(Arc::clone(&stop_requested));
+    if handoff.is_none()
+        && decide_headless_flow(exit_request_pending(&stop_requested), false) == HeadlessFlow::Stop
+    {
+        logger.push(i18n::t("log.headless.stopped"));
+        return Ok(());
+    }
 
     logger.push(i18n::t("log.headless.started"));
 
@@ -133,17 +146,26 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
 
     // Keep startup ordering aligned with the GUI: the relay comes up
     // before any app that may read its OSC ports from launch arguments.
-    match handoff.as_ref() {
-        Some(state) => match state.relay_mode {
-            Some(RelayMode::Fixed) => start_relay_on_launch(&settings, &mut relay, &logger),
-            Some(RelayMode::OscQueryFallback) => start_fallback(&settings, &mut relay, &logger),
+    if decide_headless_flow(exit_request_pending(&stop_requested), false) != HeadlessFlow::Stop {
+        match handoff.as_ref() {
+            Some(state) => match state.relay_mode {
+                Some(RelayMode::Fixed) => start_relay_on_launch(&settings, &mut relay, &logger),
+                Some(RelayMode::OscQueryFallback) => start_fallback(&settings, &mut relay, &logger),
+                None => {}
+            },
+            None if settings.auto_start_relay => {
+                start_relay_on_launch(&settings, &mut relay, &logger)
+            }
             None => {}
-        },
-        None if settings.auto_start_relay => start_relay_on_launch(&settings, &mut relay, &logger),
-        None => {}
+        }
     }
     if handoff.is_none() {
         for (index, destination) in settings.destinations.iter().enumerate() {
+            if decide_headless_flow(exit_request_pending(&stop_requested), false)
+                == HeadlessFlow::Stop
+            {
+                break;
+            }
             if destination.start_on_launch {
                 launcher.start(
                     runtime_entry_id(index),
@@ -182,7 +204,11 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     let mut gui_request_pending = false;
     let mut gui_wait_logged = false;
 
-    while !stop_requested.load(Ordering::SeqCst) {
+    loop {
+        if decide_headless_flow(exit_request_pending(&stop_requested), false) == HeadlessFlow::Stop
+        {
+            break;
+        }
         if open_gui_event.as_ref().is_some_and(|event| event.poll()) {
             gui_request_pending = true;
         }
@@ -191,6 +217,11 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             gui_wait_logged = true;
         }
         if gui_request_pending && !scheduler.has_pending_actions() {
+            if decide_headless_flow(exit_request_pending(&stop_requested), true)
+                == HeadlessFlow::Stop
+            {
+                break;
+            }
             let relay_mode = if relay.is_running() {
                 relay.mode()
             } else {
@@ -202,7 +233,13 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             };
             match instance::spawn_after_current_exit(false, &state) {
                 Ok(()) => {
-                    transition_to_gui = true;
+                    if decide_headless_flow(exit_request_pending(&stop_requested), true)
+                        == HeadlessFlow::Stop
+                    {
+                        stop_requested.store(true, Ordering::SeqCst);
+                    } else {
+                        transition_to_gui = true;
+                    }
                     break;
                 }
                 Err(error) => logger.push(i18n::tf(
@@ -374,6 +411,12 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         thread::sleep(LOOP_INTERVAL);
     }
 
+    // A request may arrive just after the child was spawned. Keep the
+    // normal shutdown path in that case; the child also opened the same
+    // latched event before waiting for this process to exit.
+    if exit_request_pending(&stop_requested) {
+        transition_to_gui = false;
+    }
     if settings.stop_apps_on_exit && !transition_to_gui {
         launcher.stop_all(&logger);
     }
@@ -558,6 +601,15 @@ fn destination_for_id(
 
 fn runtime_entry_id(index: usize) -> u64 {
     index as u64 + 1
+}
+
+fn exit_request_pending(stop_requested: &AtomicBool) -> bool {
+    if stop_requested.load(Ordering::SeqCst) || instance::exit_request_is_signaled() {
+        stop_requested.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
 }
 
 fn source_states(status: HmdStatus) -> SourceStates {
