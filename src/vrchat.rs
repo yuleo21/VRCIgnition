@@ -449,6 +449,9 @@ pub fn open_steam_url(_url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_SCRATCH_DIR: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
     fn empty_setup_builds_no_arguments() {
@@ -785,8 +788,11 @@ mod tests {
 
     impl ScratchDir {
         fn with_files(names: &[&str]) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("vrc-ignition-vrchat-test-{}", std::process::id()));
+            let id = NEXT_SCRATCH_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "vrc-ignition-vrchat-test-{}-{id}",
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("create scratch dir");
             for name in names {
