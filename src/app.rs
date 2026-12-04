@@ -4790,10 +4790,10 @@ mod tests {
     fn jp_font_face_parses_with_full_width_kana_advance() {
         // Uses the same candidate list and face index as the app. Skips on
         // machines with none of the candidate fonts installed.
-        let Some((bytes, index)) = jp_font_source() else {
+        let Some(source) = jp_font_source() else {
             return;
         };
-        let font = ab_glyph::FontVec::try_from_vec_and_index(bytes, index)
+        let font = ab_glyph::FontVec::try_from_vec_and_index(source.bytes, 0)
             .expect("the chosen Japanese font must parse");
         use ab_glyph::Font as _;
         let upem = font.units_per_em().expect("font has units per em");
@@ -4819,9 +4819,54 @@ mod tests {
         assert!(!jp_font_parses(&[], 0));
         // And a real candidate, when one is installed here,
         // parses — the check must not reject everything.
-        if let Some((bytes, index)) = jp_font_source() {
-            assert!(jp_font_parses(&bytes, index));
+        if let Some(source) = jp_font_source() {
+            assert!(jp_font_parses(&source.bytes, 0));
         }
+    }
+
+    #[test]
+    fn jp_font_collection_is_repacked_as_a_valid_single_face() {
+        let Some(source) = jp_font_source() else {
+            return;
+        };
+        assert_ne!(source.bytes.get(..4), Some(b"ttcf".as_slice()));
+        assert!(jp_font_parses(&source.bytes, 0));
+        assert_eq!(sfnt_checksum(&source.bytes), 0xB1B0AFBA);
+        if source.path.to_ascii_lowercase().ends_with(".ttc") {
+            assert!(
+                source.bytes.len() < source.original_size,
+                "a TTC face should be smaller than its collection"
+            );
+        }
+    }
+
+    #[test]
+    fn jp_font_collection_extraction_supports_nonzero_face_indices() {
+        let Some(collection) = JP_FONT_CANDIDATES.iter().find_map(|candidate| {
+            let bytes = std::fs::read(candidate.path).ok()?;
+            (bytes.get(..4) == Some(b"ttcf".as_slice())
+                && read_u32_be(&bytes, 8).is_some_and(|faces| faces > 1))
+            .then_some(bytes)
+        }) else {
+            return;
+        };
+        let original = ab_glyph::FontVec::try_from_vec_and_index(collection.clone(), 1)
+            .expect("the second collection face should parse");
+        let extracted =
+            jp_font_face_bytes(&collection, 1).expect("the second collection face should extract");
+        assert_eq!(sfnt_checksum(&extracted), 0xB1B0AFBA);
+        let standalone = ab_glyph::FontVec::try_from_vec_and_index(extracted, 0)
+            .expect("the extracted second face should parse standalone");
+        use ab_glyph::Font as _;
+        let original_glyph = original.glyph_id('あ');
+        let extracted_glyph = standalone.glyph_id('あ');
+        assert_eq!(original_glyph, extracted_glyph);
+        assert!(
+            (original.h_advance_unscaled(original_glyph)
+                - standalone.h_advance_unscaled(extracted_glyph))
+            .abs()
+                < 0.001
+        );
     }
 
     #[test]
@@ -4850,7 +4895,6 @@ mod tests {
             "five kana at 14 px should lay out near 70 px wide, got {width}"
         );
     }
-
 }
 
 /// Whether a destination host refers to this machine: a loopback or
@@ -4927,8 +4971,8 @@ fn destination_from_file(path: &Path, port: u16) -> DestinationConfig {
 #[cfg(windows)]
 fn pick_file_dialog() -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-        OFN_PATHMUSTEXIST,
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
     };
 
     let mut buffer = vec![0u16; 32768];
@@ -4942,10 +4986,7 @@ fn pick_file_dialog() -> Option<PathBuf> {
     if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
         return None;
     }
-    let len = buffer
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(buffer.len());
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
 }
 
@@ -4967,6 +5008,12 @@ fn pick_file_dialog() -> Option<PathBuf> {
 struct JpFontCandidate {
     path: &'static str,
     index: u32,
+}
+
+struct JpFontSource {
+    bytes: Vec<u8>,
+    path: &'static str,
+    original_size: usize,
 }
 
 const JP_FONT_CANDIDATES: &[JpFontCandidate] = &[
@@ -5016,6 +5063,173 @@ fn jp_font_parses(bytes: &[u8], index: u32) -> bool {
     ab_glyph::FontRef::try_from_slice_and_index(bytes, index).is_ok()
 }
 
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    Some(u16::from_be_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    Some(u32::from_be_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+fn write_u16_be(bytes: &mut [u8], offset: usize, value: u16) -> Option<()> {
+    let end = offset.checked_add(2)?;
+    bytes
+        .get_mut(offset..end)?
+        .copy_from_slice(&value.to_be_bytes());
+    Some(())
+}
+
+fn write_u32_be(bytes: &mut [u8], offset: usize, value: u32) -> Option<()> {
+    let end = offset.checked_add(4)?;
+    bytes
+        .get_mut(offset..end)?
+        .copy_from_slice(&value.to_be_bytes());
+    Some(())
+}
+
+/// Returns the selected face as an ordinary standalone SFNT font. TTC
+/// table offsets are collection-relative, so handing the whole collection
+/// to epaint keeps every face's tables resident. Repacking copies only this
+/// face's tables and recalculates the SFNT checksums before registration.
+fn jp_font_face_bytes(bytes: &[u8], index: u32) -> Option<Vec<u8>> {
+    if bytes.get(..4) != Some(b"ttcf".as_slice()) {
+        return (index == 0).then(|| bytes.to_vec());
+    }
+
+    const TTC_HEADER_LEN: usize = 12;
+    const SFNT_HEADER_LEN: usize = 12;
+    const SFNT_TABLE_RECORD_LEN: usize = 16;
+    const CHECKSUM_MAGIC: u32 = 0xB1B0AFBA;
+
+    let version = read_u32_be(bytes, 4)?;
+    if version != 0x0001_0000 && version != 0x0002_0000 {
+        return None;
+    }
+    let face_count = usize::try_from(read_u32_be(bytes, 8)?).ok()?;
+    let face_index = usize::try_from(index).ok()?;
+    if face_count == 0 || face_index >= face_count {
+        return None;
+    }
+    let offset_entry = TTC_HEADER_LEN.checked_add(face_index.checked_mul(4)?)?;
+    let sfnt_offset = usize::try_from(read_u32_be(bytes, offset_entry)?).ok()?;
+    let sfnt_header_end = sfnt_offset.checked_add(SFNT_HEADER_LEN)?;
+    let sfnt_header = bytes.get(sfnt_offset..sfnt_header_end)?;
+    let table_count = usize::from(read_u16_be(sfnt_header, 4)?);
+    if table_count == 0 {
+        return None;
+    }
+    let source_directory_len = table_count.checked_mul(SFNT_TABLE_RECORD_LEN)?;
+    let source_directory_start = sfnt_header_end;
+    let source_directory_end = source_directory_start.checked_add(source_directory_len)?;
+    let source_directory = bytes.get(source_directory_start..source_directory_end)?;
+
+    struct Table<'a> {
+        tag: [u8; 4],
+        data: &'a [u8],
+    }
+
+    let mut tables = Vec::with_capacity(table_count);
+    for record in source_directory.chunks_exact(SFNT_TABLE_RECORD_LEN) {
+        let tag: [u8; 4] = record.get(..4)?.try_into().ok()?;
+        // DSIG signatures are invalidated by rewriting the face's directory
+        // and checksums; the signature table is optional and not used to
+        // render glyphs, so omit it from the standalone font.
+        if &tag == b"DSIG" {
+            continue;
+        }
+        let table_offset = usize::try_from(read_u32_be(record, 8)?).ok()?;
+        let table_len = usize::try_from(read_u32_be(record, 12)?).ok()?;
+        let table_end = table_offset.checked_add(table_len)?;
+        tables.push(Table {
+            tag,
+            data: bytes.get(table_offset..table_end)?,
+        });
+    }
+    tables.sort_unstable_by_key(|table| table.tag);
+    let head_index = tables.iter().position(|table| &table.tag == b"head")?;
+    if tables[head_index].data.len() < 12 {
+        return None;
+    }
+
+    let output_table_count = u16::try_from(tables.len()).ok()?;
+    let output_directory_len = tables.len().checked_mul(SFNT_TABLE_RECORD_LEN)?;
+    let output_data_start = SFNT_HEADER_LEN.checked_add(output_directory_len)?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(output_data_start).ok()?;
+    output.resize(output_data_start, 0);
+    output.get_mut(..4)?.copy_from_slice(sfnt_header.get(..4)?);
+    write_u16_be(&mut output, 4, output_table_count)?;
+
+    let search_power = if tables.is_empty() {
+        0
+    } else {
+        1usize << (usize::BITS - 1 - tables.len().leading_zeros())
+    };
+    write_u16_be(
+        &mut output,
+        6,
+        u16::try_from(search_power.checked_mul(16)?).ok()?,
+    )?;
+    write_u16_be(
+        &mut output,
+        8,
+        u16::try_from(search_power.trailing_zeros()).ok()?,
+    )?;
+    write_u16_be(
+        &mut output,
+        10,
+        u16::try_from(
+            tables
+                .len()
+                .checked_mul(16)?
+                .checked_sub(search_power.checked_mul(16)?)?,
+        )
+        .ok()?,
+    )?;
+
+    let mut head_adjustment_offset = None;
+    for (table_index, table) in tables.iter().enumerate() {
+        while output.len() % 4 != 0 {
+            output.push(0);
+        }
+        let table_offset = u32::try_from(output.len()).ok()?;
+        let table_len = u32::try_from(table.data.len()).ok()?;
+        let data_start = output.len();
+        output.try_reserve(table.data.len()).ok()?;
+        output.extend_from_slice(table.data);
+        if table_index == head_index {
+            let adjustment = data_start.checked_add(8)?;
+            write_u32_be(&mut output, adjustment, 0)?;
+            head_adjustment_offset = Some(adjustment);
+        }
+        let data_end = output.len();
+        let record_offset =
+            SFNT_HEADER_LEN.checked_add(table_index.checked_mul(SFNT_TABLE_RECORD_LEN)?)?;
+        output
+            .get_mut(record_offset..record_offset.checked_add(4)?)?
+            .copy_from_slice(&table.tag);
+        let table_checksum = sfnt_checksum(output.get(data_start..data_end)?);
+        write_u32_be(&mut output, record_offset + 4, table_checksum)?;
+        write_u32_be(&mut output, record_offset + 8, table_offset)?;
+        write_u32_be(&mut output, record_offset + 12, table_len)?;
+    }
+
+    let head_adjustment_offset = head_adjustment_offset?;
+    let adjustment = CHECKSUM_MAGIC.wrapping_sub(sfnt_checksum(&output));
+    write_u32_be(&mut output, head_adjustment_offset, adjustment)?;
+    (sfnt_checksum(&output) == CHECKSUM_MAGIC).then_some(output)
+}
+
+fn sfnt_checksum(bytes: &[u8]) -> u32 {
+    bytes.chunks(4).fold(0u32, |sum, chunk| {
+        let mut word = [0; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        sum.wrapping_add(u32::from_be_bytes(word))
+    })
+}
+
 /// Reads the first candidate font file that exists AND parses
 /// at its face index, with the index. A file that reads but
 /// does not parse is skipped (and logged, when a logger is
@@ -5023,17 +5237,31 @@ fn jp_font_parses(bytes: &[u8], index: u32) -> bool {
 /// the font guard tests call; production goes through
 /// jp_font_definitions with the logger.
 #[cfg(test)]
-fn jp_font_source() -> Option<(Vec<u8>, u32)> {
+fn jp_font_source() -> Option<JpFontSource> {
     jp_font_source_logged(None)
 }
 
-fn jp_font_source_logged(logger: Option<&Logger>) -> Option<(Vec<u8>, u32)> {
+fn jp_font_source_logged(logger: Option<&Logger>) -> Option<JpFontSource> {
     for candidate in JP_FONT_CANDIDATES {
-        let Ok(bytes) = std::fs::read(candidate.path) else {
+        let Ok(source_bytes) = std::fs::read(candidate.path) else {
             continue;
         };
-        if jp_font_parses(&bytes, candidate.index) {
-            return Some((bytes, candidate.index));
+        let original_size = source_bytes.len();
+        let Some(bytes) = jp_font_face_bytes(&source_bytes, candidate.index) else {
+            if let Some(logger) = logger {
+                logger.push(i18n::tf(
+                    "log.font.candidate_skipped",
+                    &[("path", candidate.path)],
+                ));
+            }
+            continue;
+        };
+        if jp_font_parses(&bytes, 0) {
+            return Some(JpFontSource {
+                bytes,
+                path: candidate.path,
+                original_size,
+            });
         }
         if let Some(logger) = logger {
             logger.push(i18n::tf(
@@ -5046,13 +5274,22 @@ fn jp_font_source_logged(logger: Option<&Logger>) -> Option<(Vec<u8>, u32)> {
 }
 
 fn jp_font_definitions(logger: Option<&Logger>) -> Option<egui::FontDefinitions> {
-    let (bytes, index) = jp_font_source_logged(logger)?;
-    let mut data = egui::FontData::from_owned(bytes);
-    data.index = index;
+    let source = jp_font_source_logged(logger)?;
+    if let Some(logger) = logger {
+        let size = source.bytes.len().to_string();
+        let original_size = source.original_size.to_string();
+        logger.push(i18n::tf(
+            "log.font.loaded",
+            &[
+                ("path", source.path),
+                ("size", &size),
+                ("original_size", &original_size),
+            ],
+        ));
+    }
+    let data = egui::FontData::from_owned(source.bytes);
     let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("jp_font".to_owned(), data.into());
+    fonts.font_data.insert("jp_font".to_owned(), data.into());
     fonts
         .families
         .entry(egui::FontFamily::Proportional)
