@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use sysinfo::System;
+use sysinfo::{ProcessRefreshKind, System};
 
 use crate::i18n;
 use crate::logger::Logger;
@@ -185,7 +185,11 @@ fn wait_for_stop(stop_rx: &mpsc::Receiver<()>, interval: Duration) -> bool {
 }
 
 fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
-    sys.refresh_processes();
+    // Detection needs process names only. `refresh_processes()` also
+    // reads memory, CPU, disk usage and executable paths for every
+    // process; keeping those details in this long-lived watcher adds
+    // startup and resident-memory cost without changing any result.
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
 
     let mut oculus = false;
     let mut steamvr_running = false;
@@ -496,6 +500,17 @@ mod tests {
         let connected = tailer.connected;
         let _ = std::fs::remove_dir_all(&dir);
         connected
+    }
+
+    #[test]
+    fn name_only_refresh_keeps_process_names_available() {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessRefreshKind::new());
+        let current_pid = sysinfo::Pid::from_u32(std::process::id());
+        let process = sys
+            .process(current_pid)
+            .expect("the current process should be present after refresh");
+        assert!(!process.name().is_empty());
     }
 
     #[test]
