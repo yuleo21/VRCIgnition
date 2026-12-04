@@ -33,3 +33,25 @@ fn gui_request_hands_off_when_no_exit_is_pending() {
 fn runtime_continues_when_neither_request_is_pending() {
     assert_eq!(decide_headless_flow(false, false), HeadlessFlow::Continue);
 }
+
+#[test]
+fn setup_exit_during_gui_handoff_uses_headless_cleanup() {
+    assert!(
+        exit_lifecycle::should_cleanup_gui_handoff_headlessly(true, true),
+        "the handoff child must adopt and stop handed-off apps without starting the GUI"
+    );
+}
+
+#[test]
+fn normal_gui_handoff_still_starts_the_gui() {
+    assert!(!exit_lifecycle::should_cleanup_gui_handoff_headlessly(
+        true, false
+    ));
+}
+
+#[test]
+fn an_exit_request_without_handoff_does_not_take_the_cleanup_route() {
+    assert!(!exit_lifecycle::should_cleanup_gui_handoff_headlessly(
+        false, true
+    ));
+}

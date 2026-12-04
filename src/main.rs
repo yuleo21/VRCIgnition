@@ -138,7 +138,20 @@ fn main() {
 
     match mode {
         StartupMode::Gui { handoff, .. } => {
-            if let Err(err) = run_gui(handoff) {
+            // A headless-to-GUI handoff may race with Setup asking the
+            // runtime to exit. The child still has to adopt and stop the
+            // handed-off apps, but should not initialize the GUI just to
+            // close it immediately afterward.
+            let setup_exit_pending = handoff.is_some() && instance::exit_request_is_signaled();
+            let result = if crate::exit_lifecycle::should_cleanup_gui_handoff_headlessly(
+                handoff.is_some(),
+                setup_exit_pending,
+            ) {
+                headless::run(handoff)
+            } else {
+                run_gui(handoff).map_err(|err| err.to_string())
+            };
+            if let Err(err) = result {
                 eprintln!("{err}");
                 std::process::exit(1);
             }
