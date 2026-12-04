@@ -24,7 +24,6 @@
 //! same delay, cancellation, and manual-supersede rules. See
 //! `evaluate_conditions`.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::config::{ConditionRule, Requirement, TriggerAction};
@@ -127,13 +126,19 @@ pub struct ConditionOutcome {
 pub struct TriggerScheduler {
     pending: Vec<PendingTrigger>,
     rule_pending: Vec<PendingRuleAction>,
-    /// The last evaluated truth of each rule's condition, by
-    /// (app, rule id). A rule absent here has not been evaluated
-    /// yet: its first evaluation only records the truth, so a
-    /// condition that already holds when the app starts (or when
-    /// the rule is created) is the baseline and does not fire; it
-    /// fires on the next false-to-true transition.
-    rule_states: HashMap<(u64, String), bool>,
+    /// The last evaluated truth of each rule's condition, grouped by
+    /// app and keyed by rule id. A rule absent here has not been
+    /// evaluated yet: its first evaluation only records the truth,
+    /// so a condition that already holds at startup (or creation) is
+    /// the baseline and does not fire until the next false-to-true edge.
+    rule_states: Vec<RuleState>,
+}
+
+#[derive(Debug)]
+struct RuleState {
+    entry_id: u64,
+    rule_id: String,
+    holds: bool,
 }
 
 impl TriggerScheduler {
@@ -198,28 +203,31 @@ impl TriggerScheduler {
     /// action is cancelled. Editing a rule's action or delay while
     /// its action waits drops the waiting entry (built from the old
     /// values); the edited rule fires on its next edge.
-    pub fn evaluate_conditions<'a>(
+    pub fn evaluate_conditions<'a, I>(
         &mut self,
-        rules: impl IntoIterator<Item = (u64, &'a ConditionRule)>,
+        rules: I,
         states: SourceStates,
         context: &str,
         now: Duration,
-    ) -> ConditionOutcome {
-        let rules: Vec<(u64, &ConditionRule)> = rules.into_iter().collect();
-        let current: Vec<(u64, String)> = rules
-            .iter()
-            .map(|(entry_id, rule)| (*entry_id, rule.id.clone()))
-            .collect();
-        self.rule_states.retain(|key, _| current.contains(key));
+    ) -> ConditionOutcome
+    where
+        I: IntoIterator<Item = (u64, &'a ConditionRule)>,
+        I::IntoIter: Clone,
+    {
+        let rules = rules.into_iter();
+        self.rule_states.retain(|state| {
+            rules.clone().any(|(entry_id, rule)| {
+                entry_id == state.entry_id && rule.id.as_str() == state.rule_id.as_str()
+            })
+        });
         self.rule_pending.retain(|p| {
-            current
-                .iter()
-                .any(|(entry_id, rule_id)| *entry_id == p.entry_id && *rule_id == p.rule_id)
+            rules.clone().any(|(entry_id, rule)| {
+                entry_id == p.entry_id && rule.id.as_str() == p.rule_id.as_str()
+            })
         });
 
         let mut outcome = ConditionOutcome::default();
         for (entry_id, rule) in rules {
-            let key = (entry_id, rule.id.clone());
             // A waiting entry built from values the rule no longer
             // has (the user edited the action or the delay) is
             // dropped, not run.
@@ -229,7 +237,20 @@ impl TriggerScheduler {
                     && (p.action != rule.action || p.delay_secs != rule.delay_secs))
             });
             let holds = condition_holds(rule, states);
-            let was = self.rule_states.insert(key, holds);
+            let was = if let Some(state) = self.rule_states.iter_mut().find(|state| {
+                state.entry_id == entry_id && state.rule_id.as_str() == rule.id.as_str()
+            }) {
+                let was = state.holds;
+                state.holds = holds;
+                Some(was)
+            } else {
+                self.rule_states.push(RuleState {
+                    entry_id,
+                    rule_id: rule.id.clone(),
+                    holds,
+                });
+                None
+            };
             match was {
                 // First evaluation: record the baseline, never fire.
                 None => {}
@@ -313,7 +334,7 @@ impl TriggerScheduler {
     /// from the states at apply time, not from an edge the draft
     /// edits straddled.
     pub fn forget_app_rule_states(&mut self, entry_id: u64) {
-        self.rule_states.retain(|(id, _), _| *id != entry_id);
+        self.rule_states.retain(|state| state.entry_id != entry_id);
     }
 
     /// Time until the next deadline, for scheduling a repaint; None

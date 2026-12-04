@@ -1806,17 +1806,18 @@ impl OscRelayApp {
             steamvr: status.steamvr_running,
             vrchat: status.vrchat_running,
         };
-        let context = i18n::t("row.conditions").to_string();
-        let rules: Vec<(u64, &ConditionRule)> = self
+        // The translation table is process-lifetime storage; borrow
+        // this label instead of allocating a new String every frame.
+        let context = i18n::t("row.conditions");
+        let rules = self
             .destinations
             .iter()
-            .flat_map(|d| d.config.conditions.iter().map(move |r| (d.id, r)))
-            .collect();
+            .flat_map(|d| d.config.conditions.iter().map(move |r| (d.id, r)));
         // An empty set is fine to pass: it reconciles the state of
         // rules and apps that were deleted since the last frame.
         let outcome =
             self.trigger_scheduler
-                .evaluate_conditions(rules, states, &context, self.trigger_now());
+                .evaluate_conditions(rules, states, context, self.trigger_now());
         for item in &outcome.scheduled {
             if let Some(entry) = self.destinations.iter().find(|d| d.id == item.entry_id) {
                 let seconds = item.delay_secs.to_string();
@@ -1824,7 +1825,7 @@ impl OscRelayApp {
                     "log.app.trigger_delayed",
                     &[
                         ("name", &entry.config.name),
-                        ("context", &context),
+                        ("context", context),
                         ("action", item.action.label()),
                         ("seconds", &seconds),
                     ],
