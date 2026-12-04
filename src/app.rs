@@ -4850,6 +4850,17 @@ mod tests {
     }
 
     #[test]
+    fn jp_font_data_clone_borrows_the_same_static_buffer() {
+        let data = jp_font_data(vec![0, 1, 2, 3, 4]);
+        let original_pointer = data.font.as_ptr();
+        assert!(matches!(&data.font, std::borrow::Cow::Borrowed(_)));
+
+        let cloned = data.clone();
+        assert!(matches!(&cloned.font, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(cloned.font.as_ptr(), original_pointer);
+    }
+
+    #[test]
     fn jp_font_face_parses_with_full_width_kana_advance() {
         // Uses the same candidate list and face index as the app. Skips on
         // machines with none of the candidate fonts installed.
@@ -5058,12 +5069,10 @@ fn pick_file_dialog() -> Option<PathBuf> {
     None
 }
 
-/// Whether font bytes parse as a font at the given face index,
-/// checked with the same parser epaint will use. A candidate
-/// file that reads but does not parse (corrupt, or not a font at
-/// all) must never reach egui: epaint builds its faces from the
-/// registered data at the first layout, and bad data there is a
-/// startup failure, not a fallback.
+/// Whether font bytes pass ab_glyph's preflight parser at the given face
+/// index. epaint 0.34.3 uses skrifa instead, so this reduces obviously bad
+/// candidates but does not guarantee that epaint will accept the font; its
+/// face construction can still fail when the registered font is first used.
 /// One Japanese font candidate: a font file and the face index inside it.
 /// The Windows Japanese fonts ship as .ttc collections, and egui picks the
 /// face by index, so the index is part of the candidate. Index 0 is the
@@ -5350,7 +5359,7 @@ fn jp_font_definitions(logger: Option<&Logger>) -> Option<egui::FontDefinitions>
             ],
         ));
     }
-    let data = egui::FontData::from_owned(source.bytes);
+    let data = jp_font_data(source.bytes);
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("jp_font".to_owned(), data.into());
     fonts
@@ -5364,6 +5373,12 @@ fn jp_font_definitions(logger: Option<&Logger>) -> Option<egui::FontDefinitions>
         .or_default()
         .push("jp_font".to_owned());
     Some(fonts)
+}
+
+/// Keeps the extracted font bytes for the process lifetime as a borrowed
+/// static slice, so epaint's FontData clones do not duplicate the allocation.
+fn jp_font_data(bytes: Vec<u8>) -> egui::FontData {
+    egui::FontData::from_static(Box::leak(bytes.into_boxed_slice()))
 }
 
 fn setup_fonts(ctx: &egui::Context, logger: &Logger) {
