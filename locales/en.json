@@ -205,7 +205,7 @@
   "settings.language": "Language",
   "settings.language_auto": "Auto",
   "settings.minimize_to_tray": "Minimize to tray on close",
-  "settings.minimize_to_tray_hover": "Closing the window hides it to the tray; use the tray icon menu's \"Exit\" to quit.",
+  "settings.minimize_to_tray_hover": "On by default. Closing the window hides it to the tray while monitoring continues; use the tray icon menu's \"Exit\" to quit.",
   "settings.open_folder": "Open Folder",
   "settings.open_folder_hover": "Open the folder containing the config file in Explorer",
   "settings.quit": "Quit",

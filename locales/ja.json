@@ -205,7 +205,7 @@
   "settings.language": "言語",
   "settings.language_auto": "自動",
   "settings.minimize_to_tray": "閉じたらトレイに最小化",
-  "settings.minimize_to_tray_hover": "ウィンドウを閉じるとトレイに隠れます。終了はトレイアイコンのメニューから行います",
+  "settings.minimize_to_tray_hover": "標準でオンです。ウィンドウを閉じても監視は続き、トレイに隠れます。終了はトレイアイコンのメニューから行います",
   "settings.open_folder": "フォルダを開く",
   "settings.open_folder_hover": "設定ファイルのあるフォルダをエクスプローラで開きます",
   "settings.quit": "終了",

@@ -290,6 +290,7 @@ pub struct OscRelayApp {
     stop_apps_on_exit: bool,
     start_on_login: bool,
     minimize_to_tray: bool,
+    tray_close_default_migrated: bool,
     // Tray icon thread, present only while minimize_to_tray is on and
     // the icon was created. Runtime state only.
     tray: Option<TrayIcon>,
@@ -471,6 +472,7 @@ impl OscRelayApp {
         // Profiles reference apps by id; configs written before
         // profiles existed have none, so assign them now and save
         // once at startup (the debounced save below).
+        let config_needs_save = loaded.needs_save;
         let ids_assigned = loaded.config.assign_missing_ids();
         // A hand-edited config can mark several profiles default;
         // only the first may stay default (the panel launches the
@@ -582,6 +584,7 @@ impl OscRelayApp {
             stop_apps_on_exit,
             start_on_login,
             minimize_to_tray,
+            tray_close_default_migrated: loaded.config.tray_close_default_migrated,
             tray: None,
             tray_channel: Arc::new(TrayChannel::new()),
             allow_exit: AtomicBool::new(false),
@@ -622,7 +625,7 @@ impl OscRelayApp {
             balloon_shown_for: None,
         };
 
-        if ids_assigned > 0 || defaults_normalized {
+        if ids_assigned > 0 || defaults_normalized || config_needs_save {
             app.mark_config_dirty();
         }
 
@@ -774,6 +777,7 @@ impl OscRelayApp {
             stop_apps_on_exit: self.stop_apps_on_exit,
             start_on_login: self.start_on_login,
             minimize_to_tray: self.minimize_to_tray,
+            tray_close_default_migrated: self.tray_close_default_migrated,
             last_update_check_unix: self.last_update_check_unix,
             dismissed_update_version: self.dismissed_update_version.clone(),
             ui_language: self.ui_language.clone(),

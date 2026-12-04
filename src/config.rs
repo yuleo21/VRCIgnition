@@ -80,6 +80,9 @@ fn default_true() -> bool {
     true
 }
 
+fn default_minimize_to_tray() -> bool {
+    cfg!(windows)
+}
 /// A trigger delay of 0 means "run at once" and is the default, so
 /// the field stays out of the saved file while it is 0: config files
 /// written before delays existed load and save back unchanged.
@@ -338,15 +341,19 @@ pub struct AppConfig {
     // load as false.
     #[serde(default)]
     pub auto_start_relay: bool,
-    // All three default to off: closing the launcher leaves launched
-    // apps running, nothing is written to the registry, and closing the
-    // window exits. Config files without these fields load as false.
+    // Stop-on-exit and start-on-login stay off by default. On Windows,
+    // closing to the tray is the default; old configs get a one-time
+    // migration so closing the window keeps monitoring in the background.
     #[serde(default)]
     pub stop_apps_on_exit: bool,
     #[serde(default)]
     pub start_on_login: bool,
-    #[serde(default)]
+    #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
+    // Missing in configs from before close-to-tray became the default.
+    // Once migrated, a saved false is an intentional opt-out.
+    #[serde(default)]
+    pub tray_close_default_migrated: bool,
     // Optional IPv4 address the OSCQuery fallback advertises instead of
     // the automatically detected one (multi-NIC / VPN setups). Empty
     // means automatic. Config files without this field load as empty.
@@ -498,7 +505,8 @@ impl Default for AppConfig {
             auto_start_relay: false,
             stop_apps_on_exit: false,
             start_on_login: false,
-            minimize_to_tray: false,
+            minimize_to_tray: cfg!(windows),
+            tray_close_default_migrated: true,
             advertised_address_override: String::new(),
             last_update_check_unix: 0,
             dismissed_update_version: String::new(),
@@ -539,6 +547,7 @@ pub struct LoadResult {
     pub config: AppConfig,
     pub path: PathBuf,
     pub warning: Option<String>,
+    pub needs_save: bool,
 }
 
 /// A saved listen port of 9000 is ambiguous: the earliest build saved it
@@ -565,10 +574,20 @@ pub fn load_config() -> LoadResult {
     load_config_at(config_file_path())
 }
 
+fn migrate_tray_close_default(config: &mut AppConfig, tray_supported: bool) -> bool {
+    if !tray_supported || config.tray_close_default_migrated {
+        return false;
+    }
+    config.minimize_to_tray = true;
+    config.tray_close_default_migrated = true;
+    true
+}
+
 fn load_config_at(path: PathBuf) -> LoadResult {
     match std::fs::read_to_string(&path) {
         Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
             Ok(mut config) => {
+                let needs_save = migrate_tray_close_default(&mut config, cfg!(windows));
                 for destination in &mut config.destinations {
                     destination.migrate_legacy_triggers();
                 }
@@ -590,6 +609,7 @@ fn load_config_at(path: PathBuf) -> LoadResult {
                     config,
                     path,
                     warning,
+                    needs_save,
                 }
             }
             Err(err) => {
@@ -617,6 +637,7 @@ fn load_config_at(path: PathBuf) -> LoadResult {
                             ("note", &backup_note),
                         ],
                     )),
+                    needs_save: false,
                 }
             }
         },
@@ -624,6 +645,7 @@ fn load_config_at(path: PathBuf) -> LoadResult {
             config: AppConfig::default(),
             path,
             warning: None,
+            needs_save: false,
         },
         Err(err) => LoadResult {
             config: AppConfig::default(),
@@ -635,6 +657,7 @@ fn load_config_at(path: PathBuf) -> LoadResult {
                     ("error", &err.to_string()),
                 ],
             )),
+            needs_save: false,
         },
     }
 }
@@ -945,19 +968,45 @@ mod tests {
     }
 
     #[test]
-    fn new_feature_flags_default_to_off() {
+    fn feature_flags_keep_their_platform_defaults() {
         let raw = r#"{"listen_port": 9001, "destinations": [{"name": "App"}]}"#;
         let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
         assert!(!config.stop_apps_on_exit);
         assert!(!config.start_on_login);
-        assert!(!config.minimize_to_tray);
+        assert_eq!(config.minimize_to_tray, cfg!(windows));
+        assert!(!config.tray_close_default_migrated);
         assert!(!config.destinations[0].start_on_launch);
 
         let defaults = AppConfig::default();
         assert!(!defaults.stop_apps_on_exit);
         assert!(!defaults.start_on_login);
-        assert!(!defaults.minimize_to_tray);
+        assert_eq!(defaults.minimize_to_tray, cfg!(windows));
+        assert!(defaults.tray_close_default_migrated);
         assert!(!DestinationConfig::default().start_on_launch);
+    }
+
+    #[test]
+    fn tray_close_default_migrates_once_and_preserves_later_opt_out() {
+        let mut config = AppConfig {
+            minimize_to_tray: false,
+            tray_close_default_migrated: false,
+            ..Default::default()
+        };
+        assert!(migrate_tray_close_default(&mut config, true));
+        assert!(config.minimize_to_tray);
+        assert!(config.tray_close_default_migrated);
+
+        config.minimize_to_tray = false;
+        assert!(!migrate_tray_close_default(&mut config, true));
+        assert!(!config.minimize_to_tray);
+
+        let mut non_windows_config = AppConfig {
+            minimize_to_tray: false,
+            tray_close_default_migrated: false,
+            ..Default::default()
+        };
+        assert!(!migrate_tray_close_default(&mut non_windows_config, false));
+        assert!(!non_windows_config.tray_close_default_migrated);
     }
 
     #[test]
@@ -966,12 +1015,14 @@ mod tests {
             "stop_apps_on_exit": true,
             "start_on_login": true,
             "minimize_to_tray": true,
+            "tray_close_default_migrated": true,
             "destinations": [{"name": "App", "start_on_launch": true}]
         }"#;
         let config: AppConfig = serde_json::from_str(raw).expect("config must load");
         assert!(config.stop_apps_on_exit);
         assert!(config.start_on_login);
         assert!(config.minimize_to_tray);
+        assert!(config.tray_close_default_migrated);
         assert!(config.destinations[0].start_on_launch);
 
         let saved = serde_json::to_string(&config).expect("serialize");
@@ -979,6 +1030,7 @@ mod tests {
         assert!(reloaded.stop_apps_on_exit);
         assert!(reloaded.start_on_login);
         assert!(reloaded.minimize_to_tray);
+        assert!(reloaded.tray_close_default_migrated);
         assert!(reloaded.destinations[0].start_on_launch);
     }
 
