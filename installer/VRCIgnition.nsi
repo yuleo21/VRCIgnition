@@ -248,12 +248,17 @@ Var KeepSettingsCheck ; the keep-settings page's checkbox handle
     ; this script. OpenEvent failing — an older app, or the
     ; app exited between the prompt and here — drops straight
     ; to the close signal below.
-    System::Call 'kernel32::OpenEvent(i 0x0002, i 0, t "Local\VRCIgnitionExitRequest") i .r0'
+    ; System::Call resolves exported names literally; use OpenEventW,
+    ; not the C header's encoding-neutral OpenEvent alias.
+    System::Call 'kernel32::OpenEventW(i 0x0002, i 0, t "Local\VRCIgnitionExitRequest") i .r0'
     ${If} $0 == 0
       Goto ensure_close_signal
     ${EndIf}
-    System::Call 'kernel32::SetEvent(i $0)'
+    System::Call 'kernel32::SetEvent(i $0) i .r1'
     System::Call 'kernel32::CloseHandle(i $0)'
+    ${If} $1 == 0
+      Goto ensure_close_signal
+    ${EndIf}
     StrCpy $9 0
   ensure_event_wait:
     !insertmacro APP_RUNNING event

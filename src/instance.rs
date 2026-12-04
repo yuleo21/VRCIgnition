@@ -272,6 +272,38 @@ fn exit_request_loop(
     }
 }
 
+/// Creates the same named event for a headless runtime. Unlike the GUI
+/// handler, a headless process has no eframe window to wake: Setup's
+/// request sets its service stop flag so normal shutdown can stop
+/// launched apps, the tray, the relay, and the process watcher.
+#[cfg(windows)]
+pub fn spawn_headless_exit_request_watcher(
+    stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+    let name = wide_name(EXIT_EVENT_NAME);
+    // Auto-reset and initially unset, matching the GUI's exit event.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return;
+    }
+    let handle = handle as usize;
+    let _ = EXIT_EVENT_HANDLE.set(handle);
+    std::thread::spawn(move || {
+        if unsafe { WaitForSingleObject(handle as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
+            stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn spawn_headless_exit_request_watcher(
+    _stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+}
+
 #[cfg(not(windows))]
 pub fn spawn_exit_request_watcher(
     _channel: std::sync::Arc<crate::tray::TrayChannel>,

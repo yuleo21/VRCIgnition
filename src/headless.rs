@@ -84,6 +84,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         logger.push(&message);
         return Err(message);
     }
+    instance::spawn_headless_exit_request_watcher(Arc::clone(&stop_requested));
 
     logger.push(i18n::t("log.headless.started"));
 
