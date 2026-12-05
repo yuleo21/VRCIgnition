@@ -231,9 +231,7 @@ pub fn download(
     Err("update downloads are only available on Windows".to_string())
 }
 
-// ----------------------------------------------------------------
-// WinHTTP plumbing (Windows only)
-// ----------------------------------------------------------------
+// WinHTTP plumbing (Windows only).
 
 #[cfg(windows)]
 type HInternet = *mut std::ffi::c_void;

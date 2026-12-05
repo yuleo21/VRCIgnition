@@ -1034,7 +1034,7 @@ pub(crate) fn request_exit_installer(
 ///    only loading an atomic between sleeps — for up to
 ///    EXIT_LATCH_WAIT_MS. If the latch never comes, the window
 ///    is moved back to its real position and woken with the
-///    plain show, the delivery every earlier version used.
+///    plain show instead.
 #[cfg(windows)]
 fn exit_from_hidden(shared: &TrayShared, main: usize) {
     use std::time::{Duration, Instant};
@@ -1042,9 +1042,8 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
 
     let logger = &shared.logger;
     let channel = &shared.channel;
-    // Step 1: end a running guard, as the old exit hand-off
-    // did — its re-asserts are aimed at the hide's landing and
-    // would fight this activation.
+    // Step 1: end a running guard: its re-asserts are aimed
+    // at the hide's landing and would fight this activation.
     let guard_running = shared
         .guard
         .lock()
@@ -1395,8 +1394,7 @@ fn perform_handoff(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundatio
     // The settle re-assert, folded into the guard as its first
     // phase: if the initial attempt did not leave the target in
     // the foreground, assert it once more now, before the guard
-    // starts — the old in-line settle watch did exactly this
-    // when it saw the foreground elsewhere. It counts as the
+    // starts. It counts as the
     // guard's first re-assert, and it is not run through the
     // reaction rule: there is no switch to judge yet, only a
     // landing that has not happened.
@@ -1412,7 +1410,7 @@ fn perform_handoff(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundatio
     // cannot still be running in practice — a new hide requires
     // the window to have been shown again, which ends a guard —
     // but a leftover is ended rather than overwritten silently:
-    // its queued events belong to the old landing.
+    // its queued events belong to that landing.
     if let Ok(mut guard) = shared.guard.lock() {
         guard.active.take();
         guard.events.clear();

@@ -185,9 +185,8 @@ pub(crate) fn in_frame_focus_needed(outcome: ActivationOutcome) -> bool {
     outcome != ActivationOutcome::Foreground
 }
 
-/// How long the tray thread guards a completed hand-off. The
-/// theft this guards against landed after the old ~200 ms
-/// settle watch had ended, seconds after the hide; three
+/// How long the tray thread guards a completed hand-off. A
+/// foreground theft can land seconds after the hide; three
 /// seconds covers the observed cases without holding the
 /// foreground hostage for long.
 #[allow(dead_code)] // Used by the Windows guard; tests cover it everywhere.
