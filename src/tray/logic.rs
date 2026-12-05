@@ -215,9 +215,8 @@ pub(crate) const GUARD_MAX_REASSERTS: u32 = 5;
 /// second is generous; the bound exists so a wake that somehow
 /// produced no pass degrades to the historical delivery
 /// instead of leaving the app hidden forever. The wait holds
-/// no lock — it polls an atomic and sleeps — because a wait
-/// that starves the other thread is how the fix36 design
-/// deadlocked (see the module comment).
+/// no lock — it polls an atomic and sleeps — so it can never
+/// starve the app thread.
 #[allow(dead_code)] // Used by the Windows exit wake; tests cover it everywhere.
 pub(crate) const EXIT_LATCH_WAIT_MS: u32 = 1_000;
 

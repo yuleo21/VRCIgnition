@@ -1577,9 +1577,9 @@ impl eframe::App for OscRelayApp {
             // watching for this flag. Setting it here — in the
             // frame that latches the exit — is the whole of the
             // app's part in that sequence. Nothing here waits on
-            // the tray thread in return: the fix36 design had
-            // on_exit wait for a tray confirmation and deadlocked
-            // against the tray thread's own wake (see tray.rs).
+            // the tray thread in return: waiting for a tray
+            // confirmation would deadlock against the tray
+            // thread's own wake (see tray.rs).
             self.tray_channel.exit_latched.store(true, Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -2516,9 +2516,9 @@ impl eframe::App for OscRelayApp {
         // No exit hand-off is waited for here: a tray Exit out
         // of the hidden state runs its foreground sequence
         // entirely on the tray thread, before the wake that
-        // produced this exit (see tray.rs). The fix36 design
-        // waited here for the tray thread to confirm, and the
-        // wait deadlocked against the tray thread's own wake.
+        // produced this exit (see tray.rs). Waiting here for
+        // the tray thread to confirm would deadlock against the
+        // tray thread's own wake, so nothing is waited for.
         if let Some(tray) = self.tray.take() {
             tray.shutdown();
         }

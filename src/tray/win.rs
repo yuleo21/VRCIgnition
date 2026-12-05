@@ -1000,15 +1000,11 @@ pub(crate) fn request_exit_installer(
 
 /// A tray Exit picked while the window is hidden into the tray:
 /// the whole exit foreground sequence, run here in the menu
-/// pick's dispatch, with no round trip to the app. The fix36
-/// design split this across the two threads — the app
-/// snapshotted the candidates when it latched the exit, posted
-/// this thread a message, and waited in on_exit for the
-/// confirmation — and never ran: this thread was still inside
-/// the wake's cross-thread ShowWindow (whose synchronous
-/// exchange needs the app thread to keep pumping messages)
-/// while the app sat in that wait pumping none, so the request
-/// message was never dispatched (see the module comment). Here
+/// pick's dispatch, with no round trip to the app. Splitting
+/// the sequence across the two threads would deadlock: the
+/// wake's cross-thread calls need the app thread to keep
+/// pumping messages, while an app-side wait for a tray-thread
+/// confirmation would pump none. Here
 /// the order is chosen so nothing can starve:
 ///
 /// 1. A guard still running from the hide hand-off is ended
@@ -1085,11 +1081,9 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
     // original position so the fallback can restore it.
     let origin = wake_main_window_offscreen(shared, main);
     // Step 5: verify the app latched the exit. The poll holds
-    // no lock: the body only loads the flag and sleeps, so the
-    // app thread is never starved by this wait (the fix36
-    // deadlock was a wait on one side meeting a blocked call
-    // on the other; here neither side blocks the other — the
-    // wake above is asynchronous and this wait holds nothing).
+    // no lock: the body only loads the flag and sleeps, so
+    // neither side blocks the other — the wake above is
+    // asynchronous and this wait holds nothing.
     let started = Instant::now();
     let latched = loop {
         if channel
@@ -1157,16 +1151,13 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
 /// — while a normally visible window at an off-screen position
 /// takes the same paint path as every ordinary frame.) The
 /// show itself is ShowWindowAsync, which posts the request to
-/// the owning thread and returns at once: the synchronous
-/// ShowWindow is the call the fix36 exit died inside, and this
-/// thread must not make a call whose completion waits on the
-/// app thread again. The move is the one synchronous call
-/// left, and it runs while the app thread is in its ordinary
-/// event loop, before any exit processing begins — the same
-/// conditions under which this thread's other cross-thread
-/// calls (a Show's activation) have always completed; the
-/// fix36 stall needed the app parked mid-exit, which cannot
-/// happen before the exit has even been delivered. No window
+/// the owning thread and returns at once: this thread must not
+/// make a call on the exit path whose completion waits on the
+/// app thread. The move is the one synchronous call left, and
+/// it runs while the app thread is in its ordinary event loop,
+/// before any exit processing begins — the same conditions
+/// under which this thread's other cross-thread calls (a
+/// Show's activation) complete. No window
 /// geometry is persisted anywhere (the app keeps no position
 /// in its config and eframe persistence is not enabled), so
 /// the move cannot leak into the next launch.
@@ -1210,8 +1201,8 @@ fn wake_main_window_offscreen(shared: &TrayShared, main: usize) -> Option<(i32, 
 /// Unhides the main window and brings it to the foreground, in the
 /// tray thread, at the moment of the user's interaction — the only
 /// moment this process can hold the input-derived foreground
-/// right. The fix30 wake did a bare ShowWindow plus one unchecked
-/// SetForegroundWindow: ShowWindow alone never activates a window
+/// right. A bare ShowWindow plus one unchecked
+/// SetForegroundWindow is not enough: ShowWindow alone never activates a window
 /// for a background process, and for the shell-delivered clicks
 /// (double-click, select, balloon) the input went to Explorer, so
 /// this process holds no right of its own and the direct call is
@@ -1324,9 +1315,9 @@ fn pick_live_target(candidates: &[usize]) -> Option<usize> {
 /// first candidate — pinned target, then history — that still
 /// exists and still passes the eligibility test, through
 /// raise_foreground. Running after the hide is the point — an
-/// activation issued before it (the fix32 design) is overwritten
-/// when the hide lands and the OS runs its own foreground
-/// re-selection. Taking the snapshot consumes the pin: the
+/// activation issued before it is overwritten when the hide
+/// lands and the OS runs its own foreground re-selection.
+/// Taking the snapshot consumes the pin: the
 /// channel's pinned target is cleared here whatever the outcome,
 /// so a later hide without an intervening activation of the main
 /// window falls back to the live history head instead of reusing
@@ -1662,11 +1653,10 @@ fn end_guard(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWN
 /// paints nothing and runs no pass, so without the show the
 /// exit would never be observed at all. This plain form is the
 /// wake for an exit with the window up, and the fallback for
-/// the hidden exit's no-flash wake (see exit_from_hidden); the
-/// synchronous ShowWindow in it is exactly the call the fix36
-/// exit died inside when the hidden path still used it as the
-/// primary wake, which is why the hidden path now shows the
-/// window asynchronously and off-screen instead.
+/// the hidden exit's no-flash wake (see exit_from_hidden);
+/// the hidden path itself shows the window asynchronously and
+/// off-screen, because a synchronous show from the tray thread
+/// can stall against the app thread's exit processing.
 #[cfg(windows)]
 fn wake_main_window(shared: &TrayShared) {
     use windows_sys::Win32::Foundation::HWND;
