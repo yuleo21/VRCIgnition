@@ -670,6 +670,47 @@ fn load_config_at(path: PathBuf) -> LoadResult {
     }
 }
 
+
+/// Renames a config file that failed to parse to "<name>.bak" next to
+/// it, so a later save cannot overwrite it. Returns the backup path,
+/// or None when the rename failed.
+fn backup_broken_config(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    let backup = path.with_file_name(format!("{file_name}.bak"));
+    std::fs::rename(path, &backup).ok()?;
+    Some(backup)
+}
+
+pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(config).map_err(|err| {
+        i18n::tf(
+            "log.config.serialize_failed",
+            &[("error", &err.to_string())],
+        )
+    })?;
+    // Write to a temp file in the same directory and rename it over the
+    // target, so a crash mid-write cannot leave a truncated config.
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, json).map_err(|err| {
+        i18n::tf(
+            "log.config.save_failed",
+            &[
+                ("path", &tmp_path.display().to_string()),
+                ("error", &err.to_string()),
+            ],
+        )
+    })?;
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        i18n::tf(
+            "log.config.save_failed",
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &err.to_string()),
+            ],
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,44 +1415,4 @@ mod tests {
         assert_eq!(config.destinations[0].folder, "Ghost");
         assert!(!config.folders.iter().any(|f| f == "Ghost"));
     }
-}
-
-/// Renames a config file that failed to parse to "<name>.bak" next to
-/// it, so a later save cannot overwrite it. Returns the backup path,
-/// or None when the rename failed.
-fn backup_broken_config(path: &Path) -> Option<PathBuf> {
-    let file_name = path.file_name()?.to_str()?;
-    let backup = path.with_file_name(format!("{file_name}.bak"));
-    std::fs::rename(path, &backup).ok()?;
-    Some(backup)
-}
-
-pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(config).map_err(|err| {
-        i18n::tf(
-            "log.config.serialize_failed",
-            &[("error", &err.to_string())],
-        )
-    })?;
-    // Write to a temp file in the same directory and rename it over the
-    // target, so a crash mid-write cannot leave a truncated config.
-    let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, json).map_err(|err| {
-        i18n::tf(
-            "log.config.save_failed",
-            &[
-                ("path", &tmp_path.display().to_string()),
-                ("error", &err.to_string()),
-            ],
-        )
-    })?;
-    std::fs::rename(&tmp_path, path).map_err(|err| {
-        i18n::tf(
-            "log.config.save_failed",
-            &[
-                ("path", &path.display().to_string()),
-                ("error", &err.to_string()),
-            ],
-        )
-    })
 }

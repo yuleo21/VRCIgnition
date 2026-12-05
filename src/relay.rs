@@ -512,128 +512,6 @@ fn is_own_process_name(process_name: &str) -> bool {
     process_name.eq_ignore_ascii_case(without_ext)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn targets_updated_before_relay_starts_are_available_to_later_subscribers() {
-        let controller = RelayController::new(Logger::new(), None);
-        let targets = vec![RelayTarget::new(
-            "sink".to_string(),
-            "127.0.0.1".to_string(),
-            9002,
-            true,
-        )];
-
-        controller.update_targets(targets.clone());
-
-        assert_eq!(controller.targets_tx.borrow().clone(), targets);
-        let receiver = controller.targets_tx.subscribe();
-        assert_eq!(receiver.borrow().clone(), targets);
-    }
-
-    #[test]
-    fn relay_forwards_repeated_packets_and_stops_cleanly_after_receiving() {
-        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP sink");
-        sink.set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("set sink timeout");
-        let sink_port = sink.local_addr().expect("read sink address").port();
-
-        let port_probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe relay port");
-        let listen_port = port_probe.local_addr().expect("read probe address").port();
-        drop(port_probe);
-
-        let mut relay = RelayController::new(Logger::new(), None);
-        relay.update_targets(vec![RelayTarget::new(
-            "sink".to_string(),
-            "127.0.0.1".to_string(),
-            sink_port,
-            true,
-        )]);
-        assert!(matches!(relay.start(listen_port), StartOutcome::Started));
-
-        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind packet sender");
-        let destination = SocketAddr::from(([127, 0, 0, 1], listen_port));
-        let payloads: [&[u8]; 3] = [b"first packet", b"second packet", b"third packet"];
-        for payload in payloads {
-            sender.send_to(payload, destination).expect("send to relay");
-            let mut received = [0_u8; 64];
-            let (len, _) = sink
-                .recv_from(&mut received)
-                .expect("receive forwarded packet");
-            assert_eq!(&received[..len], payload);
-        }
-
-        relay.stop();
-        assert!(
-            std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], listen_port))).is_ok(),
-            "relay must release its UDP port after stopping"
-        );
-    }
-
-    #[test]
-    fn resolve_fills_localhost_and_keeps_literals() {
-        let mut targets = vec![
-            RelayTarget::new("host".to_string(), "localhost".to_string(), 9000, true),
-            RelayTarget::new("literal".to_string(), "192.0.2.1".to_string(), 9000, true),
-        ];
-        assert!(targets[0].resolved_ip.is_none());
-        let errors = resolve_target_ips(&mut targets);
-        assert!(errors.is_empty(), "errors: {errors:?}");
-        let addr = targets[0].resolved_ip.expect("localhost must resolve");
-        assert!(addr.ip().is_loopback());
-        // IPv4 is preferred when both families are returned.
-        assert!(addr.is_ipv4());
-        assert_eq!(addr.port(), 9000);
-        assert_eq!(
-            targets[1].resolved_ip,
-            Some(SocketAddr::from(([192, 0, 2, 1], 9000)))
-        );
-    }
-
-    #[test]
-    fn resolve_failure_keeps_none() {
-        // A label over 63 characters is not a valid DNS name (RFC
-        // 1035), so resolution fails locally on any resolver —
-        // including wildcard resolvers that answer every well-formed
-        // name.
-        let bad_host = format!("{}.example.com", "a".repeat(64));
-        let mut targets = vec![RelayTarget::new("bad".to_string(), bad_host, 9000, true)];
-        let errors = resolve_target_ips(&mut targets);
-        assert!(targets[0].resolved_ip.is_none());
-        assert_eq!(errors.len(), 1);
-    }
-
-    #[test]
-    fn osc_message_pads_address_and_type_tags() {
-        // "/ping" is 5 bytes: +NUL, padded to 8. Type tags "," + NUL,
-        // padded to 4.
-        assert_eq!(osc_message_no_args("/ping"), b"/ping\0\0\0,\0\0\0".to_vec());
-        // "/a" is 2 bytes: +NUL, padded to 4.
-        assert_eq!(osc_message_no_args("/a"), b"/a\0\0,\0\0\0".to_vec());
-        // An address already a multiple of 4 still gets its NUL and a
-        // full 4 bytes of padding.
-        let msg = osc_message_no_args("/avatar/change");
-        assert_eq!(msg.len(), 20);
-        assert_eq!(&msg[..14], b"/avatar/change");
-        assert_eq!(&msg[14..16], b"\0\0");
-        assert_eq!(&msg[16..], b",\0\0\0");
-    }
-
-    #[test]
-    fn local_host_detection() {
-        let lan = std::net::Ipv4Addr::new(192, 168, 1, 10);
-        assert!(is_local_host("127.0.0.1", lan));
-        assert!(is_local_host("localhost", lan));
-        assert!(is_local_host("LOCALHOST", lan));
-        assert!(is_local_host("0.0.0.0", lan));
-        assert!(is_local_host("::1", lan));
-        assert!(is_local_host("192.168.1.10", lan));
-        assert!(!is_local_host("192.168.1.20", lan));
-        assert!(!is_local_host("example.com", lan));
-    }
-}
 
 /// Fills in `resolved_ip` for targets named by host name, using std
 /// resolution. Literal addresses were already parsed by
@@ -931,5 +809,128 @@ async fn relay_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_updated_before_relay_starts_are_available_to_later_subscribers() {
+        let controller = RelayController::new(Logger::new(), None);
+        let targets = vec![RelayTarget::new(
+            "sink".to_string(),
+            "127.0.0.1".to_string(),
+            9002,
+            true,
+        )];
+
+        controller.update_targets(targets.clone());
+
+        assert_eq!(controller.targets_tx.borrow().clone(), targets);
+        let receiver = controller.targets_tx.subscribe();
+        assert_eq!(receiver.borrow().clone(), targets);
+    }
+
+    #[test]
+    fn relay_forwards_repeated_packets_and_stops_cleanly_after_receiving() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP sink");
+        sink.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set sink timeout");
+        let sink_port = sink.local_addr().expect("read sink address").port();
+
+        let port_probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe relay port");
+        let listen_port = port_probe.local_addr().expect("read probe address").port();
+        drop(port_probe);
+
+        let mut relay = RelayController::new(Logger::new(), None);
+        relay.update_targets(vec![RelayTarget::new(
+            "sink".to_string(),
+            "127.0.0.1".to_string(),
+            sink_port,
+            true,
+        )]);
+        assert!(matches!(relay.start(listen_port), StartOutcome::Started));
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind packet sender");
+        let destination = SocketAddr::from(([127, 0, 0, 1], listen_port));
+        let payloads: [&[u8]; 3] = [b"first packet", b"second packet", b"third packet"];
+        for payload in payloads {
+            sender.send_to(payload, destination).expect("send to relay");
+            let mut received = [0_u8; 64];
+            let (len, _) = sink
+                .recv_from(&mut received)
+                .expect("receive forwarded packet");
+            assert_eq!(&received[..len], payload);
+        }
+
+        relay.stop();
+        assert!(
+            std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], listen_port))).is_ok(),
+            "relay must release its UDP port after stopping"
+        );
+    }
+
+    #[test]
+    fn resolve_fills_localhost_and_keeps_literals() {
+        let mut targets = vec![
+            RelayTarget::new("host".to_string(), "localhost".to_string(), 9000, true),
+            RelayTarget::new("literal".to_string(), "192.0.2.1".to_string(), 9000, true),
+        ];
+        assert!(targets[0].resolved_ip.is_none());
+        let errors = resolve_target_ips(&mut targets);
+        assert!(errors.is_empty(), "errors: {errors:?}");
+        let addr = targets[0].resolved_ip.expect("localhost must resolve");
+        assert!(addr.ip().is_loopback());
+        // IPv4 is preferred when both families are returned.
+        assert!(addr.is_ipv4());
+        assert_eq!(addr.port(), 9000);
+        assert_eq!(
+            targets[1].resolved_ip,
+            Some(SocketAddr::from(([192, 0, 2, 1], 9000)))
+        );
+    }
+
+    #[test]
+    fn resolve_failure_keeps_none() {
+        // A label over 63 characters is not a valid DNS name (RFC
+        // 1035), so resolution fails locally on any resolver —
+        // including wildcard resolvers that answer every well-formed
+        // name.
+        let bad_host = format!("{}.example.com", "a".repeat(64));
+        let mut targets = vec![RelayTarget::new("bad".to_string(), bad_host, 9000, true)];
+        let errors = resolve_target_ips(&mut targets);
+        assert!(targets[0].resolved_ip.is_none());
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn osc_message_pads_address_and_type_tags() {
+        // "/ping" is 5 bytes: +NUL, padded to 8. Type tags "," + NUL,
+        // padded to 4.
+        assert_eq!(osc_message_no_args("/ping"), b"/ping\0\0\0,\0\0\0".to_vec());
+        // "/a" is 2 bytes: +NUL, padded to 4.
+        assert_eq!(osc_message_no_args("/a"), b"/a\0\0,\0\0\0".to_vec());
+        // An address already a multiple of 4 still gets its NUL and a
+        // full 4 bytes of padding.
+        let msg = osc_message_no_args("/avatar/change");
+        assert_eq!(msg.len(), 20);
+        assert_eq!(&msg[..14], b"/avatar/change");
+        assert_eq!(&msg[14..16], b"\0\0");
+        assert_eq!(&msg[16..], b",\0\0\0");
+    }
+
+    #[test]
+    fn local_host_detection() {
+        let lan = std::net::Ipv4Addr::new(192, 168, 1, 10);
+        assert!(is_local_host("127.0.0.1", lan));
+        assert!(is_local_host("localhost", lan));
+        assert!(is_local_host("LOCALHOST", lan));
+        assert!(is_local_host("0.0.0.0", lan));
+        assert!(is_local_host("::1", lan));
+        assert!(is_local_host("192.168.1.10", lan));
+        assert!(!is_local_host("192.168.1.20", lan));
+        assert!(!is_local_host("example.com", lan));
     }
 }

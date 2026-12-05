@@ -514,6 +514,16 @@ fn handle_http_connection(
     write_response(&mut stream, status, reason, &body);
 }
 
+
+fn write_response(stream: &mut std::net::TcpStream, status: u16, reason: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,13 +674,4 @@ mod tests {
 
         server.stop_and_join();
     }
-}
-
-fn write_response(stream: &mut std::net::TcpStream, status: u16, reason: &str, body: &str) {
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
 }
