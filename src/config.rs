@@ -289,10 +289,10 @@ impl Default for DestinationConfig {
     fn default() -> Self {
         Self {
             id: String::new(),
-            name: "App".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 9001,
-            enabled: true,
+            name: default_name(),
+            host: default_host(),
+            port: default_port(),
+            enabled: default_true(),
             folder: String::new(),
             exe_path: String::new(),
             args_template: String::new(),
