@@ -99,6 +99,17 @@ struct ManagedProcess {
     elevated: bool,
 }
 
+/// The localized exit-status text both process backends report:
+/// the code in the locale's words, or the unknown word when the
+/// code could not be read (the process has still exited; naming
+/// no number is better than inventing one).
+fn exit_status_text(code: Option<String>) -> String {
+    match code {
+        Some(code) => i18n::tf("log.launcher.exit_status", &[("code", &code)]),
+        None => i18n::tf("log.launcher.exit_status", &[("code", i18n::t("common.unknown"))]),
+    }
+}
+
 impl ManagedProcess {
     fn pid(&self) -> u32 {
         match &self.backend {
@@ -119,9 +130,7 @@ impl ManagedProcess {
                 // Display form remains only for a Unix signal
                 // death, which has no code to name.
                 Ok(Some(status)) => Some(Ok(match status.code() {
-                    Some(code) => {
-                        i18n::tf("log.launcher.exit_status", &[("code", &code.to_string())])
-                    }
+                    Some(code) => exit_status_text(Some(code.to_string())),
                     None => status.to_string(),
                 })),
                 Ok(None) => None,
@@ -278,20 +287,10 @@ impl ShellProcess {
         let ok = unsafe { GetExitCodeProcess(self.handle(), &mut code) };
         unsafe { CloseHandle(self.handle()) };
         self.handle = 0;
-        // The same localized form the Child backend reports. A
-        // failed code read names no number; the process has still
-        // exited (the wait above said so), so the status says the
-        // code is unknown rather than inventing one.
         if ok == 0 {
-            Some(Ok(i18n::tf(
-                "log.launcher.exit_status",
-                &[("code", i18n::t("common.unknown"))],
-            )))
+            Some(Ok(exit_status_text(None)))
         } else {
-            Some(Ok(i18n::tf(
-                "log.launcher.exit_status",
-                &[("code", &code.to_string())],
-            )))
+            Some(Ok(exit_status_text(Some(code.to_string()))))
         }
     }
 
