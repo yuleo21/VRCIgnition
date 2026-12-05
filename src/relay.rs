@@ -720,6 +720,32 @@ fn err_log_due(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The per-target send decisions that do not depend on the
+/// packet, computed once when the target list changes instead of
+/// on every packet: whether the target passes the basic checks
+/// (enabled, a port, a host), and whether the fallback
+/// blocked-port rule skips it — that one parses the host string,
+/// which is the expensive part to repeat per packet.
+fn send_decisions(
+    targets: &[RelayTarget],
+    blocked: Option<(u16, std::net::Ipv4Addr)>,
+) -> Vec<(bool, bool)> {
+    targets
+        .iter()
+        .map(|target| {
+            let basic = target.enabled && target.port != 0 && !target.host.is_empty();
+            let blocked_skip = basic
+                && match blocked {
+                    Some((blocked_port, local_ip)) => {
+                        target.port == blocked_port && is_local_host(&target.host, local_ip)
+                    }
+                    None => false,
+                };
+            (basic, blocked_skip)
+        })
+        .collect()
+}
+
 async fn relay_loop(
     recv_socket: UdpSocket,
     send_v4: UdpSocket,
@@ -734,6 +760,7 @@ async fn relay_loop(
 ) {
     let mut buf = vec![0u8; 65_535];
     let mut cached_targets = targets_rx.borrow_and_update().clone();
+    let mut decisions = send_decisions(&cached_targets, blocked);
     let mut last_repaint = Instant::now() - Duration::from_secs(1);
     // Send/resolve error log throttle, per destination.
     let mut last_err_log: HashMap<(String, String, u16), Instant> = HashMap::new();
@@ -757,30 +784,29 @@ async fn relay_loop(
                         }
                         if targets_rx.has_changed().unwrap_or(false) {
                             cached_targets = targets_rx.borrow_and_update().clone();
+                            decisions = send_decisions(&cached_targets, blocked);
                         }
 
                         let packet = &buf[..len];
-                        for target in &mut cached_targets {
-                            if !target.enabled || target.port == 0 || target.host.is_empty() {
+                        for (target, &(basic, blocked_skip)) in
+                            cached_targets.iter().zip(decisions.iter())
+                        {
+                            if !basic {
                                 continue;
                             }
 
-                            if let Some((blocked_port, local_ip)) = blocked {
-                                if target.port == blocked_port
-                                    && is_local_host(&target.host, local_ip)
-                                {
-                                    if warned_blocked.insert(target.name.clone()) {
-                                        logger.push(i18n::tf(
-                                            "log.relay.skip_blocked",
-                                            &[
-                                                ("name", &target.name),
-                                                ("host", &target.host),
-                                                ("port", &target.port.to_string()),
-                                            ],
-                                        ));
-                                    }
-                                    continue;
+                            if blocked_skip {
+                                if warned_blocked.insert(target.name.clone()) {
+                                    logger.push(i18n::tf(
+                                        "log.relay.skip_blocked",
+                                        &[
+                                            ("name", &target.name),
+                                            ("host", &target.host),
+                                            ("port", &target.port.to_string()),
+                                        ],
+                                    ));
                                 }
+                                continue;
                             }
 
                             // Host names are resolved by the controller
