@@ -481,7 +481,7 @@ pub(super) fn show_vrchat_args_editor(
         if let Some(local_ip) = osc_check.local_ip {
             let out_ip = editor.args.osc_out_ip.trim();
             if editor.args.osc_out_port != osc_check.listen_port
-                || !points_at_local_host(out_ip, local_ip)
+                || !crate::relay::is_local_host(out_ip, local_ip)
             {
                 ui.colored_label(
                     egui::Color32::from_rgb(230, 170, 60),

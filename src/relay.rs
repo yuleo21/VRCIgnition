@@ -691,7 +691,7 @@ pub fn send_test_packet(name: &str, host: &str, port: u16, logger: &Logger) {
     }
 }
 
-fn is_local_host(host: &str, local_ip: std::net::Ipv4Addr) -> bool {
+pub(crate) fn is_local_host(host: &str, local_ip: std::net::Ipv4Addr) -> bool {
     let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
     if trimmed.eq_ignore_ascii_case("localhost") {
         return true;

@@ -763,7 +763,7 @@ impl OscRelayApp {
         // Same local-host test the relay loop applies when it skips
         // destinations in fallback mode, so the apps named in the
         // fallback warnings are exactly the apps that will be skipped.
-        points_at_local_host(&cfg.host, local_ip)
+        crate::relay::is_local_host(&cfg.host, local_ip)
     }
 
     /// New entries start with Use OSC off, so a relay can be running
@@ -1288,7 +1288,6 @@ impl OscRelayApp {
             context,
         );
     }
-
 
 
     fn handle_trigger_transition(
@@ -2527,20 +2526,6 @@ mod tests {
     }
 
     #[test]
-    fn points_at_local_host_matches_relay_skip_test() {
-        let lan = std::net::Ipv4Addr::new(192, 168, 1, 10);
-        assert!(points_at_local_host("127.0.0.1", lan));
-        assert!(points_at_local_host("localhost", lan));
-        assert!(points_at_local_host("LOCALHOST", lan));
-        assert!(points_at_local_host("0.0.0.0", lan));
-        assert!(points_at_local_host("::1", lan));
-        assert!(points_at_local_host("[::1]", lan));
-        assert!(points_at_local_host("192.168.1.10", lan));
-        assert!(!points_at_local_host("192.168.1.20", lan));
-        assert!(!points_at_local_host("example.com", lan));
-    }
-
-    #[test]
     fn automation_draft_detects_applies_and_discards() {
         let mut cfg = DestinationConfig::default();
         cfg.on_hmd_connect = TriggerAction::Start;
@@ -2581,21 +2566,6 @@ mod tests {
         );
     }
 
-}
-
-/// Whether a destination host refers to this machine: a loopback or
-/// unspecified address, "localhost", or this machine's LAN address.
-/// Mirrors the relay loop's local-host test for the fallback skip.
-fn points_at_local_host(host: &str, local_ip: std::net::Ipv4Addr) -> bool {
-    use std::net::IpAddr;
-    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    match trimmed.parse::<IpAddr>() {
-        Ok(ip) => ip.is_loopback() || ip.is_unspecified() || ip == IpAddr::V4(local_ip),
-        Err(_) => false,
-    }
 }
 
 /// Display name for an app registered from a file: the file stem, or the
