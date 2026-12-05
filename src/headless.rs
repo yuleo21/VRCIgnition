@@ -14,7 +14,7 @@ use crate::oscquery;
 use crate::platform;
 use crate::relay::{RelayController, RelayMode, RelayTarget};
 use crate::triggers::{SourceStates, TriggerScheduler, TriggerSource};
-use crate::watcher::{HmdStatus, HmdWatcher};
+use crate::watcher::HmdWatcher;
 
 const LOOP_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -200,7 +200,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         watcher.wait_for_initial_poll(Duration::from_secs(2));
     }
     let mut previous = if handoff.is_some() {
-        source_states(watcher.status())
+        watcher.status().source_states()
     } else {
         SourceStates::default()
     };
@@ -329,7 +329,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             i18n::t("ctx.vrchat_exit"),
             now,
         );
-        previous = source_states(status);
+        previous = status.source_states();
 
         crate::automation::evaluate_condition_rules(
             &mut scheduler,
@@ -337,7 +337,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             &logger,
             settings.listen_port,
             &entries,
-            source_states(status),
+            status.source_states(),
             now,
         );
 
@@ -440,14 +440,6 @@ fn exit_request_pending(stop_requested: &AtomicBool) -> bool {
     }
 }
 
-fn source_states(status: HmdStatus) -> SourceStates {
-    SourceStates {
-        hmd: status.hmd_connected,
-        steamvr: status.steamvr_running,
-        vrchat: status.vrchat_running,
-    }
-}
-
 fn update_no_packet_hint(
     relay: &mut RelayController,
     logger: &Logger,
@@ -488,12 +480,13 @@ mod tests {
     #[test]
     fn source_states_map_all_watcher_flags() {
         assert_eq!(
-            source_states(HmdStatus {
+            crate::watcher::HmdStatus {
                 hmd_connected: true,
                 steamvr_running: false,
                 vrchat_running: true,
                 method: None,
-            }),
+            }
+            .source_states(),
             SourceStates {
                 hmd: true,
                 steamvr: false,

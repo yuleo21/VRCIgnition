@@ -51,6 +51,19 @@ pub struct HmdStatus {
     pub method: Option<DetectionMethod>,
 }
 
+impl HmdStatus {
+    /// The trigger sources' states this snapshot stands for, the
+    /// form condition evaluation and the transition bookkeeping
+    /// work on.
+    pub fn source_states(&self) -> crate::triggers::SourceStates {
+        crate::triggers::SourceStates {
+            hmd: self.hmd_connected,
+            steamvr: self.steamvr_running,
+            vrchat: self.vrchat_running,
+        }
+    }
+}
+
 pub struct HmdWatcher {
     status: Arc<Mutex<HmdStatus>>,
     first_poll_complete: Arc<AtomicBool>,

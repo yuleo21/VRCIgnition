@@ -32,7 +32,7 @@ use crate::model::{AutomationDraft, DestinationEntry};
 use crate::platform;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::tray::{TrayChannel, TrayIcon};
-use crate::triggers::{SourceStates, TriggerScheduler, TriggerSource};
+use crate::triggers::{TriggerScheduler, TriggerSource};
 use crate::update::ReleaseInfo;
 use crate::vrchat;
 use crate::watcher::{HmdStatus, HmdWatcher};
@@ -1326,11 +1326,7 @@ impl OscRelayApp {
     /// scheduler owns the edge detection, so a rule fires on the
     /// frame its combination starts holding.
     fn evaluate_condition_rules(&mut self, status: HmdStatus) {
-        let states = SourceStates {
-            hmd: status.hmd_connected,
-            steamvr: status.steamvr_running,
-            vrchat: status.vrchat_running,
-        };
+        let states = status.source_states();
         let entries: Vec<(u64, &DestinationConfig)> = self
             .destinations
             .iter()
