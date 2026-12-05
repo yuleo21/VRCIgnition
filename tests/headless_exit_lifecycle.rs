@@ -1,7 +1,4 @@
-#[path = "../src/exit_lifecycle.rs"]
-mod exit_lifecycle;
-
-use exit_lifecycle::{decide_headless_flow, HeadlessFlow};
+use vrc_ignition::exit_lifecycle::{self, decide_headless_flow, HeadlessFlow};
 
 #[test]
 fn setup_exit_prevents_startup_work() {

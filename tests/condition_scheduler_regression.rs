@@ -1,16 +1,6 @@
-#[allow(dead_code)]
-#[path = "../src/config.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/i18n.rs"]
-mod i18n;
-#[allow(dead_code)]
-#[path = "../src/triggers.rs"]
-mod triggers;
-
-use config::{ConditionRule, Requirement, TriggerAction};
 use std::time::Duration;
-use triggers::{SourceStates, TriggerScheduler};
+use vrc_ignition::config::{ConditionRule, Requirement, TriggerAction};
+use vrc_ignition::triggers::{SourceStates, TriggerScheduler};
 
 fn states(hmd: bool) -> SourceStates {
     SourceStates {
