@@ -21,8 +21,8 @@ use crate::app_state::{
     start_on_launch_ids, toggle_profile_app_id,
 };
 use crate::config::{
-    self, AppConfig, ConditionRule, DestinationConfig, Requirement, TriggerAction, VrchatArgs,
-    VrchatProfile, VrchatSettings,
+    self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
+    VrchatArgs, VrchatProfile, VrchatSettings,
 };
 use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
@@ -1342,8 +1342,6 @@ impl OscRelayApp {
         is_active: bool,
         rise_label: &str,
         fall_label: &str,
-        on_rise: impl Fn(&DestinationConfig) -> (TriggerAction, u32),
-        on_fall: impl Fn(&DestinationConfig) -> (TriggerAction, u32),
     ) {
         let entries: Vec<(u64, &DestinationConfig)> = self
             .destinations
@@ -1362,8 +1360,6 @@ impl OscRelayApp {
             is_active,
             rise_label,
             fall_label,
-            on_rise,
-            on_fall,
             now,
         );
     }
@@ -1700,9 +1696,7 @@ impl eframe::App for OscRelayApp {
                 hmd_status.hmd_connected,
                 i18n::t("ctx.hmd_connect"),
                 i18n::t("ctx.hmd_disconnect"),
-                |c| (c.on_hmd_connect, c.on_hmd_connect_delay_secs),
-                |c| (c.on_hmd_disconnect, c.on_hmd_disconnect_delay_secs),
-            );
+                );
             self.last_hmd_connected = hmd_status.hmd_connected;
 
             self.handle_trigger_transition(
@@ -1711,9 +1705,7 @@ impl eframe::App for OscRelayApp {
                 hmd_status.steamvr_running,
                 i18n::t("ctx.steamvr_start"),
                 i18n::t("ctx.steamvr_stop"),
-                |c| (c.on_steamvr_start, c.on_steamvr_start_delay_secs),
-                |c| (c.on_steamvr_stop, c.on_steamvr_stop_delay_secs),
-            );
+                );
             self.last_steamvr_running = hmd_status.steamvr_running;
 
             self.handle_trigger_transition(
@@ -1722,9 +1714,7 @@ impl eframe::App for OscRelayApp {
                 hmd_status.vrchat_running,
                 i18n::t("ctx.vrchat_start"),
                 i18n::t("ctx.vrchat_exit"),
-                |c| (c.on_vrchat_start, c.on_vrchat_start_delay_secs),
-                |c| (c.on_vrchat_stop, c.on_vrchat_stop_delay_secs),
-            );
+                );
             self.last_vrchat_running = hmd_status.vrchat_running;
 
             self.evaluate_condition_rules(hmd_status);
@@ -2616,7 +2606,7 @@ mod tests {
         // Editing any part of the draft — an event action, a
         // delay, the rule list — is detected, and the config is
         // untouched until the draft is applied.
-        draft.on_steamvr_stop = TriggerAction::Start;
+        draft.event_mut(TriggerSource::SteamVr, false).action = TriggerAction::Start;
         assert!(draft.differs_from(&cfg));
         assert_eq!(cfg.on_steamvr_stop, TriggerAction::None);
         draft.conditions.clear();
@@ -2627,12 +2617,16 @@ mod tests {
 
         // Discarding is rebuilding the draft from the config: the
         // applied values come back and nothing differs.
-        draft.on_vrchat_start = TriggerAction::Stop;
-        draft.on_vrchat_start_delay_secs = 5;
+        let vrchat_start = draft.event_mut(TriggerSource::VrChat, true);
+        vrchat_start.action = TriggerAction::Stop;
+        vrchat_start.delay_secs = 5;
         assert!(draft.differs_from(&cfg));
         let draft = AutomationDraft::from_config(&cfg);
         assert!(!draft.differs_from(&cfg));
-        assert_eq!(draft.on_vrchat_start, TriggerAction::None);
+        assert_eq!(
+            draft.events[crate::config::event_slot(TriggerSource::VrChat, true)],
+            EventSetting::default()
+        );
     }
 
 }

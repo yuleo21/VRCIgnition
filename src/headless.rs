@@ -301,8 +301,6 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             status.hmd_connected,
             i18n::t("ctx.hmd_connect"),
             i18n::t("ctx.hmd_disconnect"),
-            |d| (d.on_hmd_connect, d.on_hmd_connect_delay_secs),
-            |d| (d.on_hmd_disconnect, d.on_hmd_disconnect_delay_secs),
             now,
         );
         crate::automation::handle_trigger_transition(
@@ -316,8 +314,6 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             status.steamvr_running,
             i18n::t("ctx.steamvr_start"),
             i18n::t("ctx.steamvr_stop"),
-            |d| (d.on_steamvr_start, d.on_steamvr_start_delay_secs),
-            |d| (d.on_steamvr_stop, d.on_steamvr_stop_delay_secs),
             now,
         );
         crate::automation::handle_trigger_transition(
@@ -331,8 +327,6 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             status.vrchat_running,
             i18n::t("ctx.vrchat_start"),
             i18n::t("ctx.vrchat_exit"),
-            |d| (d.on_vrchat_start, d.on_vrchat_start_delay_secs),
-            |d| (d.on_vrchat_stop, d.on_vrchat_stop_delay_secs),
             now,
         );
         previous = source_states(status);

@@ -333,14 +333,12 @@ pub(super) fn show_destination(
                         trigger_combo_cell(
                             ui,
                             (entry.id, "hmd_connect"),
-                            &mut entry.automation_draft.on_hmd_connect,
-                            &mut entry.automation_draft.on_hmd_connect_delay_secs,
+                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::Hmd, true),
                         );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "hmd_disconnect"),
-                            &mut entry.automation_draft.on_hmd_disconnect,
-                            &mut entry.automation_draft.on_hmd_disconnect_delay_secs,
+                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::Hmd, false),
                         );
                         ui.end_row();
 
@@ -348,14 +346,12 @@ pub(super) fn show_destination(
                         trigger_combo_cell(
                             ui,
                             (entry.id, "steamvr_start"),
-                            &mut entry.automation_draft.on_steamvr_start,
-                            &mut entry.automation_draft.on_steamvr_start_delay_secs,
+                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::SteamVr, true),
                         );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "steamvr_stop"),
-                            &mut entry.automation_draft.on_steamvr_stop,
-                            &mut entry.automation_draft.on_steamvr_stop_delay_secs,
+                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::SteamVr, false),
                         );
                         ui.end_row();
 
@@ -363,14 +359,12 @@ pub(super) fn show_destination(
                         trigger_combo_cell(
                             ui,
                             (entry.id, "vrchat_start"),
-                            &mut entry.automation_draft.on_vrchat_start,
-                            &mut entry.automation_draft.on_vrchat_start_delay_secs,
+                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::VrChat, true),
                         );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "vrchat_stop"),
-                            &mut entry.automation_draft.on_vrchat_stop,
-                            &mut entry.automation_draft.on_vrchat_stop_delay_secs,
+                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::VrChat, false),
                         );
                         ui.end_row();
                     });
@@ -547,13 +541,12 @@ pub(super) fn show_destination(
 fn trigger_combo_cell(
     ui: &mut egui::Ui,
     id_salt: (u64, &'static str),
-    action: &mut TriggerAction,
-    delay_secs: &mut u32,
+    setting: &mut EventSetting,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(action.label())
+            .selected_text(setting.action.label())
             .width(72.0)
             .show_ui(ui, |ui| {
                 for option in [
@@ -562,7 +555,7 @@ fn trigger_combo_cell(
                     TriggerAction::Stop,
                 ] {
                     if ui
-                        .selectable_value(action, option, option.label())
+                        .selectable_value(&mut setting.action, option, option.label())
                         .changed()
                     {
                         changed = true;
@@ -572,10 +565,10 @@ fn trigger_combo_cell(
         // The delay only means something next to an action; with
         // None it stays in the config, hidden, and comes back if
         // an action is picked again.
-        if *action != TriggerAction::None {
+        if setting.action != TriggerAction::None {
             ui.label(i18n::t("row.delay"));
             let resp = ui
-                .add(egui::DragValue::new(delay_secs).range(0..=3600).speed(1.0))
+                .add(egui::DragValue::new(&mut setting.delay_secs).range(0..=3600).speed(1.0))
                 .on_hover_text(i18n::t("row.delay_hover"));
             if resp.changed() {
                 changed = true;

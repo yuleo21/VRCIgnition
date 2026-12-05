@@ -3,7 +3,7 @@
 //! from both the UI (app) and the list-state helpers (app_state)
 //! so neither has to depend on the other for these types.
 
-use crate::config::{ConditionRule, DestinationConfig, TriggerAction};
+use crate::config::{event_slot, ConditionRule, DestinationConfig, EventSetting, EVENT_SLOTS};
 use crate::relay::RelayTarget;
 
 pub struct DestinationEntry {
@@ -22,60 +22,39 @@ pub struct DestinationEntry {
 }
 
 /// One app's automation settings as edited in the Automation
-/// subsection: the six per-event actions with their delays, and
-/// the condition rules. A mirror of the matching DestinationConfig
-/// fields, kept apart so the subsection can edit a draft.
+/// subsection: the six per-event settings in EVENT_SLOTS order,
+/// and the condition rules. A mirror of the matching
+/// DestinationConfig fields, kept apart so the subsection can
+/// edit a draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationDraft {
-    pub(crate) on_hmd_connect: TriggerAction,
-    pub(crate) on_hmd_disconnect: TriggerAction,
-    pub(crate) on_steamvr_start: TriggerAction,
-    pub(crate) on_steamvr_stop: TriggerAction,
-    pub(crate) on_vrchat_start: TriggerAction,
-    pub(crate) on_vrchat_stop: TriggerAction,
-    pub(crate) on_hmd_connect_delay_secs: u32,
-    pub(crate) on_hmd_disconnect_delay_secs: u32,
-    pub(crate) on_steamvr_start_delay_secs: u32,
-    pub(crate) on_steamvr_stop_delay_secs: u32,
-    pub(crate) on_vrchat_start_delay_secs: u32,
-    pub(crate) on_vrchat_stop_delay_secs: u32,
+    pub(crate) events: [EventSetting; 6],
     pub(crate) conditions: Vec<ConditionRule>,
 }
 
 impl AutomationDraft {
     pub(crate) fn from_config(config: &DestinationConfig) -> Self {
         Self {
-            on_hmd_connect: config.on_hmd_connect,
-            on_hmd_disconnect: config.on_hmd_disconnect,
-            on_steamvr_start: config.on_steamvr_start,
-            on_steamvr_stop: config.on_steamvr_stop,
-            on_vrchat_start: config.on_vrchat_start,
-            on_vrchat_stop: config.on_vrchat_stop,
-            on_hmd_connect_delay_secs: config.on_hmd_connect_delay_secs,
-            on_hmd_disconnect_delay_secs: config.on_hmd_disconnect_delay_secs,
-            on_steamvr_start_delay_secs: config.on_steamvr_start_delay_secs,
-            on_steamvr_stop_delay_secs: config.on_steamvr_stop_delay_secs,
-            on_vrchat_start_delay_secs: config.on_vrchat_start_delay_secs,
-            on_vrchat_stop_delay_secs: config.on_vrchat_stop_delay_secs,
+            events: EVENT_SLOTS.map(|(source, rising)| config.event(source, rising)),
             conditions: config.conditions.clone(),
         }
+    }
+
+    /// One event's setting, for the subsection's editors.
+    pub(crate) fn event_mut(
+        &mut self,
+        source: crate::triggers::TriggerSource,
+        rising: bool,
+    ) -> &mut EventSetting {
+        &mut self.events[event_slot(source, rising)]
     }
 
     /// Writes the draft into the config, replacing the applied
     /// automation settings.
     pub(crate) fn apply_to(&self, config: &mut DestinationConfig) {
-        config.on_hmd_connect = self.on_hmd_connect;
-        config.on_hmd_disconnect = self.on_hmd_disconnect;
-        config.on_steamvr_start = self.on_steamvr_start;
-        config.on_steamvr_stop = self.on_steamvr_stop;
-        config.on_vrchat_start = self.on_vrchat_start;
-        config.on_vrchat_stop = self.on_vrchat_stop;
-        config.on_hmd_connect_delay_secs = self.on_hmd_connect_delay_secs;
-        config.on_hmd_disconnect_delay_secs = self.on_hmd_disconnect_delay_secs;
-        config.on_steamvr_start_delay_secs = self.on_steamvr_start_delay_secs;
-        config.on_steamvr_stop_delay_secs = self.on_steamvr_stop_delay_secs;
-        config.on_vrchat_start_delay_secs = self.on_vrchat_start_delay_secs;
-        config.on_vrchat_stop_delay_secs = self.on_vrchat_stop_delay_secs;
+        for (index, (source, rising)) in EVENT_SLOTS.iter().enumerate() {
+            config.set_event(*source, *rising, self.events[index]);
+        }
         config.conditions = self.conditions.clone();
     }
 
@@ -83,18 +62,10 @@ impl AutomationDraft {
     /// the subsection's Apply/Discard buttons and its header
     /// marker key off this.
     pub(crate) fn differs_from(&self, config: &DestinationConfig) -> bool {
-        self.on_hmd_connect != config.on_hmd_connect
-            || self.on_hmd_disconnect != config.on_hmd_disconnect
-            || self.on_steamvr_start != config.on_steamvr_start
-            || self.on_steamvr_stop != config.on_steamvr_stop
-            || self.on_vrchat_start != config.on_vrchat_start
-            || self.on_vrchat_stop != config.on_vrchat_stop
-            || self.on_hmd_connect_delay_secs != config.on_hmd_connect_delay_secs
-            || self.on_hmd_disconnect_delay_secs != config.on_hmd_disconnect_delay_secs
-            || self.on_steamvr_start_delay_secs != config.on_steamvr_start_delay_secs
-            || self.on_steamvr_stop_delay_secs != config.on_steamvr_stop_delay_secs
-            || self.on_vrchat_start_delay_secs != config.on_vrchat_start_delay_secs
-            || self.on_vrchat_stop_delay_secs != config.on_vrchat_stop_delay_secs
+        EVENT_SLOTS
+            .iter()
+            .enumerate()
+            .any(|(index, (source, rising))| self.events[index] != config.event(*source, *rising))
             || self.conditions != config.conditions
     }
 }

@@ -118,23 +118,20 @@ pub fn handle_trigger_transition(
     is_active: bool,
     rise_label: &str,
     fall_label: &str,
-    on_rise: impl Fn(&DestinationConfig) -> (TriggerAction, u32),
-    on_fall: impl Fn(&DestinationConfig) -> (TriggerAction, u32),
     now: Duration,
 ) {
-    let (setting_of, label): (&dyn Fn(&DestinationConfig) -> (TriggerAction, u32), &str) =
-        if !was_active && is_active {
-            (&on_rise, rise_label)
-        } else if was_active && !is_active {
-            (&on_fall, fall_label)
-        } else {
-            return;
-        };
+    let (rising, label) = if !was_active && is_active {
+        (true, rise_label)
+    } else if was_active && !is_active {
+        (false, fall_label)
+    } else {
+        return;
+    };
     let settings: Vec<(u64, TriggerAction, u32)> = entries
         .iter()
         .map(|(id, config)| {
-            let (action, delay_secs) = setting_of(config);
-            (*id, action, delay_secs)
+            let setting = config.event(source, rising);
+            (*id, setting.action, setting.delay_secs)
         })
         .collect();
     let outcome = scheduler.on_transition(source, label, settings, now);

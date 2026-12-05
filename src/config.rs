@@ -171,6 +171,100 @@ pub struct DestinationConfig {
     pub stop_on_steamvr_stop: bool,
 }
 
+/// One event's automation setting: the action to run and the
+/// delay before it runs. The six per-event settings live as flat
+/// fields on DestinationConfig (that is the saved file's shape);
+/// this struct is how the rest of the code handles one setting
+/// as a unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EventSetting {
+    pub action: TriggerAction,
+    pub delay_secs: u32,
+}
+
+/// The six automation events in their fixed slot order: for each
+/// source, the rise (connect/start) slot then the fall
+/// (disconnect/stop) slot. AutomationDraft stores its settings
+/// in this order.
+pub const EVENT_SLOTS: [(crate::triggers::TriggerSource, bool); 6] = [
+    (crate::triggers::TriggerSource::Hmd, true),
+    (crate::triggers::TriggerSource::Hmd, false),
+    (crate::triggers::TriggerSource::SteamVr, true),
+    (crate::triggers::TriggerSource::SteamVr, false),
+    (crate::triggers::TriggerSource::VrChat, true),
+    (crate::triggers::TriggerSource::VrChat, false),
+];
+
+/// The EVENT_SLOTS index of one source's rise or fall event.
+pub fn event_slot(source: crate::triggers::TriggerSource, rising: bool) -> usize {
+    EVENT_SLOTS
+        .iter()
+        .position(|(s, r)| *s == source && *r == rising)
+        .expect("every source and direction has a slot")
+}
+
+impl DestinationConfig {
+    /// One event's automation setting, read from the flat fields.
+    pub fn event(&self, source: crate::triggers::TriggerSource, rising: bool) -> EventSetting {
+        let (action, delay_secs) = match (source, rising) {
+            (crate::triggers::TriggerSource::Hmd, true) => {
+                (self.on_hmd_connect, self.on_hmd_connect_delay_secs)
+            }
+            (crate::triggers::TriggerSource::Hmd, false) => {
+                (self.on_hmd_disconnect, self.on_hmd_disconnect_delay_secs)
+            }
+            (crate::triggers::TriggerSource::SteamVr, true) => {
+                (self.on_steamvr_start, self.on_steamvr_start_delay_secs)
+            }
+            (crate::triggers::TriggerSource::SteamVr, false) => {
+                (self.on_steamvr_stop, self.on_steamvr_stop_delay_secs)
+            }
+            (crate::triggers::TriggerSource::VrChat, true) => {
+                (self.on_vrchat_start, self.on_vrchat_start_delay_secs)
+            }
+            (crate::triggers::TriggerSource::VrChat, false) => {
+                (self.on_vrchat_stop, self.on_vrchat_stop_delay_secs)
+            }
+        };
+        EventSetting { action, delay_secs }
+    }
+
+    /// Writes one event's automation setting into the flat fields.
+    pub fn set_event(
+        &mut self,
+        source: crate::triggers::TriggerSource,
+        rising: bool,
+        setting: EventSetting,
+    ) {
+        match (source, rising) {
+            (crate::triggers::TriggerSource::Hmd, true) => {
+                self.on_hmd_connect = setting.action;
+                self.on_hmd_connect_delay_secs = setting.delay_secs;
+            }
+            (crate::triggers::TriggerSource::Hmd, false) => {
+                self.on_hmd_disconnect = setting.action;
+                self.on_hmd_disconnect_delay_secs = setting.delay_secs;
+            }
+            (crate::triggers::TriggerSource::SteamVr, true) => {
+                self.on_steamvr_start = setting.action;
+                self.on_steamvr_start_delay_secs = setting.delay_secs;
+            }
+            (crate::triggers::TriggerSource::SteamVr, false) => {
+                self.on_steamvr_stop = setting.action;
+                self.on_steamvr_stop_delay_secs = setting.delay_secs;
+            }
+            (crate::triggers::TriggerSource::VrChat, true) => {
+                self.on_vrchat_start = setting.action;
+                self.on_vrchat_start_delay_secs = setting.delay_secs;
+            }
+            (crate::triggers::TriggerSource::VrChat, false) => {
+                self.on_vrchat_stop = setting.action;
+                self.on_vrchat_stop_delay_secs = setting.delay_secs;
+            }
+        }
+    }
+}
+
 impl DestinationConfig {
     /// Maps legacy trigger flags onto the per-event actions. A flag only
     /// applies when the matching action is still None, so a user-set None
@@ -713,6 +807,41 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn event_settings_round_trip_through_the_flat_fields() {
+        use crate::triggers::TriggerSource;
+        let mut config = AppConfig::default();
+        config.destinations.push(DestinationConfig::default());
+        let dest = &mut config.destinations[0];
+        for (index, (source, rising)) in EVENT_SLOTS.iter().enumerate() {
+            dest.set_event(
+                *source,
+                *rising,
+                EventSetting {
+                    action: TriggerAction::Start,
+                    delay_secs: (index as u32 + 1) * 10,
+                },
+            );
+        }
+        let saved = serde_json::to_string(&config).unwrap();
+        // The saved shape stays the flat per-event keys.
+        assert!(saved.contains("\"on_hmd_connect_delay_secs\":10"));
+        assert!(saved.contains("\"on_vrchat_stop_delay_secs\":60"));
+        let reloaded: AppConfig = serde_json::from_str(&saved).unwrap();
+        let dest = &reloaded.destinations[0];
+        for (index, (source, rising)) in EVENT_SLOTS.iter().enumerate() {
+            assert_eq!(
+                dest.event(*source, *rising),
+                EventSetting {
+                    action: TriggerAction::Start,
+                    delay_secs: (index as u32 + 1) * 10,
+                },
+                "slot for {source:?} rising={rising}"
+            );
+        }
+        let _ = TriggerSource::Hmd;
+    }
+
     use super::*;
 
     #[test]
