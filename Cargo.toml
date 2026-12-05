@@ -24,6 +24,8 @@ serde_json = "1"
 # Already in the tree through epaint; used directly to verify a Japanese
 # font candidate parses before it is registered, and by font tests.
 ab_glyph = "0.2"
+# Maps the host font read-only instead of copying it into private memory.
+memmap2 = "0.9"
 # Already in the tree through eframe; used directly to read the main
 # window's HWND from eframe::Frame for the tray thread's wake.
 raw-window-handle = "0.6"

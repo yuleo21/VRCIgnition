@@ -92,7 +92,7 @@
   "log.copy": "Copy",
   "log.copy_hover": "Copy entire log to clipboard",
   "log.font.candidate_skipped": "Skipped font candidate {path} because it could not be parsed",
-  "log.font.loaded": "Loaded system font {path} (registered size: {size} bytes; original file: {original_size} bytes)",
+  "log.font.loaded": "Mapped system font {path} (face {index}; file size: {size} bytes)",
   "log.font.none": "No readable system font was found; app text may not be visible.",
   "log.headless.no_console": "No parent console attached; Ctrl+C may not stop headless mode",
   "log.headless.gui_handoff_failed": "Could not reopen the GUI ({error}); headless mode is still running.",
