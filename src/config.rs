@@ -348,6 +348,13 @@ pub struct AppConfig {
     pub stop_apps_on_exit: bool,
     #[serde(default)]
     pub start_on_login: bool,
+    // Only meaningful while start_on_login is on: the Run value then
+    // carries --headless, so the login start runs without a window.
+    // The stored value is kept while start_on_login is off; it just
+    // has no effect and cannot be changed in the UI until then.
+    // Config files without this field load as false.
+    #[serde(default)]
+    pub start_headless_on_login: bool,
     #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
     // Missing in configs from before close-to-tray became the default.
@@ -505,6 +512,7 @@ impl Default for AppConfig {
             auto_start_relay: false,
             stop_apps_on_exit: false,
             start_on_login: false,
+            start_headless_on_login: false,
             minimize_to_tray: cfg!(windows),
             tray_close_default_migrated: true,
             advertised_address_override: String::new(),
@@ -986,6 +994,7 @@ mod tests {
         let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
         assert!(!config.stop_apps_on_exit);
         assert!(!config.start_on_login);
+        assert!(!config.start_headless_on_login);
         assert_eq!(config.minimize_to_tray, cfg!(windows));
         assert!(!config.tray_close_default_migrated);
         assert!(!config.destinations[0].start_on_launch);
@@ -993,6 +1002,7 @@ mod tests {
         let defaults = AppConfig::default();
         assert!(!defaults.stop_apps_on_exit);
         assert!(!defaults.start_on_login);
+        assert!(!defaults.start_headless_on_login);
         assert_eq!(defaults.minimize_to_tray, cfg!(windows));
         assert!(defaults.tray_close_default_migrated);
         assert!(!DestinationConfig::default().start_on_launch);
@@ -1027,6 +1037,7 @@ mod tests {
         let raw = r#"{
             "stop_apps_on_exit": true,
             "start_on_login": true,
+            "start_headless_on_login": true,
             "minimize_to_tray": true,
             "tray_close_default_migrated": true,
             "destinations": [{"name": "App", "start_on_launch": true}]
@@ -1034,6 +1045,7 @@ mod tests {
         let config: AppConfig = serde_json::from_str(raw).expect("config must load");
         assert!(config.stop_apps_on_exit);
         assert!(config.start_on_login);
+        assert!(config.start_headless_on_login);
         assert!(config.minimize_to_tray);
         assert!(config.tray_close_default_migrated);
         assert!(config.destinations[0].start_on_launch);
@@ -1042,9 +1054,24 @@ mod tests {
         let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
         assert!(reloaded.stop_apps_on_exit);
         assert!(reloaded.start_on_login);
+        assert!(reloaded.start_headless_on_login);
         assert!(reloaded.minimize_to_tray);
         assert!(reloaded.tray_close_default_migrated);
         assert!(reloaded.destinations[0].start_on_launch);
+    }
+
+    #[test]
+    fn start_headless_on_login_is_kept_while_login_is_off() {
+        // The option takes effect only while start_on_login is on,
+        // but the stored choice survives turning login off, so it is
+        // still there when login is turned back on.
+        let raw = r#"{"start_on_login": false, "start_headless_on_login": true, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert!(!config.start_on_login);
+        assert!(config.start_headless_on_login);
+        let saved = serde_json::to_string(&config).expect("serialize");
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert!(reloaded.start_headless_on_login);
     }
 
     #[test]

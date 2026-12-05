@@ -32,44 +32,62 @@ pub fn attach_parent_console() -> bool {
     true
 }
 
-/// The Run value data for an exe path: the path in double quotes, so a
-/// path containing spaces still starts correctly at login.
+/// The Run value data for the current start-on-login settings, or
+/// None when start-on-login is off and the value must be removed.
+/// The exe path is in double quotes, so a path containing spaces
+/// still starts correctly at login; with `headless`, the
+/// `--headless` argument follows the quoted path, so the login
+/// start runs without a window.
 // Only called on Windows; kept for the unit tests on other platforms.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn run_value_data(exe_path: &Path) -> String {
-    format!("\"{}\"", exe_path.display())
+pub fn run_value_data(enabled: bool, headless: bool, exe_path: &Path) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    let quoted = format!("\"{}\"", exe_path.display());
+    if headless {
+        Some(format!("{quoted} --headless"))
+    } else {
+        Some(quoted)
+    }
 }
 
-/// Writes or removes the Run value so it matches `enabled`, using the
-/// current exe path. Returns an error message on failure.
+/// Writes or removes the Run value so it matches the settings, using
+/// the current exe path. Returns an error message on failure.
 #[cfg(windows)]
-pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
+pub fn set_start_on_login(enabled: bool, headless: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    set_run_value(enabled, &exe)
+    set_run_value(enabled, headless, &exe)
 }
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
-pub fn set_start_on_login(_enabled: bool) -> Result<(), String> {
+pub fn set_start_on_login(_enabled: bool, _headless: bool) -> Result<(), String> {
     Err(i18n::t("platform.login_windows_only").to_string())
 }
 
-/// If start-on-login is on but the Run value is missing or points at a
-/// different exe (the exe was moved), rewrite it and say so in the log.
-/// When the setting is off the registry is not touched.
+/// If start-on-login is on but the Run value is missing or differs
+/// from the command the settings call for (the exe was moved, or the
+/// headless option changed outside the settings UI), rewrite it and
+/// say so in the log. When the setting is off the registry is not
+/// touched.
 #[cfg(windows)]
-pub fn reconcile_start_on_login(enabled: bool, logger: &crate::logger::Logger) {
+pub fn reconcile_start_on_login(
+    enabled: bool,
+    headless: bool,
+    logger: &crate::logger::Logger,
+) {
     if !enabled {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let expected = run_value_data(&exe);
+    let expected = run_value_data(true, headless, &exe);
     match get_run_value() {
-        Some(current) if current == expected => {}
+        current if current == expected => {}
         _ => {
-            if let Err(err) = set_run_value(true, &exe) {
+            if let Err(err) = set_run_value(true, headless, &exe) {
                 logger.push(i18n::tf(
                     "log.platform.login_update_failed",
                     &[("error", &err)],
@@ -82,7 +100,12 @@ pub fn reconcile_start_on_login(enabled: bool, logger: &crate::logger::Logger) {
 }
 
 #[cfg(not(windows))]
-pub fn reconcile_start_on_login(_enabled: bool, _logger: &crate::logger::Logger) {}
+pub fn reconcile_start_on_login(
+    _enabled: bool,
+    _headless: bool,
+    _logger: &crate::logger::Logger,
+) {
+}
 
 /// Opens the folder containing `file` in Explorer.
 #[cfg(windows)]
@@ -130,7 +153,7 @@ pub fn open_folder_of(_file: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn set_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
+fn set_run_value(enabled: bool, headless: bool, exe_path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -160,8 +183,8 @@ fn set_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
     }
 
     let value_name = wide(RUN_VALUE_NAME);
-    let result = if enabled {
-        let data = wide(&run_value_data(exe_path));
+    let result = if let Some(text) = run_value_data(enabled, headless, exe_path) {
+        let data = wide(&text);
         let status = unsafe {
             RegSetValueExW(
                 key,
@@ -349,12 +372,32 @@ mod tests {
     #[test]
     fn run_value_data_quotes_the_path() {
         assert_eq!(
-            run_value_data(Path::new(r"C:\tools\VRC Ignition.exe")),
-            "\"C:\\tools\\VRC Ignition.exe\""
+            run_value_data(true, false, Path::new(r"C:\tools\VRC Ignition.exe")),
+            Some("\"C:\\tools\\VRC Ignition.exe\"".to_string())
         );
         assert_eq!(
-            run_value_data(Path::new(r"C:\tools\ignition.exe")),
-            "\"C:\\tools\\ignition.exe\""
+            run_value_data(true, false, Path::new(r"C:\tools\ignition.exe")),
+            Some("\"C:\\tools\\ignition.exe\"".to_string())
+        );
+    }
+
+    #[test]
+    fn run_value_data_follows_the_login_and_headless_settings() {
+        let exe = Path::new(r"C:\tools\VRC Ignition.exe");
+        // Login off: no value is written at all, whatever the
+        // headless option says.
+        assert_eq!(run_value_data(false, false, exe), None);
+        assert_eq!(run_value_data(false, true, exe), None);
+        // Login on, headless off: the plain quoted path.
+        assert_eq!(
+            run_value_data(true, false, exe),
+            Some("\"C:\\tools\\VRC Ignition.exe\"".to_string())
+        );
+        // Login on, headless on: the --headless argument follows
+        // the quoted path.
+        assert_eq!(
+            run_value_data(true, true, exe),
+            Some("\"C:\\tools\\VRC Ignition.exe\" --headless".to_string())
         );
     }
 }

@@ -291,6 +291,7 @@ pub struct OscRelayApp {
     auto_start_relay: bool,
     stop_apps_on_exit: bool,
     start_on_login: bool,
+    start_headless_on_login: bool,
     minimize_to_tray: bool,
     tray_close_default_migrated: bool,
     // Tray icon thread, present only while minimize_to_tray is on and
@@ -535,13 +536,14 @@ impl OscRelayApp {
         let auto_start_relay = loaded.config.auto_start_relay;
         let stop_apps_on_exit = loaded.config.stop_apps_on_exit;
         let start_on_login = loaded.config.start_on_login;
+        let start_headless_on_login = loaded.config.start_headless_on_login;
         let minimize_to_tray = loaded.config.minimize_to_tray;
         let folders = loaded.config.folders.clone();
 
         // Keep the Run registry value pointing at this exe. Done before
         // the first frame; it is a single registry read (and a write
         // only when the exe moved), and failures only log.
-        platform::reconcile_start_on_login(start_on_login, &logger);
+        platform::reconcile_start_on_login(start_on_login, start_headless_on_login, &logger);
 
         let mut next_id = 1_u64;
         let destinations: Vec<DestinationEntry> = loaded
@@ -608,6 +610,7 @@ impl OscRelayApp {
             auto_start_relay,
             stop_apps_on_exit,
             start_on_login,
+            start_headless_on_login,
             minimize_to_tray,
             tray_close_default_migrated: loaded.config.tray_close_default_migrated,
             tray: None,
@@ -873,6 +876,7 @@ impl OscRelayApp {
             auto_start_relay: self.auto_start_relay,
             stop_apps_on_exit: self.stop_apps_on_exit,
             start_on_login: self.start_on_login,
+            start_headless_on_login: self.start_headless_on_login,
             minimize_to_tray: self.minimize_to_tray,
             tray_close_default_migrated: self.tray_close_default_migrated,
             last_update_check_unix: self.last_update_check_unix,
@@ -2080,7 +2084,10 @@ impl OscRelayApp {
                         .checkbox(&mut self.start_on_login, i18n::t("settings.start_on_login"))
                         .on_hover_text(i18n::t("settings.start_on_login_hover"));
                     if login_resp.changed() {
-                        match platform::set_start_on_login(self.start_on_login) {
+                        match platform::set_start_on_login(
+                            self.start_on_login,
+                            self.start_headless_on_login,
+                        ) {
                             Ok(()) => {
                                 self.logger.push(if self.start_on_login {
                                     i18n::t("log.app.login_registered")
@@ -2093,6 +2100,35 @@ impl OscRelayApp {
                                 // The registry does not match the checkbox;
                                 // put the flag back so the UI stays true.
                                 self.start_on_login = !self.start_on_login;
+                                self.logger
+                                    .push(i18n::tf("log.app.login_failed", &[("error", &err)]));
+                            }
+                        }
+                    }
+                    ui.separator();
+                    // A sub-option of start-on-login: operable only
+                    // while that setting is on. The stored value is
+                    // kept while it is off; it just has no effect.
+                    let headless_login_resp = ui
+                        .add_enabled(
+                            self.start_on_login,
+                            egui::Checkbox::new(
+                                &mut self.start_headless_on_login,
+                                i18n::t("settings.start_headless_on_login"),
+                            ),
+                        )
+                        .on_hover_text(i18n::t("settings.start_headless_on_login_hover"));
+                    if headless_login_resp.changed() {
+                        // Start-on-login is on here (the checkbox is
+                        // disabled otherwise), so this rewrites the
+                        // Run value with the new command at once.
+                        match platform::set_start_on_login(true, self.start_headless_on_login) {
+                            Ok(()) => {
+                                self.logger.push(i18n::t("log.app.login_headless_changed"));
+                                self.mark_config_dirty();
+                            }
+                            Err(err) => {
+                                self.start_headless_on_login = !self.start_headless_on_login;
                                 self.logger
                                     .push(i18n::tf("log.app.login_failed", &[("error", &err)]));
                             }

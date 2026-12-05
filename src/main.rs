@@ -20,6 +20,13 @@ use eframe::egui;
 use handoff::RuntimeHandoff;
 use vrc_ignition::{config, exit_lifecycle, i18n, triggers, PRODUCT_NAME};
 
+// Opt-in allocator swap for the Private WS A/B (SPEC revision 47).
+// Only `--features memory-mimalloc` builds use it; default builds
+// keep the system allocator.
+#[cfg(feature = "memory-mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, PartialEq, Eq)]
 enum StartupMode {
     Gui {
