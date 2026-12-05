@@ -251,6 +251,7 @@ pub const KEYS: &[&str] = &[
     "log.copy_hover",
     "log.font.candidate_skipped",
     "log.font.loaded",
+    "log.font.none",
     "log.headless.gui_handoff_failed",
     "log.headless.gui_handoff_waiting",
     "log.headless.no_console",

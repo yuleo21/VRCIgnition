@@ -9,11 +9,10 @@ path = "src/main.rs"
 
 [dependencies]
 # default-features off so the renderer stays glow: eframe 0.34's
-# defaults switch it to wgpu. The feature set mirrors what 0.29's
-# defaults gave this app (minus the wasm-only screen reader).
+# defaults switch it to wgpu. Fonts are loaded from the host system,
+# so the bundled default font pack is intentionally omitted.
 eframe = { version = "0.34", default-features = false, features = [
     "accesskit",
-    "default_fonts",
     "glow",
     "wayland",
     "x11",
@@ -22,9 +21,8 @@ tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
 ctrlc = "3.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Already in the tree through epaint; used directly by setup_fonts to
-# verify a Japanese font candidate parses before it is registered, and
-# by the font tests to check the parsed face of the loaded font.
+# Already in the tree through epaint; used directly to verify a Japanese
+# font candidate parses before it is registered, and by font tests.
 ab_glyph = "0.2"
 # Already in the tree through eframe; used directly to read the main
 # window's HWND from eframe::Frame for the tray thread's wake.
