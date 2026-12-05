@@ -70,3 +70,5 @@ windows-sys = { version = "=0.59.0", features = [
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"
+opt-level = "z"
