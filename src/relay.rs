@@ -75,6 +75,55 @@ pub enum StartOutcome {
     Failed,
 }
 
+/// Whether any destination receives the relay: an enabled app
+/// with OSC on. Drives the no-targets hint both runtimes log.
+pub fn any_relay_targets<'a>(
+    configs: impl Iterator<Item = &'a crate::config::DestinationConfig>,
+) -> bool {
+    configs.into_iter().any(|d| d.use_osc && d.enabled)
+}
+
+/// The launch-time relay start both runtimes perform when
+/// auto-start is on, with its log lines. Unlike a manual start it
+/// never leaves a pending conflict prompt: when the port is taken
+/// and the fallback would need confirmation, the auto-start is
+/// skipped and the relay stays stopped. Returns true when the
+/// caller should run its own fallback start (the two runtimes'
+/// fallback starts differ in the state they keep).
+pub fn start_auto_on_launch(
+    relay: &mut RelayController,
+    listen_port: u16,
+    auto_fallback: bool,
+    has_targets: bool,
+    logger: &Logger,
+) -> bool {
+    match relay.start(listen_port) {
+        StartOutcome::Started => {
+            logger.push(i18n::t("log.app.auto_started"));
+            if !has_targets {
+                logger.push(i18n::t("log.app.no_targets"));
+            }
+            false
+        }
+        StartOutcome::PortInUse(conflict) => {
+            if conflict.owner_is_self {
+                logger.push(i18n::t("log.app.auto_skipped_self"));
+                false
+            } else if auto_fallback {
+                logger.push(i18n::t("log.app.auto_fallback"));
+                true
+            } else {
+                logger.push(i18n::t("log.app.auto_skipped_confirm"));
+                false
+            }
+        }
+        StartOutcome::Failed => {
+            logger.push(i18n::t("log.app.auto_failed"));
+            false
+        }
+    }
+}
+
 struct RunningRelay {
     listen_port: u16,
     mode: RelayMode,

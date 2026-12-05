@@ -770,10 +770,8 @@ impl OscRelayApp {
     /// with nothing to forward to. Say so once per start instead of
     /// leaving the user to guess why no app receives anything.
     fn log_no_relay_targets_hint(&self) {
-        let has_targets = self
-            .destinations
-            .iter()
-            .any(|d| d.config.use_osc && d.config.enabled);
+        let has_targets =
+            crate::relay::any_relay_targets(self.destinations.iter().map(|d| &d.config));
         if !has_targets {
             self.logger.push(i18n::t("log.app.no_targets"));
         }
@@ -807,24 +805,16 @@ impl OscRelayApp {
     /// when the port is taken and the fallback would need confirmation,
     /// the auto-start is skipped and the relay stays stopped.
     fn start_relay_on_launch(&mut self) {
-        match self.relay.start(self.config.listen_port) {
-            StartOutcome::Started => {
-                self.logger.push(i18n::t("log.app.auto_started"));
-                self.log_no_relay_targets_hint();
-            }
-            StartOutcome::PortInUse(conflict) => {
-                if conflict.owner_is_self {
-                    self.logger.push(i18n::t("log.app.auto_skipped_self"));
-                } else if self.config.auto_oscquery_fallback {
-                    self.logger.push(i18n::t("log.app.auto_fallback"));
-                    self.start_fallback_flow();
-                } else {
-                    self.logger.push(i18n::t("log.app.auto_skipped_confirm"));
-                }
-            }
-            StartOutcome::Failed => {
-                self.logger.push(i18n::t("log.app.auto_failed"));
-            }
+        let has_targets =
+            crate::relay::any_relay_targets(self.destinations.iter().map(|d| &d.config));
+        if crate::relay::start_auto_on_launch(
+            &mut self.relay,
+            self.config.listen_port,
+            self.config.auto_oscquery_fallback,
+            has_targets,
+            &self.logger,
+        ) {
+            self.start_fallback_flow();
         }
     }
 

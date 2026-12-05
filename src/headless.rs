@@ -12,7 +12,7 @@ use crate::launcher::Launcher;
 use crate::logger::Logger;
 use crate::oscquery;
 use crate::platform;
-use crate::relay::{RelayController, RelayMode, RelayTarget, StartOutcome};
+use crate::relay::{RelayController, RelayMode, RelayTarget};
 use crate::triggers::{SourceStates, TriggerScheduler, TriggerSource};
 use crate::watcher::{HmdStatus, HmdWatcher};
 
@@ -394,22 +394,15 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
 }
 
 fn start_relay_on_launch(settings: &AppConfig, relay: &mut RelayController, logger: &Logger) {
-    match relay.start(settings.listen_port) {
-        StartOutcome::Started => {
-            logger.push(i18n::t("log.app.auto_started"));
-            log_no_relay_targets_hint(settings, logger);
-        }
-        StartOutcome::PortInUse(conflict) => {
-            if conflict.owner_is_self {
-                logger.push(i18n::t("log.app.auto_skipped_self"));
-            } else if settings.auto_oscquery_fallback {
-                logger.push(i18n::t("log.app.auto_fallback"));
-                start_fallback(settings, relay, logger);
-            } else {
-                logger.push(i18n::t("log.app.auto_skipped_confirm"));
-            }
-        }
-        StartOutcome::Failed => logger.push(i18n::t("log.app.auto_failed")),
+    let has_targets = crate::relay::any_relay_targets(settings.destinations.iter());
+    if crate::relay::start_auto_on_launch(
+        relay,
+        settings.listen_port,
+        settings.auto_oscquery_fallback,
+        has_targets,
+        logger,
+    ) {
+        start_fallback(settings, relay, logger);
     }
 }
 
@@ -425,11 +418,7 @@ fn start_fallback(settings: &AppConfig, relay: &mut RelayController, logger: &Lo
 }
 
 fn log_no_relay_targets_hint(settings: &AppConfig, logger: &Logger) {
-    if !settings
-        .destinations
-        .iter()
-        .any(|destination| destination.use_osc && destination.enabled)
-    {
+    if !crate::relay::any_relay_targets(settings.destinations.iter()) {
         logger.push(i18n::t("log.app.no_targets"));
     }
 }
