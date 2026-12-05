@@ -32,6 +32,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     logger.disable_in_memory_buffering();
     let config_path = config::config_file_path();
     let log_path = config_path.with_file_name("headless.log");
+    rotate_headless_log_if_oversized(&log_path);
     // English on purpose: this error returns before i18n::init
     // runs and reaches only the terminal.
     logger
@@ -406,6 +407,23 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     logger.push(i18n::t("log.headless.stopped"));
     drop(watcher);
     Ok(())
+}
+
+/// The size headless.log may reach before it rotates.
+const HEADLESS_LOG_CAP_BYTES: u64 = 1 << 20;
+
+/// Keeps one previous log: when headless.log has grown past the
+/// cap it is renamed to headless.log.old (replacing the older
+/// one) before this run opens the file, so the pair stays bounded
+/// however many runs accumulate.
+fn rotate_headless_log_if_oversized(path: &std::path::Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= HEADLESS_LOG_CAP_BYTES {
+        return;
+    }
+    let _ = std::fs::rename(path, path.with_extension("log.old"));
 }
 
 fn start_relay_on_launch(settings: &AppConfig, relay: &mut RelayController, logger: &Logger) {
