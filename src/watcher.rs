@@ -341,11 +341,18 @@ struct PicoLogTailer {
     offset: u64,
     pending: Vec<u8>,
     connected: bool,
+    /// The logs directory's modified time at the last directory
+    /// scan. Creating or deleting a log file changes it; appending
+    /// to a log does not, so between changes the tailer stats only
+    /// the directory and its known file instead of listing the
+    /// whole directory on every poll.
+    last_scan_dir_modified: Option<SystemTime>,
 }
 
 impl PicoLogTailer {
     fn reset_file(&mut self) {
         self.current_file = None;
+        self.last_scan_dir_modified = None;
         self.offset = 0;
         self.pending.clear();
         self.connected = false;
@@ -412,9 +419,22 @@ impl PicoLogTailer {
             self.reset_file();
             return false;
         };
-        let Some(newest) = find_newest_pico_log(&dir) else {
-            self.reset_file();
-            return false;
+        // Re-list the directory only when its modified time says
+        // the file set changed (or nothing is known yet); otherwise
+        // keep tailing the file already found.
+        let dir_modified = fs::metadata(&dir).and_then(|meta| meta.modified()).ok();
+        let newest = if self.current_file.is_some()
+            && dir_modified.is_some()
+            && dir_modified == self.last_scan_dir_modified
+        {
+            self.current_file.clone().expect("checked above")
+        } else {
+            self.last_scan_dir_modified = dir_modified;
+            let Some(newest) = find_newest_pico_log(&dir) else {
+                self.reset_file();
+                return false;
+            };
+            newest
         };
 
         if self.current_file.as_ref() != Some(&newest) {
