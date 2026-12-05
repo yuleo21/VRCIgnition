@@ -132,6 +132,13 @@ pub struct TriggerScheduler {
     /// so a condition that already holds at startup (or creation) is
     /// the baseline and does not fire until the next false-to-true edge.
     rule_states: Vec<RuleState>,
+    /// The source states and rule set the last condition
+    /// evaluation ran on. Rules fire on false-to-true edges, so an
+    /// evaluation where both are unchanged can neither fire nor
+    /// reconcile anything, and is skipped; forgetting an app's
+    /// rule states clears this too, so the re-baseline the forget
+    /// asks for happens at the next evaluation.
+    last_condition_eval: Option<(SourceStates, Vec<(u64, crate::config::ConditionRule)>)>,
 }
 
 #[derive(Debug)]
@@ -229,6 +236,17 @@ impl TriggerScheduler {
         I::IntoIter: Clone,
     {
         let rules = rules.into_iter();
+        let fingerprint: Vec<(u64, crate::config::ConditionRule)> =
+            rules.clone().map(|(id, rule)| (id, rule.clone())).collect();
+        if self
+            .last_condition_eval
+            .as_ref()
+            .is_some_and(|(last_states, last_rules)| {
+                *last_states == states && *last_rules == fingerprint
+            })
+        {
+            return ConditionOutcome::default();
+        }
         self.rule_states.retain(|state| {
             rules.clone().any(|(entry_id, rule)| {
                 entry_id == state.entry_id && rule.id.as_str() == state.rule_id.as_str()
@@ -293,6 +311,7 @@ impl TriggerScheduler {
                 _ => {}
             }
         }
+        self.last_condition_eval = Some((states, fingerprint));
         outcome
     }
 
@@ -349,6 +368,7 @@ impl TriggerScheduler {
     /// edits straddled.
     pub fn forget_app_rule_states(&mut self, entry_id: u64) {
         self.rule_states.retain(|state| state.entry_id != entry_id);
+        self.last_condition_eval = None;
     }
 
     /// Time until the next deadline, for scheduling a repaint; None
