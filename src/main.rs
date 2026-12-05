@@ -1,25 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod app_state;
-mod handoff;
-mod headless;
-mod instance;
-mod launcher;
-mod logger;
-mod model;
-mod oscquery;
-mod platform;
-mod portowner;
-mod relay;
-mod tray;
-mod update;
-mod vrchat;
-mod watcher;
-
 use eframe::egui;
-use handoff::RuntimeHandoff;
-use vrc_ignition::{config, exit_lifecycle, i18n, triggers, PRODUCT_NAME};
+use vrc_ignition::handoff::RuntimeHandoff;
+use vrc_ignition::{app, headless, instance, tray};
+use vrc_ignition::PRODUCT_NAME;
 
 // Opt-in allocator swap for the Private WS A/B (SPEC revision 47).
 // Only `--features memory-mimalloc` builds use it; default builds
@@ -142,7 +126,7 @@ fn main() {
             // handed-off apps, but should not initialize the GUI just to
             // close it immediately afterward.
             let setup_exit_pending = handoff.is_some() && instance::exit_request_is_signaled();
-            let result = if crate::exit_lifecycle::should_cleanup_gui_handoff_headlessly(
+            let result = if vrc_ignition::exit_lifecycle::should_cleanup_gui_handoff_headlessly(
                 handoff.is_some(),
                 setup_exit_pending,
             ) {
@@ -204,7 +188,7 @@ fn run_gui(handoff: Option<RuntimeHandoff>) -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handoff::HandoffEntryId;
+    use vrc_ignition::handoff::HandoffEntryId;
 
     #[test]
     fn no_arguments_keep_the_gui_as_default() {
@@ -241,7 +225,7 @@ mod tests {
             Ok(StartupMode::Headless {
                 wait_for_parent: Some(123),
                 handoff: Some(RuntimeHandoff {
-                    relay_mode: Some(crate::relay::RelayMode::Fixed),
+                    relay_mode: Some(vrc_ignition::relay::RelayMode::Fixed),
                     processes: vec![(HandoffEntryId::Destination("app-1".to_string()), 456, None)],
                 }),
             })
