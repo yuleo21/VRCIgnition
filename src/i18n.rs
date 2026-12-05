@@ -47,21 +47,34 @@ const LOCALES: &[Locale] = &[
 /// language resolution returns it when nothing else decides.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
-static TABLES: OnceLock<HashMap<&'static str, HashMap<String, String>>> = OnceLock::new();
+static TABLES: OnceLock<
+    std::sync::Mutex<HashMap<&'static str, &'static HashMap<String, String>>>,
+> = OnceLock::new();
 static ACTIVE_LANGUAGE: RwLock<&'static str> = RwLock::new(DEFAULT_LANGUAGE);
 
-fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
-    TABLES.get_or_init(|| {
-        LOCALES
-            .iter()
-            .map(|locale| {
-                (
-                    locale.code,
-                    serde_json::from_str(locale.json).unwrap_or_default(),
-                )
-            })
-            .collect()
-    })
+/// One locale's parsed table, parsed on first use and kept for
+/// the process's life (the parsed map is leaked to give it a
+/// 'static lifetime). Only the languages actually looked up are
+/// ever parsed: a run that stays in one language never pays the
+/// parse or the memory for the other.
+fn table(code: &str) -> &'static HashMap<String, String> {
+    static EMPTY: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let tables = TABLES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = tables.lock() {
+        if let Some(table) = guard.get(code) {
+            return table;
+        }
+    }
+    let Some(locale) = LOCALES.iter().find(|locale| locale.code == code) else {
+        return EMPTY.get_or_init(HashMap::new);
+    };
+    let parsed: HashMap<String, String> =
+        serde_json::from_str(locale.json).unwrap_or_default();
+    let leaked: &'static HashMap<String, String> = Box::leak(Box::new(parsed));
+    if let Ok(mut guard) = tables.lock() {
+        guard.insert(locale.code, leaked);
+    }
+    leaked
 }
 
 /// Decides the active language (SPEC 2.12). An explicit "en" or
@@ -125,16 +138,15 @@ pub fn active_language() -> &'static str {
 /// The localized text for `key`: the active locale first, then
 /// the other shipped locale, then the key itself when missing.
 pub fn t(key: &'static str) -> &'static str {
-    let tables = tables();
     let active = active_language();
-    if let Some(text) = tables.get(active).and_then(|table| table.get(key)) {
+    if let Some(text) = table(active).get(key) {
         return text;
     }
     for locale in LOCALES {
         if locale.code == active {
             continue;
         }
-        if let Some(text) = tables.get(locale.code).and_then(|table| table.get(key)) {
+        if let Some(text) = table(locale.code).get(key) {
             return text;
         }
     }
