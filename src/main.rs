@@ -7,6 +7,7 @@ mod headless;
 mod instance;
 mod launcher;
 mod logger;
+mod model;
 mod oscquery;
 mod platform;
 mod portowner;
