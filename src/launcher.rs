@@ -233,7 +233,7 @@ fn job_for_process(
         .as_nanos();
     let counter = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
     let job_name = format!("Local\\VRCIgnitionJob_{app_id}_{pid}_{nonce}_{counter}");
-    let wide_name: Vec<u16> = job_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_name: Vec<u16> = crate::platform::wide(&job_name);
     let job = unsafe { CreateJobObjectW(std::ptr::null(), wide_name.as_ptr()) };
     if job.is_null() {
         return None;
@@ -250,7 +250,7 @@ fn open_job_object(name: &str) -> Option<usize> {
     use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
     const JOB_OBJECT_TERMINATE: u32 = 0x0008;
 
-    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_name: Vec<u16> = crate::platform::wide(name);
     let job = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE, 0, wide_name.as_ptr()) };
     (!job.is_null()).then_some(job as usize)
 }

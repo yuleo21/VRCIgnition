@@ -12,7 +12,7 @@ pub const RUN_VALUE_NAME: &str = crate::PRODUCT_NAME;
 /// wide-string parameters take. The one shared copy of this
 /// conversion: the registry, shell and WinHTTP callers across
 /// the crate all need exactly it.
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

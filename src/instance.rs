@@ -26,13 +26,6 @@ pub const EXIT_EVENT_NAME: &str = "Local\\VRCIgnitionExitRequest";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const OPEN_GUI_EVENT_NAME: &str = "Local\\VRCIgnitionOpenGuiRequest";
 
-/// The NUL-terminated UTF-16 form of a kernel object name, shared
-/// by the single-instance mutex and the exit event.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn wide_name(name: &str) -> Vec<u16> {
-    name.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// Opens the process-wide Setup exit event early and keeps its handle
 /// alive. Manual reset keeps a request latched until every handoff child
 /// has opened the same event, even if the current watcher already woke.
@@ -44,7 +37,7 @@ fn ensure_exit_request_event() -> Option<usize> {
     if let Some(handle) = EXIT_EVENT_HANDLE.get() {
         return Some(*handle);
     }
-    let name = wide_name(EXIT_EVENT_NAME);
+    let name = crate::platform::wide(EXIT_EVENT_NAME);
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     if handle.is_null() {
         return None;
@@ -95,7 +88,7 @@ pub fn check_single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
-    let name = wide_name("Local\\VRCIgnitionSingleInstance");
+    let name = crate::platform::wide("Local\\VRCIgnitionSingleInstance");
 
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
@@ -245,7 +238,7 @@ pub fn create_open_gui_request_event() -> Option<OpenGuiRequestEvent> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::CreateEventW;
-        let name = wide_name(OPEN_GUI_EVENT_NAME);
+        let name = crate::platform::wide(OPEN_GUI_EVENT_NAME);
         let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
         (!handle.is_null()).then_some(OpenGuiRequestEvent {
             handle: handle as usize,
@@ -264,7 +257,7 @@ pub fn request_open_gui() -> bool {
     {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
-        let name = wide_name(OPEN_GUI_EVENT_NAME);
+        let name = crate::platform::wide(OPEN_GUI_EVENT_NAME);
         let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
         if event.is_null() {
             return false;
@@ -373,8 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn wide_name_is_nul_terminated_utf16() {
-        let wide = wide_name(EXIT_EVENT_NAME);
+    fn shared_wide_is_nul_terminated_utf16() {
+        let wide = crate::platform::wide(EXIT_EVENT_NAME);
         assert_eq!(wide.len(), EXIT_EVENT_NAME.encode_utf16().count() + 1);
         assert_eq!(*wide.last().unwrap(), 0);
         assert_eq!(
