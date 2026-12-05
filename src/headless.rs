@@ -16,7 +16,12 @@ use crate::relay::{RelayController, RelayMode, RelayTarget};
 use crate::triggers::{SourceStates, TriggerScheduler, TriggerSource};
 use crate::watcher::HmdWatcher;
 
-const LOOP_INTERVAL: Duration = Duration::from_millis(100);
+/// The longest the main loop sleeps between iterations when
+/// nothing is due sooner: state changes arrive through the
+/// watcher's own polling thread, so the loop only has to notice
+/// them, the exit and open-GUI events, exited processes and
+/// scheduler deadlines.
+const MAX_LOOP_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Runs the existing runtime services without creating an eframe window.
 /// Settings are read from and (only when migrations require it) saved to
@@ -372,7 +377,17 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             &mut relay_start_mark,
             &mut relay_rx_hint_done,
         );
-        thread::sleep(LOOP_INTERVAL);
+        // Sleep until the next scheduler deadline when one is
+        // waiting, and at most MAX_LOOP_INTERVAL otherwise, so an
+        // idle headless run wakes about twice a second instead of
+        // ten times.
+        let sleep_for = match scheduler.next_deadline() {
+            Some(deadline) => deadline
+                .saturating_sub(now)
+                .clamp(Duration::from_millis(20), MAX_LOOP_INTERVAL),
+            None => MAX_LOOP_INTERVAL,
+        };
+        thread::sleep(sleep_for);
     }
 
     // A request may arrive just after the child was spawned. Keep the

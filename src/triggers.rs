@@ -152,6 +152,20 @@ impl TriggerScheduler {
         !self.pending.is_empty() || !self.rule_pending.is_empty()
     }
 
+    /// The earliest waiting deadline across event and rule
+    /// actions, if any. A caller with nothing else to wait for can
+    /// sleep until it instead of polling.
+    pub fn next_deadline(&self) -> Option<Duration> {
+        let from_events = self.pending.iter().map(|item| item.deadline).min();
+        let from_rules = self.rule_pending.iter().map(|item| item.deadline).min();
+        match (from_events, from_rules) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     /// Source `source` transitioned; `entries` is every app's
     /// (id, action, delay in seconds) for the direction that just
     /// happened, in list order. Waiting entries for the source are
