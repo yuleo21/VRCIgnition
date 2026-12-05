@@ -46,7 +46,7 @@ impl OscRelayApp {
             {
                 *stop_vrchat = true;
             }
-            if self.vrchat_profiles.iter().any(|p| p.is_default) {
+            if self.config.vrchat_profiles.iter().any(|p| p.is_default) {
                 if ui
                     .button(i18n::t("vrchat.launch_default"))
                     .on_hover_text(i18n::t("vrchat.launch_default_hover"))
@@ -60,7 +60,7 @@ impl OscRelayApp {
         ui.horizontal(|ui| {
             ui.label(i18n::t("vrchat.launcher_label"));
             let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.vrchat_exe_override)
+                egui::TextEdit::singleline(&mut self.config.vrchat.exe_path_override)
                     .desired_width(430.0)
                     .hint_text(i18n::t("vrchat.launcher_hint")),
             );
@@ -73,7 +73,7 @@ impl OscRelayApp {
             }
             if ui.button(i18n::t("common.browse")).clicked() {
                 if let Some(path) = pick_file_dialog() {
-                    self.vrchat_exe_override = path.to_string_lossy().to_string();
+                    self.config.vrchat.exe_path_override = path.to_string_lossy().to_string();
                     self.refresh_vrchat_detection();
                     *config_dirty = true;
                 }
@@ -103,7 +103,7 @@ impl OscRelayApp {
         // The OSC mismatch check needs this machine's LAN address,
         // but only when an editor on screen can actually mismatch.
         let osc_check = OscCheckContext {
-            listen_port: self.listen_port,
+            listen_port: self.config.listen_port,
             local_ip: if self.vrchat_editor.args.osc_override
                 || self
                     .profile_editor
@@ -137,12 +137,12 @@ impl OscRelayApp {
             }
         });
         ui.label(egui::RichText::new(i18n::t("preset.note")).weak().small());
-        if self.vrchat_profiles.is_empty() {
+        if self.config.vrchat_profiles.is_empty() {
             ui.label(egui::RichText::new(i18n::t("preset.empty")).weak());
         }
-        for idx in 0..self.vrchat_profiles.len() {
+        for idx in 0..self.config.vrchat_profiles.len() {
             let selected = self.selected_profile == Some(idx);
-            let is_default = self.vrchat_profiles[idx].is_default;
+            let is_default = self.config.vrchat_profiles[idx].is_default;
             ui.horizontal(|ui| {
                 if self.renaming_profile == Some(idx) {
                     ui.add(
@@ -156,7 +156,7 @@ impl OscRelayApp {
                         self.renaming_profile = None;
                     }
                 } else {
-                    let mut label = self.vrchat_profiles[idx].name.clone();
+                    let mut label = self.config.vrchat_profiles[idx].name.clone();
                     if is_default {
                         label.push_str(i18n::t("preset.default_suffix"));
                     }
@@ -201,7 +201,7 @@ impl OscRelayApp {
                     for dest_idx in 0..self.destinations.len() {
                         let dest_id = self.destinations[dest_idx].config.id.clone();
                         let dest_name = self.destinations[dest_idx].config.name.clone();
-                        let profile = &mut self.vrchat_profiles[idx];
+                        let profile = &mut self.config.vrchat_profiles[idx];
                         let mut checked = profile.app_ids.iter().any(|id| id == &dest_id);
                         if ui.checkbox(&mut checked, dest_name).changed() {
                             if toggle_profile_app_id(&mut profile.app_ids, &dest_id, checked) {

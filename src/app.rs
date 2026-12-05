@@ -22,7 +22,7 @@ use crate::app_state::{
 };
 use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
-    VrchatArgs, VrchatProfile, VrchatSettings,
+    VrchatArgs, VrchatProfile,
 };
 use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
@@ -154,9 +154,12 @@ fn port_text_valid(text: &str) -> bool {
 
 pub struct OscRelayApp {
     config_path: PathBuf,
-    listen_port: u16,
+    // The saved settings, held as one AppConfig. Its destinations
+    // list stays empty here: the live list is `destinations`
+    // (entries carry runtime state), and config_snapshot fills
+    // the saved list from the entries.
+    config: AppConfig,
     listen_port_text: String,
-    watch_interval_ms: u64,
     destinations: Vec<DestinationEntry>,
     next_id: u64,
     relay: RelayController,
@@ -170,8 +173,6 @@ pub struct OscRelayApp {
     last_hmd_connected: bool,
     last_steamvr_running: bool,
     logger: Logger,
-    auto_oscquery_fallback: bool,
-    advertised_address_override: String,
     // The advertised address resolved from the override, cached.
     // Resolving the automatic address probes the routing table
     // through a UDP socket, and the panel renders every frame, so
@@ -180,12 +181,6 @@ pub struct OscRelayApp {
     // GUI warnings read it; the fallback start resolves fresh for
     // its own run.
     cached_advertised_ip: std::net::Ipv4Addr,
-    auto_start_relay: bool,
-    stop_apps_on_exit: bool,
-    start_on_login: bool,
-    start_headless_on_login: bool,
-    minimize_to_tray: bool,
-    tray_close_default_migrated: bool,
     // Tray icon thread, present only while minimize_to_tray is on and
     // the icon was created. Runtime state only.
     tray: Option<TrayIcon>,
@@ -208,7 +203,6 @@ pub struct OscRelayApp {
     window_hidden: AtomicBool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
-    folders: Vec<String>,
     new_folder_text: String,
     // Runtime state for folder rename edit mode. Never saved to config.json.
     renaming_folder: Option<String>,
@@ -248,9 +242,6 @@ pub struct OscRelayApp {
     // been received by then; drives the one-time no-packets hint.
     relay_start_mark: Option<(Instant, u64)>,
     relay_rx_hint_done: bool,
-    // VRChat launching (SPEC 2.8): the manual setup's exe override
-    // and argument editor. The editor holds the live manual args.
-    vrchat_exe_override: String,
     vrchat_editor: VrchatArgsEditor,
     // The exe the next launch will use, from the last detection
     // (startup, override edit, or launch). None means the steam://
@@ -269,8 +260,6 @@ pub struct OscRelayApp {
     // fixed point they count from. Runtime state only.
     trigger_scheduler: TriggerScheduler,
     started_at: Instant,
-    // VRChat launch profiles (SPEC 2.9) and their runtime UI state.
-    vrchat_profiles: Vec<VrchatProfile>,
     selected_profile: Option<usize>,
     profile_editor: Option<VrchatArgsEditor>,
     renaming_profile: Option<usize>,
@@ -283,9 +272,6 @@ pub struct OscRelayApp {
     update_state: UpdateState,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
     update_status: Option<String>,
-    last_update_check_unix: u64,
-    dismissed_update_version: String,
-    ui_language: String,
     balloon_shown_for: Option<String>,
 }
 
@@ -429,9 +415,26 @@ impl OscRelayApp {
 
         let mut app = Self {
             config_path: loaded.path,
-            listen_port: loaded.config.listen_port,
+            config: AppConfig {
+                listen_port: loaded.config.listen_port,
+                watch_interval_ms: loaded.config.watch_interval_ms,
+                auto_oscquery_fallback,
+                advertised_address_override: advertised_address_override.clone(),
+                auto_start_relay,
+                stop_apps_on_exit,
+                start_on_login,
+                start_headless_on_login,
+                minimize_to_tray,
+                tray_close_default_migrated: loaded.config.tray_close_default_migrated,
+                last_update_check_unix,
+                dismissed_update_version: dismissed_update_version.clone(),
+                ui_language: ui_language.clone(),
+                folders,
+                destinations: Vec::new(),
+                vrchat: vrchat_settings.clone(),
+                vrchat_profiles: vrchat_profiles.clone(),
+            },
             listen_port_text: loaded.config.listen_port.to_string(),
-            watch_interval_ms: loaded.config.watch_interval_ms,
             destinations,
             next_id,
             relay,
@@ -441,22 +444,13 @@ impl OscRelayApp {
             last_hmd_connected,
             last_steamvr_running,
             logger,
-            auto_oscquery_fallback,
-            advertised_address_override,
             cached_advertised_ip,
-            auto_start_relay,
-            stop_apps_on_exit,
-            start_on_login,
-            start_headless_on_login,
-            minimize_to_tray,
-            tray_close_default_migrated: loaded.config.tray_close_default_migrated,
             tray: None,
             tray_channel: Arc::new(TrayChannel::new()),
             allow_exit: AtomicBool::new(false),
             window_hidden: AtomicBool::new(false),
             pending_conflict: None,
             fallback_ephemeral_port: None,
-            folders,
             new_folder_text: String::new(),
             renaming_folder: None,
             rename_buffer: String::new(),
@@ -472,14 +466,12 @@ impl OscRelayApp {
             tray_hide_notice_logged: false,
             relay_start_mark: None,
             relay_rx_hint_done: false,
-            vrchat_exe_override: vrchat_settings.exe_path_override.clone(),
             vrchat_editor: VrchatArgsEditor::from_args(vrchat_settings.args.clone()),
             detected_vrchat_exe,
             vrchat_override_missing,
             last_vrchat_running,
             trigger_scheduler: TriggerScheduler::new(),
             started_at: Instant::now(),
-            vrchat_profiles,
             selected_profile: None,
             profile_editor: None,
             renaming_profile: None,
@@ -487,9 +479,6 @@ impl OscRelayApp {
             update_state: UpdateState::Idle,
             update_rx: None,
             update_status: None,
-            last_update_check_unix,
-            dismissed_update_version,
-            ui_language,
             balloon_shown_for: None,
         };
 
@@ -513,7 +502,7 @@ impl OscRelayApp {
         #[cfg(windows)]
         crate::tray::seed_startup_foreground(&app.tray_channel);
 
-        if app.minimize_to_tray {
+        if app.config.minimize_to_tray {
             app.tray = TrayIcon::spawn(
                 cc.egui_ctx.clone(),
                 Arc::clone(&app.tray_channel),
@@ -574,7 +563,7 @@ impl OscRelayApp {
             };
             let (name, exe_path) = match id {
                 HandoffEntryId::VrChat => {
-                    let configured = self.vrchat_exe_override.trim();
+                    let configured = self.config.vrchat.exe_path_override.trim();
                     (
                         "VRChat".to_string(),
                         if configured.is_empty() {
@@ -635,7 +624,7 @@ impl OscRelayApp {
         if !self.launcher.is_running(id) {
             if let Some(entry) = self.destinations.iter().find(|d| d.id == id) {
                 self.launcher
-                    .start(entry.id, &entry.config, self.listen_port, &self.logger);
+                    .start(entry.id, &entry.config, self.config.listen_port, &self.logger);
             }
         }
         !self.pending_launch_ids.is_empty()
@@ -651,7 +640,7 @@ impl OscRelayApp {
         let mut port = 9001_u16;
         for _ in 0..1000 {
             let used =
-                port == self.listen_port || self.destinations.iter().any(|d| d.config.port == port);
+                port == self.config.listen_port || self.destinations.iter().any(|d| d.config.port == port);
             if !used {
                 return port;
             }
@@ -694,39 +683,20 @@ impl OscRelayApp {
     /// (the runtime lists are not mutated, so an undo in the same
     /// run still restores the reference if it is saved after).
     fn config_snapshot(&self) -> AppConfig {
-        let mut profiles = self.vrchat_profiles.clone();
+        let mut cfg = self.config.clone();
         if let (Some(idx), Some(editor)) = (self.selected_profile, &self.profile_editor) {
-            if let Some(profile) = profiles.get_mut(idx) {
+            if let Some(profile) = cfg.vrchat_profiles.get_mut(idx) {
                 profile.args = editor.args.clone();
             }
         }
-        for profile in &mut profiles {
+        for profile in &mut cfg.vrchat_profiles {
             profile
                 .app_ids
                 .retain(|id| self.destinations.iter().any(|d| &d.config.id == id));
         }
-        AppConfig {
-            listen_port: self.listen_port,
-            watch_interval_ms: self.watch_interval_ms,
-            auto_oscquery_fallback: self.auto_oscquery_fallback,
-            advertised_address_override: self.advertised_address_override.clone(),
-            auto_start_relay: self.auto_start_relay,
-            stop_apps_on_exit: self.stop_apps_on_exit,
-            start_on_login: self.start_on_login,
-            start_headless_on_login: self.start_headless_on_login,
-            minimize_to_tray: self.minimize_to_tray,
-            tray_close_default_migrated: self.tray_close_default_migrated,
-            last_update_check_unix: self.last_update_check_unix,
-            dismissed_update_version: self.dismissed_update_version.clone(),
-            ui_language: self.ui_language.clone(),
-            folders: self.folders.clone(),
-            destinations: self.destinations.iter().map(|d| d.config.clone()).collect(),
-            vrchat: VrchatSettings {
-                exe_path_override: self.vrchat_exe_override.clone(),
-                args: self.vrchat_editor.args.clone(),
-            },
-            vrchat_profiles: profiles,
-        }
+        cfg.destinations = self.destinations.iter().map(|d| d.config.clone()).collect();
+        cfg.vrchat.args = self.vrchat_editor.args.clone();
+        cfg
     }
 
     fn save_current_config(&self) {
@@ -753,16 +723,12 @@ impl OscRelayApp {
     /// destinations' folder fields are written back.
     fn apply_folder_op(&mut self, op: impl FnOnce(&mut AppConfig) -> bool) -> bool {
         let mut cfg = self.config_snapshot();
-        cfg.folders = std::mem::take(&mut self.folders);
-        cfg.destinations = self.destinations.iter().map(|d| d.config.clone()).collect();
         let ok = op(&mut cfg);
+        self.config.folders = cfg.folders;
         if ok {
-            self.folders = cfg.folders;
             for (entry, updated) in self.destinations.iter_mut().zip(cfg.destinations) {
                 entry.config.folder = updated.folder;
             }
-        } else {
-            self.folders = cfg.folders;
         }
         ok
     }
@@ -773,7 +739,7 @@ impl OscRelayApp {
     /// resolution. Display only; the fallback start resolves fresh
     /// and logs an invalid override once.
     fn effective_advertised_ip(&self) -> std::net::Ipv4Addr {
-        display_advertised_ip(&self.advertised_address_override, self.cached_advertised_ip)
+        display_advertised_ip(&self.config.advertised_address_override, self.cached_advertised_ip)
     }
 
     /// Re-resolves the cached advertised address. The refresh points
@@ -783,7 +749,7 @@ impl OscRelayApp {
     /// or per keystroke.
     fn refresh_advertised_ip(&mut self) {
         self.cached_advertised_ip =
-            crate::oscquery::resolve_advertised(&self.advertised_address_override).ip;
+            crate::oscquery::resolve_advertised(&self.config.advertised_address_override).ip;
     }
 
     fn destination_points_at_listen_port(
@@ -791,7 +757,7 @@ impl OscRelayApp {
         cfg: &DestinationConfig,
         local_ip: std::net::Ipv4Addr,
     ) -> bool {
-        if !cfg.use_osc || cfg.port != self.listen_port {
+        if !cfg.use_osc || cfg.port != self.config.listen_port {
             return false;
         }
         // Same local-host test the relay loop applies when it skips
@@ -815,7 +781,7 @@ impl OscRelayApp {
 
     fn start_relay_flow(&mut self) {
         self.refresh_advertised_ip();
-        match self.relay.start(self.listen_port) {
+        match self.relay.start(self.config.listen_port) {
             StartOutcome::Started => {
                 self.pending_conflict = None;
                 self.fallback_ephemeral_port = None;
@@ -824,7 +790,7 @@ impl OscRelayApp {
             StartOutcome::PortInUse(conflict) => {
                 if conflict.owner_is_self {
                     self.logger.push(i18n::t("log.app.port_held_by_other"));
-                } else if self.auto_oscquery_fallback {
+                } else if self.config.auto_oscquery_fallback {
                     self.start_fallback_flow();
                 } else {
                     self.pending_conflict = Some(conflict);
@@ -841,7 +807,7 @@ impl OscRelayApp {
     /// when the port is taken and the fallback would need confirmation,
     /// the auto-start is skipped and the relay stays stopped.
     fn start_relay_on_launch(&mut self) {
-        match self.relay.start(self.listen_port) {
+        match self.relay.start(self.config.listen_port) {
             StartOutcome::Started => {
                 self.logger.push(i18n::t("log.app.auto_started"));
                 self.log_no_relay_targets_hint();
@@ -849,7 +815,7 @@ impl OscRelayApp {
             StartOutcome::PortInUse(conflict) => {
                 if conflict.owner_is_self {
                     self.logger.push(i18n::t("log.app.auto_skipped_self"));
-                } else if self.auto_oscquery_fallback {
+                } else if self.config.auto_oscquery_fallback {
                     self.logger.push(i18n::t("log.app.auto_fallback"));
                     self.start_fallback_flow();
                 } else {
@@ -863,7 +829,7 @@ impl OscRelayApp {
     }
 
     fn start_fallback_flow(&mut self) {
-        let resolved = crate::oscquery::resolve_advertised(&self.advertised_address_override);
+        let resolved = crate::oscquery::resolve_advertised(&self.config.advertised_address_override);
         // The fallback start is one of the cache's refresh points:
         // store this fresh resolution so later warnings read the
         // address this run actually advertises.
@@ -875,7 +841,7 @@ impl OscRelayApp {
         let advertised_ip = resolved.ip;
         match self
             .relay
-            .start_fallback(self.listen_port, advertised_ip, resolved.is_override)
+            .start_fallback(self.config.listen_port, advertised_ip, resolved.is_override)
         {
             Ok(ephemeral) => {
                 self.fallback_ephemeral_port = Some(ephemeral);
@@ -891,7 +857,7 @@ impl OscRelayApp {
                 for name in names {
                     self.logger.push(i18n::tf(
                         "log.app.fallback_skip",
-                        &[("name", &name), ("port", &self.listen_port.to_string())],
+                        &[("name", &name), ("port", &self.config.listen_port.to_string())],
                     ));
                 }
             }
@@ -942,8 +908,8 @@ impl OscRelayApp {
     /// cached override-missing flag with it. Called at startup, when
     /// the override is edited, and at each launch — never per frame.
     fn refresh_vrchat_detection(&mut self) {
-        self.detected_vrchat_exe = vrchat::detect_vrchat_exe(&self.vrchat_exe_override);
-        let trimmed = self.vrchat_exe_override.trim();
+        self.detected_vrchat_exe = vrchat::detect_vrchat_exe(&self.config.vrchat.exe_path_override);
+        let trimmed = self.config.vrchat.exe_path_override.trim();
         self.vrchat_override_missing = !trimmed.is_empty() && !Path::new(trimmed).is_file();
     }
 
@@ -995,7 +961,7 @@ impl OscRelayApp {
     /// shell-association apps cannot stall the UI; VRChat launches
     /// right away, in parallel with the queued starts.
     fn launch_profile(&mut self, idx: usize) {
-        let Some(profile) = self.vrchat_profiles.get(idx).cloned() else {
+        let Some(profile) = self.config.vrchat_profiles.get(idx).cloned() else {
             return;
         };
         // The editor holds the selected profile's live args.
@@ -1098,15 +1064,15 @@ impl OscRelayApp {
             PendingProfileAction::New => {
                 let name = i18n::tf(
                     "preset.default_name",
-                    &[("n", &(self.vrchat_profiles.len() + 1).to_string())],
+                    &[("n", &(self.config.vrchat_profiles.len() + 1).to_string())],
                 );
-                self.vrchat_profiles.push(VrchatProfile {
+                self.config.vrchat_profiles.push(VrchatProfile {
                     name,
                     args: self.vrchat_editor.args.clone(),
                     app_ids: Vec::new(),
                     is_default: false,
                 });
-                let idx = self.vrchat_profiles.len() - 1;
+                let idx = self.config.vrchat_profiles.len() - 1;
                 self.select_profile(Some(idx));
                 self.mark_config_dirty();
             }
@@ -1124,7 +1090,7 @@ impl OscRelayApp {
                 self.launch_profile(idx);
             }
             PendingProfileAction::Duplicate(idx) => {
-                if let Some(mut copy) = self.vrchat_profiles.get(idx).cloned() {
+                if let Some(mut copy) = self.config.vrchat_profiles.get(idx).cloned() {
                     // The editor holds the selected profile's live args.
                     if self.selected_profile == Some(idx) {
                         if let Some(editor) = &self.profile_editor {
@@ -1133,25 +1099,25 @@ impl OscRelayApp {
                     }
                     copy.name = i18n::tf("preset.copy_suffix", &[("name", &copy.name)]);
                     copy.is_default = false;
-                    self.vrchat_profiles.push(copy);
-                    let new_idx = self.vrchat_profiles.len() - 1;
+                    self.config.vrchat_profiles.push(copy);
+                    let new_idx = self.config.vrchat_profiles.len() - 1;
                     self.select_profile(Some(new_idx));
                     self.mark_config_dirty();
                 }
             }
             PendingProfileAction::Delete(idx) => {
-                if idx < self.vrchat_profiles.len() {
+                if idx < self.config.vrchat_profiles.len() {
                     // Sync the editor into the selected profile while
                     // the indexes are still valid, then remove and
                     // rebuild the selection without another write-back
                     // (indexes shift in the removal).
                     if let (Some(sel), Some(editor)) = (self.selected_profile, &self.profile_editor)
                     {
-                        if let Some(profile) = self.vrchat_profiles.get_mut(sel) {
+                        if let Some(profile) = self.config.vrchat_profiles.get_mut(sel) {
                             profile.args = editor.args.clone();
                         }
                     }
-                    let removed = self.vrchat_profiles.remove(idx);
+                    let removed = self.config.vrchat_profiles.remove(idx);
                     self.logger.push(i18n::tf(
                         "log.app.preset_deleted",
                         &[("name", &removed.name)],
@@ -1163,19 +1129,19 @@ impl OscRelayApp {
                     self.renaming_profile = index_after_removal(self.renaming_profile, idx);
                     self.profile_editor = self
                         .selected_profile
-                        .and_then(|i| self.vrchat_profiles.get(i))
+                        .and_then(|i| self.config.vrchat_profiles.get(i))
                         .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
                     self.mark_config_dirty();
                 }
             }
             PendingProfileAction::SetDefault(idx) => {
-                for (i, profile) in self.vrchat_profiles.iter_mut().enumerate() {
+                for (i, profile) in self.config.vrchat_profiles.iter_mut().enumerate() {
                     profile.is_default = i == idx;
                 }
                 self.mark_config_dirty();
             }
             PendingProfileAction::RenameStart(idx) => {
-                if let Some(profile) = self.vrchat_profiles.get(idx) {
+                if let Some(profile) = self.config.vrchat_profiles.get(idx) {
                     self.profile_rename_buffer = profile.name.clone();
                     self.renaming_profile = Some(idx);
                 }
@@ -1187,7 +1153,7 @@ impl OscRelayApp {
                     // like folder rename.
                     self.logger
                         .push(i18n::t("log.app.preset_rename_empty").to_string());
-                } else if let Some(profile) = self.vrchat_profiles.get_mut(idx) {
+                } else if let Some(profile) = self.config.vrchat_profiles.get_mut(idx) {
                     profile.name = new_name;
                     self.renaming_profile = None;
                     self.mark_config_dirty();
@@ -1203,13 +1169,13 @@ impl OscRelayApp {
     fn select_profile(&mut self, idx: Option<usize>) {
         // Write the outgoing editor's args back before switching.
         if let (Some(old), Some(editor)) = (self.selected_profile, &self.profile_editor) {
-            if let Some(profile) = self.vrchat_profiles.get_mut(old) {
+            if let Some(profile) = self.config.vrchat_profiles.get_mut(old) {
                 profile.args = editor.args.clone();
             }
         }
         self.selected_profile = idx;
         self.profile_editor = idx
-            .and_then(|i| self.vrchat_profiles.get(i))
+            .and_then(|i| self.config.vrchat_profiles.get(i))
             .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
     }
 
@@ -1269,7 +1235,7 @@ impl OscRelayApp {
             let actions = show_destination(
                 ui,
                 entry,
-                &self.folders,
+                &self.config.folders,
                 is_proc_running,
                 can_move_up,
                 can_move_down,
@@ -1325,7 +1291,7 @@ impl OscRelayApp {
             &mut self.trigger_scheduler,
             &mut self.launcher,
             &self.logger,
-            self.listen_port,
+            self.config.listen_port,
             &entries,
             entry_id,
             action,
@@ -1353,7 +1319,7 @@ impl OscRelayApp {
             &mut self.trigger_scheduler,
             &mut self.launcher,
             &self.logger,
-            self.listen_port,
+            self.config.listen_port,
             &entries,
             source,
             was_active,
@@ -1385,7 +1351,7 @@ impl OscRelayApp {
             &mut self.trigger_scheduler,
             &mut self.launcher,
             &self.logger,
-            self.listen_port,
+            self.config.listen_port,
             &entries,
             states,
             now,
@@ -1579,7 +1545,7 @@ impl eframe::App for OscRelayApp {
         // remains a real exit; without a live tray there is no handoff.
         if ctx.input(|i| i.viewport().close_requested()) {
             let allow_exit = self.allow_exit.load(Ordering::SeqCst);
-            let hide = close_should_hide(self.minimize_to_tray, self.tray_available(), allow_exit);
+            let hide = close_should_hide(self.config.minimize_to_tray, self.tray_available(), allow_exit);
             if hide {
                 let mut fallback_to_tray = false;
                 if self.trigger_scheduler.has_pending_actions() {
@@ -1645,7 +1611,7 @@ impl eframe::App for OscRelayApp {
                     Some(crate::relay::RelayMode::OscQueryFallback) => self.start_fallback_flow(),
                     None => {}
                 }
-            } else if self.auto_start_relay {
+            } else if self.config.auto_start_relay {
                 self.start_relay_on_launch();
             }
             if self.runtime_handoff.is_none() {
@@ -1899,16 +1865,16 @@ impl eframe::App for OscRelayApp {
                         // With no folders, one flat section keeps the
                         // previous layout.
                         let mut sections: Vec<(Option<String>, Vec<usize>)> = Vec::new();
-                        if self.folders.is_empty() {
+                        if self.config.folders.is_empty() {
                             sections.push((None, (0..self.destinations.len()).collect()));
                         } else {
-                            for folder in &self.folders {
+                            for folder in &self.config.folders {
                                 let idxs: Vec<usize> = self
                                     .destinations
                                     .iter()
                                     .enumerate()
                                     .filter(|(_, d)| {
-                                        effective_folder(&self.folders, &d.config)
+                                        effective_folder(&self.config.folders, &d.config)
                                             == Some(folder.as_str())
                                     })
                                     .map(|(i, _)| i)
@@ -1920,7 +1886,7 @@ impl eframe::App for OscRelayApp {
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, d)| {
-                                    effective_folder(&self.folders, &d.config).is_none()
+                                    effective_folder(&self.config.folders, &d.config).is_none()
                                 })
                                 .map(|(i, _)| i)
                                 .collect();
@@ -2018,7 +1984,7 @@ impl eframe::App for OscRelayApp {
                                     }
                                 }
                                 None => {
-                                    if self.folders.is_empty() {
+                                    if self.config.folders.is_empty() {
                                         self.show_destination_entries(
                                             ui,
                                             idxs,
@@ -2225,7 +2191,7 @@ impl eframe::App for OscRelayApp {
             self.launcher.stop(VRCHAT_ENTRY_ID, "VRChat", &self.logger);
         }
         if launch_default_profile {
-            match self.vrchat_profiles.iter().position(|p| p.is_default) {
+            match self.config.vrchat_profiles.iter().position(|p| p.is_default) {
                 Some(idx) => self.launch_profile(idx),
                 None => self.logger.push(i18n::t("log.app.no_default_preset")),
             }
@@ -2235,7 +2201,7 @@ impl eframe::App for OscRelayApp {
             let entry = &self.destinations[idx];
             self.trigger_scheduler.cancel_app(entry.id);
             self.launcher
-                .start(entry.id, &entry.config, self.listen_port, &self.logger);
+                .start(entry.id, &entry.config, self.config.listen_port, &self.logger);
         }
         if let Some(idx) = stop_idx {
             let entry = &self.destinations[idx];
@@ -2268,7 +2234,7 @@ impl eframe::App for OscRelayApp {
             // join the replaced app's presets.
             if let Some((replaced, _)) = self.deleted_snapshot.replace((entry.config.clone(), idx))
             {
-                prune_profile_app_id(&mut self.vrchat_profiles, &replaced.id);
+                prune_profile_app_id(&mut self.config.vrchat_profiles, &replaced.id);
             }
             config_dirty = true;
         }
@@ -2397,7 +2363,7 @@ impl eframe::App for OscRelayApp {
         }
 
         if let Some((dragged_id, target)) = pending_drop {
-            let folders_snapshot = self.folders.clone();
+            let folders_snapshot = self.config.folders.clone();
             if move_destination_to_folder(
                 &mut self.destinations,
                 &folders_snapshot,
@@ -2409,7 +2375,7 @@ impl eframe::App for OscRelayApp {
         }
 
         if let Some((dragged_id, target_id, before)) = pending_reorder {
-            let folders_snapshot = self.folders.clone();
+            let folders_snapshot = self.config.folders.clone();
             if move_destination_next_to(
                 &mut self.destinations,
                 &folders_snapshot,
@@ -2442,7 +2408,7 @@ impl eframe::App for OscRelayApp {
         // Stop the relay explicitly so the OSCQuery goodbye goes out
         // here, not only when the controller drops after on_exit.
         self.relay.stop();
-        if self.stop_apps_on_exit && !self.handing_off_to_headless {
+        if self.config.stop_apps_on_exit && !self.handing_off_to_headless {
             self.launcher.stop_all(&self.logger);
         }
         // No exit hand-off is waited for here: a tray Exit out

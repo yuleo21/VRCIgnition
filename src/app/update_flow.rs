@@ -63,8 +63,8 @@ impl OscRelayApp {
     /// True when the automatic update check is due: never
     /// checked, or the last successful check is over 24 hours old.
     pub(super) fn update_check_due(&self) -> bool {
-        self.last_update_check_unix == 0
-            || now_unix().saturating_sub(self.last_update_check_unix) >= UPDATE_CHECK_INTERVAL_SECS
+        self.config.last_update_check_unix == 0
+            || now_unix().saturating_sub(self.config.last_update_check_unix) >= UPDATE_CHECK_INTERVAL_SECS
     }
 
     /// Starts a version check on a worker thread. `manual` checks
@@ -174,7 +174,7 @@ impl OscRelayApp {
                     self.update_state = UpdateState::Idle;
                     match result {
                         Ok(info) => {
-                            self.last_update_check_unix = now_unix();
+                            self.config.last_update_check_unix = now_unix();
                             self.mark_config_dirty();
                             match info {
                                 Some(info) => {
@@ -188,7 +188,7 @@ impl OscRelayApp {
                                             &[("version", &info.version)],
                                         ));
                                     }
-                                    if info.version != self.dismissed_update_version {
+                                    if info.version != self.config.dismissed_update_version {
                                         if self.balloon_shown_for.as_deref()
                                             != Some(info.version.as_str())
                                         {

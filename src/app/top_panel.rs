@@ -21,14 +21,14 @@ impl OscRelayApp {
                 if port_resp.changed() {
                     if let Ok(p) = self.listen_port_text.trim().parse::<u16>() {
                         if p > 0 {
-                            self.listen_port = p;
+                            self.config.listen_port = p;
                             self.mark_config_dirty();
                         }
                     }
                 }
                 if port_resp.lost_focus() {
-                    self.listen_port_text = self.listen_port.to_string();
-                    if let Some(hint) = config::stale_listen_port_hint(self.listen_port) {
+                    self.listen_port_text = self.config.listen_port.to_string();
+                    if let Some(hint) = config::stale_listen_port_hint(self.config.listen_port) {
                         self.logger.push(hint);
                     }
                 }
@@ -118,7 +118,7 @@ impl OscRelayApp {
             ui.horizontal(|ui| {
                 if ui
                     .checkbox(
-                        &mut self.auto_start_relay,
+                        &mut self.config.auto_start_relay,
                         i18n::t("settings.auto_start_relay"),
                     )
                     .on_hover_text(i18n::t("settings.auto_start_relay_hover"))
@@ -137,7 +137,7 @@ impl OscRelayApp {
             // readable in either UI language.
             ui.horizontal(|ui| {
                 ui.label(i18n::t("settings.language"));
-                let current = match self.ui_language.as_str() {
+                let current = match self.config.ui_language.as_str() {
                     "en" => "en",
                     "ja" => "ja",
                     _ => "auto",
@@ -159,7 +159,7 @@ impl OscRelayApp {
                         ui.selectable_value(&mut selected, "ja", "日本語");
                     });
                 if selected != current {
-                    self.ui_language = selected.to_string();
+                    self.config.ui_language = selected.to_string();
                     let resolved =
                         i18n::resolve_language(Some(selected), None, platform::os_is_japanese());
                     i18n::set_language(resolved);
@@ -174,7 +174,7 @@ impl OscRelayApp {
                     ui.horizontal(|ui| {
                         if ui
                             .checkbox(
-                                &mut self.auto_oscquery_fallback,
+                                &mut self.config.auto_oscquery_fallback,
                                 i18n::t("settings.auto_fallback"),
                             )
                             .on_hover_text(i18n::t("settings.auto_fallback_hover"))
@@ -186,7 +186,7 @@ impl OscRelayApp {
                     ui.horizontal(|ui| {
                         ui.label(i18n::t("settings.advertised_override"));
                         let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.advertised_address_override)
+                            egui::TextEdit::singleline(&mut self.config.advertised_address_override)
                                 .desired_width(120.0)
                                 .hint_text(i18n::t("settings.advertised_override_hint")),
                         );
@@ -204,7 +204,7 @@ impl OscRelayApp {
             ui.horizontal(|ui| {
                 if ui
                     .checkbox(
-                        &mut self.stop_apps_on_exit,
+                        &mut self.config.stop_apps_on_exit,
                         i18n::t("settings.stop_on_exit"),
                     )
                     .on_hover_text(i18n::t("settings.stop_on_exit_hover"))
@@ -216,15 +216,15 @@ impl OscRelayApp {
                 {
                     ui.separator();
                     let login_resp = ui
-                        .checkbox(&mut self.start_on_login, i18n::t("settings.start_on_login"))
+                        .checkbox(&mut self.config.start_on_login, i18n::t("settings.start_on_login"))
                         .on_hover_text(i18n::t("settings.start_on_login_hover"));
                     if login_resp.changed() {
                         match platform::set_start_on_login(
-                            self.start_on_login,
-                            self.start_headless_on_login,
+                            self.config.start_on_login,
+                            self.config.start_headless_on_login,
                         ) {
                             Ok(()) => {
-                                self.logger.push(if self.start_on_login {
+                                self.logger.push(if self.config.start_on_login {
                                     i18n::t("log.app.login_registered")
                                 } else {
                                     i18n::t("log.app.login_removed")
@@ -234,7 +234,7 @@ impl OscRelayApp {
                             Err(err) => {
                                 // The registry does not match the checkbox;
                                 // put the flag back so the UI stays true.
-                                self.start_on_login = !self.start_on_login;
+                                self.config.start_on_login = !self.config.start_on_login;
                                 self.logger
                                     .push(i18n::tf("log.app.login_failed", &[("error", &err)]));
                             }
@@ -246,9 +246,9 @@ impl OscRelayApp {
                     // kept while it is off; it just has no effect.
                     let headless_login_resp = ui
                         .add_enabled(
-                            self.start_on_login,
+                            self.config.start_on_login,
                             egui::Checkbox::new(
-                                &mut self.start_headless_on_login,
+                                &mut self.config.start_headless_on_login,
                                 i18n::t("settings.start_headless_on_login"),
                             ),
                         )
@@ -257,13 +257,13 @@ impl OscRelayApp {
                         // Start-on-login is on here (the checkbox is
                         // disabled otherwise), so this rewrites the
                         // Run value with the new command at once.
-                        match platform::set_start_on_login(true, self.start_headless_on_login) {
+                        match platform::set_start_on_login(true, self.config.start_headless_on_login) {
                             Ok(()) => {
                                 self.logger.push(i18n::t("log.app.login_headless_changed"));
                                 self.mark_config_dirty();
                             }
                             Err(err) => {
-                                self.start_headless_on_login = !self.start_headless_on_login;
+                                self.config.start_headless_on_login = !self.config.start_headless_on_login;
                                 self.logger
                                     .push(i18n::tf("log.app.login_failed", &[("error", &err)]));
                             }
@@ -272,13 +272,13 @@ impl OscRelayApp {
                     ui.separator();
                     let tray_resp = ui
                         .checkbox(
-                            &mut self.minimize_to_tray,
+                            &mut self.config.minimize_to_tray,
                             i18n::t("settings.minimize_to_tray"),
                         )
                         .on_hover_text(i18n::t("settings.minimize_to_tray_hover"));
                     if tray_resp.changed() {
                         self.mark_config_dirty();
-                        if self.minimize_to_tray {
+                        if self.config.minimize_to_tray {
                             if self.tray.is_none() {
                                 self.tray = TrayIcon::spawn(
                                     ui.ctx().clone(),
@@ -368,7 +368,7 @@ impl OscRelayApp {
                 Launching,
             }
             let banner = match &self.update_state {
-                UpdateState::Available(info) if info.version != self.dismissed_update_version => {
+                UpdateState::Available(info) if info.version != self.config.dismissed_update_version => {
                     UpdateBanner::Available(info.version.clone())
                 }
                 UpdateState::Downloading { done, total, .. } => {
@@ -388,7 +388,7 @@ impl OscRelayApp {
                             self.start_update_download(ui.ctx());
                         }
                         if ui.button(i18n::t("update.later")).clicked() {
-                            self.dismissed_update_version = version.clone();
+                            self.config.dismissed_update_version = version.clone();
                             self.update_state = UpdateState::Idle;
                             self.mark_config_dirty();
                         }
