@@ -10,7 +10,7 @@ use mdns_sd::{ServiceDaemon, ServiceInfo};
 
 use crate::logger::Logger;
 
-const APP_NAME: &str = "VRC Ignition";
+const APP_NAME: &str = crate::PRODUCT_NAME;
 const MAX_REQUEST_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

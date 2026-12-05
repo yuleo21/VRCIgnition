@@ -120,11 +120,11 @@ pub fn notify_already_running() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
         };
-        let message: Vec<u16> = "VRC Ignition is already running."
+        let message: Vec<u16> = format!("{} is already running.", crate::PRODUCT_NAME)
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let title: Vec<u16> = "VRC Ignition"
+        let title: Vec<u16> = crate::PRODUCT_NAME
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();

@@ -161,7 +161,8 @@ fn main() {
             }
         }
         StartupMode::Help => println!(
-            "VRC Ignition\n\nUsage:\n  VRCIgnition.exe              Start the windowed app\n  VRCIgnition.exe --headless   Run monitoring and automation without a window\n  VRCIgnition.exe --help       Show this help"
+            "{}\n\nUsage:\n  VRCIgnition.exe              Start the windowed app\n  VRCIgnition.exe --headless   Run monitoring and automation without a window\n  VRCIgnition.exe --help       Show this help",
+            PRODUCT_NAME
         ),
     }
 }

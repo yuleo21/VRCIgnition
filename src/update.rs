@@ -298,7 +298,7 @@ fn http_open(url: &str) -> Result<HttpRequest, String> {
     }
 
     let (host, port, path) = split_url(url)?;
-    let agent = wide(&format!("VRC Ignition/{}", env!("CARGO_PKG_VERSION")));
+    let agent = wide(&format!("{}/{}", crate::PRODUCT_NAME, env!("CARGO_PKG_VERSION")));
     let session = unsafe {
         WinHttpOpen(
             agent.as_ptr(),

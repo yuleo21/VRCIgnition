@@ -2546,7 +2546,7 @@ fn add_tray_icon(
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = TRAY_CALLBACK;
     data.hIcon = icon;
-    let tip = crate::platform::wide("VRC Ignition");
+    let tip = crate::platform::wide(crate::PRODUCT_NAME);
     let count = tip.len().min(data.szTip.len() - 1);
     data.szTip[..count].copy_from_slice(&tip[..count]);
     if unsafe { Shell_NotifyIconW(NIM_ADD, &mut data) } == 0 {
