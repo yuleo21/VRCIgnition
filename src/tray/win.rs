@@ -4,6 +4,9 @@
 //! live in logic.rs and foreground.rs; this file gathers facts
 //! and carries the decisions out.
 
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
 use super::foreground::*;
 use super::logic::*;
 use super::{PendingHandoff, TrayChannel};

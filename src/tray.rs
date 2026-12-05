@@ -35,9 +35,6 @@
 //! lines, all localized.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::Arc;
-#[cfg(windows)]
-use std::thread::JoinHandle;
 
 pub(crate) mod foreground;
 pub(crate) mod logic;
@@ -48,6 +45,8 @@ pub(crate) use foreground::*;
 pub(crate) use logic::*;
 #[cfg(windows)]
 pub use win::{capture_startup_foreground, TrayIcon};
+#[cfg(windows)]
+pub(crate) use win::{request_exit_installer, request_foreground_handoff, seed_startup_foreground};
 
 /// The one channel between the app and the tray thread, created
 /// once by the app and shared with every tray spawn, so a settings
@@ -146,14 +145,14 @@ pub struct TrayIcon;
 impl TrayIcon {
     pub fn spawn(
         _ctx: eframe::egui::Context,
-        _channel: Arc<TrayChannel>,
+        _channel: std::sync::Arc<TrayChannel>,
         _logger: crate::logger::Logger,
     ) -> Option<Self> {
         None
     }
 
     pub fn spawn_headless(
-        _stop_requested: Arc<std::sync::atomic::AtomicBool>,
+        _stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
         _logger: crate::logger::Logger,
     ) -> Option<Self> {
         None

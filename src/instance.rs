@@ -286,7 +286,7 @@ pub fn spawn_exit_request_watcher(
     logger: crate::logger::Logger,
 ) {
     let Some(handle) = ensure_exit_request_event() else {
-        logger.push(i18n::t("log.instance.exit_event_failed"));
+        logger.push(crate::i18n::t("log.instance.exit_event_failed"));
         return;
     };
     std::thread::spawn(move || exit_request_loop(handle, channel, ctx, logger));
