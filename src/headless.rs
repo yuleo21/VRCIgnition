@@ -27,6 +27,8 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     logger.disable_in_memory_buffering();
     let config_path = config::config_file_path();
     let log_path = config_path.with_file_name("headless.log");
+    // English on purpose: this error returns before i18n::init
+    // runs and reaches only the terminal.
     logger
         .set_log_file(&log_path)
         .map_err(|err| format!("could not open headless log {}: {err}", log_path.display()))?;
@@ -47,7 +49,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     // this thread begins waiting remains available to the watcher.
     let stop_requested = Arc::new(AtomicBool::new(false));
     if !instance::spawn_headless_exit_request_watcher(Arc::clone(&stop_requested)) {
-        logger.push("Could not create the Setup exit-request event.");
+        logger.push(i18n::t("log.instance.exit_event_failed"));
     }
 
     let loaded = config::load_config();
@@ -88,7 +90,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
 
     let signal_flag = Arc::clone(&stop_requested);
     if let Err(err) = ctrlc::set_handler(move || signal_flag.store(true, Ordering::SeqCst)) {
-        let message = format!("could not install Ctrl+C handler: {err}");
+        let message = i18n::tf("log.headless.ctrlc_failed", &[("error", &err.to_string())]);
         logger.push(&message);
         return Err(message);
     }

@@ -355,5 +355,8 @@
   "common.stop": "Stop",
   "preset.copy_suffix": "{name} (Copy)",
   "preset.default_name": "Launch preset {n}",
-  "app_state.deleted_app": "{id} (deleted app \"{name}\")"
+  "app_state.deleted_app": "{id} (deleted app \"{name}\")",
+  "common.unknown": "unknown",
+  "log.headless.ctrlc_failed": "Could not install Ctrl+C handler: {error}",
+  "log.instance.exit_event_failed": "Could not create the Setup exit-request event."
 }

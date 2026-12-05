@@ -514,6 +514,9 @@ pub const KEYS: &[&str] = &[
     "preset.copy_suffix",
     "preset.default_name",
     "app_state.deleted_app",
+    "common.unknown",
+    "log.headless.ctrlc_failed",
+    "log.instance.exit_event_failed",
 ];
 
 #[cfg(test)]

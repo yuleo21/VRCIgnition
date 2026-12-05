@@ -285,7 +285,7 @@ impl ShellProcess {
         if ok == 0 {
             Some(Ok(i18n::tf(
                 "log.launcher.exit_status",
-                &[("code", "不明")],
+                &[("code", i18n::t("common.unknown"))],
             )))
         } else {
             Some(Ok(i18n::tf(

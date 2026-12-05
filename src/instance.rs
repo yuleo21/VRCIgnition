@@ -120,7 +120,7 @@ pub fn notify_already_running() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
         };
-        let message: Vec<u16> = format!("{} is already running.", crate::PRODUCT_NAME)
+        let message: Vec<u16> = crate::i18n::t("instance.already_running")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -293,7 +293,7 @@ pub fn spawn_exit_request_watcher(
     logger: crate::logger::Logger,
 ) {
     let Some(handle) = ensure_exit_request_event() else {
-        logger.push("Could not create the Setup exit-request event.");
+        logger.push(i18n::t("log.instance.exit_event_failed"));
         return;
     };
     std::thread::spawn(move || exit_request_loop(handle, channel, ctx, logger));

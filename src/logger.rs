@@ -87,6 +87,8 @@ impl Logger {
             (guard.ctx.clone(), file_error)
         };
         if let Some(err) = file_error {
+            // English on purpose: the logger reports its own failure
+            // here; it must not depend on i18n.
             let _ = writeln!(io::stderr().lock(), "headless log write failed: {err}");
         }
         if let Some(ctx) = ctx {
