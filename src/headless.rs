@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{self, AppConfig, DestinationConfig, TriggerAction};
+use crate::config::{self, AppConfig, DestinationConfig};
 use crate::exit_lifecycle::{decide_headless_flow, HeadlessFlow};
 use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
@@ -283,150 +283,92 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         launcher.poll_exits(&logger);
         let status = watcher.status();
         let now = started_at.elapsed();
-
-        handle_trigger_transition(
-            &mut scheduler,
-            TriggerTransition {
-                source: TriggerSource::Hmd,
-                was_active: previous.hmd,
-                is_active: status.hmd_connected,
-                rise_label: i18n::t("ctx.hmd_connect"),
-                fall_label: i18n::t("ctx.hmd_disconnect"),
-                destinations: &settings.destinations,
-                now,
-                listen_port: settings.listen_port,
-            },
-            &mut launcher,
-            &logger,
-            |destination| {
-                (
-                    destination.on_hmd_connect,
-                    destination.on_hmd_connect_delay_secs,
-                )
-            },
-            |destination| {
-                (
-                    destination.on_hmd_disconnect,
-                    destination.on_hmd_disconnect_delay_secs,
-                )
-            },
-        );
-        handle_trigger_transition(
-            &mut scheduler,
-            TriggerTransition {
-                source: TriggerSource::SteamVr,
-                was_active: previous.steamvr,
-                is_active: status.steamvr_running,
-                rise_label: i18n::t("ctx.steamvr_start"),
-                fall_label: i18n::t("ctx.steamvr_stop"),
-                destinations: &settings.destinations,
-                now,
-                listen_port: settings.listen_port,
-            },
-            &mut launcher,
-            &logger,
-            |destination| {
-                (
-                    destination.on_steamvr_start,
-                    destination.on_steamvr_start_delay_secs,
-                )
-            },
-            |destination| {
-                (
-                    destination.on_steamvr_stop,
-                    destination.on_steamvr_stop_delay_secs,
-                )
-            },
-        );
-        handle_trigger_transition(
-            &mut scheduler,
-            TriggerTransition {
-                source: TriggerSource::VrChat,
-                was_active: previous.vrchat,
-                is_active: status.vrchat_running,
-                rise_label: i18n::t("ctx.vrchat_start"),
-                fall_label: i18n::t("ctx.vrchat_exit"),
-                destinations: &settings.destinations,
-                now,
-                listen_port: settings.listen_port,
-            },
-            &mut launcher,
-            &logger,
-            |destination| {
-                (
-                    destination.on_vrchat_start,
-                    destination.on_vrchat_start_delay_secs,
-                )
-            },
-            |destination| {
-                (
-                    destination.on_vrchat_stop,
-                    destination.on_vrchat_stop_delay_secs,
-                )
-            },
-        );
-        previous = source_states(status);
-
-        let condition_context = i18n::t("row.conditions");
-        let rules: Vec<(u64, &crate::config::ConditionRule)> = settings
+        let entries: Vec<(u64, &DestinationConfig)> = settings
             .destinations
             .iter()
             .enumerate()
-            .flat_map(|(index, destination)| {
-                destination
-                    .conditions
-                    .iter()
-                    .map(move |rule| (runtime_entry_id(index), rule))
-            })
+            .map(|(index, destination)| (runtime_entry_id(index), destination))
             .collect();
-        let condition_outcome =
-            scheduler.evaluate_conditions(rules, source_states(status), condition_context, now);
-        for item in &condition_outcome.scheduled {
-            if let Some(destination) = destination_for_id(&settings.destinations, item.entry_id) {
-                let seconds = item.delay_secs.to_string();
-                logger.push(i18n::tf(
-                    "log.app.trigger_delayed",
-                    &[
-                        ("name", &destination.name),
-                        ("context", condition_context),
-                        ("action", item.action.label()),
-                        ("seconds", &seconds),
-                    ],
-                ));
-            }
-        }
-        for item in condition_outcome.due {
-            apply_trigger_action(
-                item.entry_id,
-                item.action,
-                Some(&item.context),
-                &settings.destinations,
-                settings.listen_port,
-                &mut launcher,
-                &logger,
-            );
-        }
+
+        crate::automation::handle_trigger_transition(
+            &mut scheduler,
+            &mut launcher,
+            &logger,
+            settings.listen_port,
+            &entries,
+            TriggerSource::Hmd,
+            previous.hmd,
+            status.hmd_connected,
+            i18n::t("ctx.hmd_connect"),
+            i18n::t("ctx.hmd_disconnect"),
+            |d| (d.on_hmd_connect, d.on_hmd_connect_delay_secs),
+            |d| (d.on_hmd_disconnect, d.on_hmd_disconnect_delay_secs),
+            now,
+        );
+        crate::automation::handle_trigger_transition(
+            &mut scheduler,
+            &mut launcher,
+            &logger,
+            settings.listen_port,
+            &entries,
+            TriggerSource::SteamVr,
+            previous.steamvr,
+            status.steamvr_running,
+            i18n::t("ctx.steamvr_start"),
+            i18n::t("ctx.steamvr_stop"),
+            |d| (d.on_steamvr_start, d.on_steamvr_start_delay_secs),
+            |d| (d.on_steamvr_stop, d.on_steamvr_stop_delay_secs),
+            now,
+        );
+        crate::automation::handle_trigger_transition(
+            &mut scheduler,
+            &mut launcher,
+            &logger,
+            settings.listen_port,
+            &entries,
+            TriggerSource::VrChat,
+            previous.vrchat,
+            status.vrchat_running,
+            i18n::t("ctx.vrchat_start"),
+            i18n::t("ctx.vrchat_exit"),
+            |d| (d.on_vrchat_start, d.on_vrchat_start_delay_secs),
+            |d| (d.on_vrchat_stop, d.on_vrchat_stop_delay_secs),
+            now,
+        );
+        previous = source_states(status);
+
+        crate::automation::evaluate_condition_rules(
+            &mut scheduler,
+            &mut launcher,
+            &logger,
+            settings.listen_port,
+            &entries,
+            source_states(status),
+            now,
+        );
 
         for item in scheduler.take_due(now) {
-            apply_trigger_action(
+            crate::automation::apply_trigger_action(
+                &mut scheduler,
+                &mut launcher,
+                &logger,
+                settings.listen_port,
+                &entries,
                 item.entry_id,
                 item.action,
                 Some(&item.context),
-                &settings.destinations,
-                settings.listen_port,
-                &mut launcher,
-                &logger,
             );
         }
         for item in scheduler.take_due_rules(now) {
-            apply_trigger_action(
+            crate::automation::apply_trigger_action(
+                &mut scheduler,
+                &mut launcher,
+                &logger,
+                settings.listen_port,
+                &entries,
                 item.entry_id,
                 item.action,
                 Some(&item.context),
-                &settings.destinations,
-                settings.listen_port,
-                &mut launcher,
-                &logger,
             );
         }
 
@@ -498,134 +440,9 @@ fn log_no_relay_targets_hint(settings: &AppConfig, logger: &Logger) {
     }
 }
 
-struct TriggerTransition<'a> {
-    source: TriggerSource,
-    was_active: bool,
-    is_active: bool,
-    rise_label: &'a str,
-    fall_label: &'a str,
-    destinations: &'a [DestinationConfig],
-    now: Duration,
-    listen_port: u16,
-}
 
-fn handle_trigger_transition<OnRise, OnFall>(
-    scheduler: &mut TriggerScheduler,
-    transition: TriggerTransition<'_>,
-    launcher: &mut Launcher,
-    logger: &Logger,
-    on_rise: OnRise,
-    on_fall: OnFall,
-) where
-    OnRise: Fn(&DestinationConfig) -> (TriggerAction, u32),
-    OnFall: Fn(&DestinationConfig) -> (TriggerAction, u32),
-{
-    let TriggerTransition {
-        source,
-        was_active,
-        is_active,
-        rise_label,
-        fall_label,
-        destinations,
-        now,
-        listen_port,
-    } = transition;
-    let (label, action_of) = if !was_active && is_active {
-        (
-            rise_label,
-            &on_rise as &dyn Fn(&DestinationConfig) -> (TriggerAction, u32),
-        )
-    } else if was_active && !is_active {
-        (
-            fall_label,
-            &on_fall as &dyn Fn(&DestinationConfig) -> (TriggerAction, u32),
-        )
-    } else {
-        return;
-    };
-    let entries = destinations
-        .iter()
-        .enumerate()
-        .map(|(index, destination)| {
-            let (action, delay_secs) = action_of(destination);
-            (runtime_entry_id(index), action, delay_secs)
-        })
-        .collect::<Vec<_>>();
-    let outcome = scheduler.on_transition(source, label, entries, now);
-    for item in &outcome.scheduled {
-        if let Some(destination) = destination_for_id(destinations, item.entry_id) {
-            let seconds = item.delay_secs.to_string();
-            logger.push(i18n::tf(
-                "log.app.trigger_delayed",
-                &[
-                    ("name", &destination.name),
-                    ("context", label),
-                    ("action", item.action.label()),
-                    ("seconds", &seconds),
-                ],
-            ));
-        }
-    }
-    for item in outcome.due {
-        apply_trigger_action(
-            item.entry_id,
-            item.action,
-            Some(&item.context),
-            destinations,
-            listen_port,
-            launcher,
-            logger,
-        );
-    }
-}
 
-fn apply_trigger_action(
-    entry_id: u64,
-    action: TriggerAction,
-    context: Option<&str>,
-    destinations: &[DestinationConfig],
-    listen_port: u16,
-    launcher: &mut Launcher,
-    logger: &Logger,
-) {
-    let Some(destination) = destination_for_id(destinations, entry_id) else {
-        return;
-    };
-    match action {
-        TriggerAction::None => {}
-        TriggerAction::Start => {
-            if !launcher.is_running(entry_id) {
-                launcher.start(entry_id, destination, listen_port, logger);
-            } else if let Some(context) = context {
-                logger.push(i18n::tf(
-                    "log.app.start_skipped",
-                    &[("name", &destination.name), ("context", context)],
-                ));
-            }
-        }
-        TriggerAction::Stop => {
-            if launcher.is_running(entry_id) {
-                launcher.stop(entry_id, &destination.name, logger);
-            } else if let Some(context) = context {
-                logger.push(i18n::tf(
-                    "log.app.stop_skipped",
-                    &[("name", &destination.name), ("context", context)],
-                ));
-            }
-        }
-    }
-}
 
-fn destination_for_id(
-    destinations: &[DestinationConfig],
-    entry_id: u64,
-) -> Option<&DestinationConfig> {
-    destinations
-        .iter()
-        .enumerate()
-        .find(|(index, _)| runtime_entry_id(*index) == entry_id)
-        .map(|(_, destination)| destination)
-}
 
 fn runtime_entry_id(index: usize) -> u64 {
     index as u64 + 1

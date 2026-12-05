@@ -1,4 +1,5 @@
 pub mod app;
+pub mod automation;
 pub mod app_state;
 pub mod config;
 pub mod exit_lifecycle;

@@ -1308,54 +1308,32 @@ impl OscRelayApp {
         }
     }
 
-    /// Applies a Start/Stop to one app. `context` names the event
-    /// behind an automatic (trigger) action; when it is set, a skipped
-    /// action is logged with its reason, so a trigger that did nothing
-    /// is visible instead of silent. Manual actions pass None: the
-    /// user clicked the button and sees the result directly.
+    /// Applies a Start/Stop to one app, through the automation
+    /// execution shared with the headless runtime.
     fn apply_trigger_action(
         &mut self,
         entry_id: u64,
         action: TriggerAction,
         context: Option<&str>,
     ) {
-        // A manual action (no event behind it) supersedes whatever
-        // the app's triggers were still waiting to do (SPEC 2.4).
-        if context.is_none() {
-            self.trigger_scheduler.cancel_app(entry_id);
-        }
-        let Some(entry) = self.destinations.iter().find(|d| d.id == entry_id) else {
-            return;
-        };
-        match action {
-            TriggerAction::None => {}
-            TriggerAction::Start => {
-                if !self.launcher.is_running(entry.id) {
-                    self.launcher
-                        .start(entry.id, &entry.config, self.listen_port, &self.logger);
-                } else if let Some(context) = context {
-                    self.logger.push(i18n::tf(
-                        "log.app.start_skipped",
-                        &[("name", &entry.config.name), ("context", context)],
-                    ));
-                }
-            }
-            TriggerAction::Stop => {
-                if self.launcher.is_running(entry.id) {
-                    self.launcher
-                        .stop(entry.id, &entry.config.name, &self.logger);
-                } else if let Some(context) = context {
-                    // "Not running" alone reads as if the app were
-                    // closed; it may well be running, just not started
-                    // by this launcher (which is why it is not stopped).
-                    self.logger.push(i18n::tf(
-                        "log.app.stop_skipped",
-                        &[("name", &entry.config.name), ("context", context)],
-                    ));
-                }
-            }
-        }
+        let entries: Vec<(u64, &DestinationConfig)> = self
+            .destinations
+            .iter()
+            .map(|d| (d.id, &d.config))
+            .collect();
+        crate::automation::apply_trigger_action(
+            &mut self.trigger_scheduler,
+            &mut self.launcher,
+            &self.logger,
+            self.listen_port,
+            &entries,
+            entry_id,
+            action,
+            context,
+        );
     }
+
+
 
     fn handle_trigger_transition(
         &mut self,
@@ -1367,91 +1345,55 @@ impl OscRelayApp {
         on_rise: impl Fn(&DestinationConfig) -> (TriggerAction, u32),
         on_fall: impl Fn(&DestinationConfig) -> (TriggerAction, u32),
     ) {
-        let (setting_of, label): (&dyn Fn(&DestinationConfig) -> (TriggerAction, u32), &str) =
-            if !was_active && is_active {
-                (&on_rise, rise_label)
-            } else if was_active && !is_active {
-                (&on_fall, fall_label)
-            } else {
-                return;
-            };
-        let settings: Vec<(u64, TriggerAction, u32)> = self
+        let entries: Vec<(u64, &DestinationConfig)> = self
             .destinations
             .iter()
-            .map(|d| {
-                let (action, delay_secs) = setting_of(&d.config);
-                (d.id, action, delay_secs)
-            })
+            .map(|d| (d.id, &d.config))
             .collect();
-        let outcome =
-            self.trigger_scheduler
-                .on_transition(source, label, settings, self.trigger_now());
-        for item in &outcome.scheduled {
-            if let Some(entry) = self.destinations.iter().find(|d| d.id == item.entry_id) {
-                // The configured delay itself, not a remainder
-                // recomputed against a second clock reading: the
-                // recompute truncated (a 30-second delay logged
-                // as 29). The deadline was always right; only the
-                // log line was off.
-                let seconds = item.delay_secs.to_string();
-                self.logger.push(i18n::tf(
-                    "log.app.trigger_delayed",
-                    &[
-                        ("name", &entry.config.name),
-                        ("context", label),
-                        ("action", item.action.label()),
-                        ("seconds", &seconds),
-                    ],
-                ));
-            }
-        }
-        for item in outcome.due {
-            self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
-        }
+        let now = self.trigger_now();
+        crate::automation::handle_trigger_transition(
+            &mut self.trigger_scheduler,
+            &mut self.launcher,
+            &self.logger,
+            self.listen_port,
+            &entries,
+            source,
+            was_active,
+            is_active,
+            rise_label,
+            fall_label,
+            on_rise,
+            on_fall,
+            now,
+        );
     }
 
     /// Evaluates every app's condition rules against the current
-    /// source states (SPEC 2.4). Runs on every frame: the scheduler
-    /// owns the edge detection, so a rule fires on the frame its
-    /// combination starts holding, and the full rule set is passed
-    /// each time so deleted rules and apps reconcile. Scheduled
-    /// rules are logged like scheduled event actions, under the
-    /// Conditions label.
+    /// source states (SPEC 2.4), through the automation execution
+    /// shared with the headless runtime. Runs on every frame: the
+    /// scheduler owns the edge detection, so a rule fires on the
+    /// frame its combination starts holding.
     fn evaluate_condition_rules(&mut self, status: HmdStatus) {
         let states = SourceStates {
             hmd: status.hmd_connected,
             steamvr: status.steamvr_running,
             vrchat: status.vrchat_running,
         };
-        // The translation table is process-lifetime storage; borrow
-        // this label instead of allocating a new String every frame.
-        let context = i18n::t("row.conditions");
-        let rules = self
+        let entries: Vec<(u64, &DestinationConfig)> = self
             .destinations
             .iter()
-            .flat_map(|d| d.config.conditions.iter().map(move |r| (d.id, r)));
-        // An empty set is fine to pass: it reconciles the state of
-        // rules and apps that were deleted since the last frame.
-        let outcome =
-            self.trigger_scheduler
-                .evaluate_conditions(rules, states, context, self.trigger_now());
-        for item in &outcome.scheduled {
-            if let Some(entry) = self.destinations.iter().find(|d| d.id == item.entry_id) {
-                let seconds = item.delay_secs.to_string();
-                self.logger.push(i18n::tf(
-                    "log.app.trigger_delayed",
-                    &[
-                        ("name", &entry.config.name),
-                        ("context", context),
-                        ("action", item.action.label()),
-                        ("seconds", &seconds),
-                    ],
-                ));
-            }
-        }
-        for item in outcome.due {
-            self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
-        }
+            .map(|d| (d.id, &d.config))
+            .collect();
+        let now = self.trigger_now();
+        crate::automation::evaluate_condition_rules(
+            &mut self.trigger_scheduler,
+            &mut self.launcher,
+            &self.logger,
+            self.listen_port,
+            &entries,
+            states,
+            now,
+        );
     }
 
     /// The scheduler's clock: time since this app started, passed
