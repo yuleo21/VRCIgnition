@@ -1,0 +1,493 @@
+//! The top panel (status, relay and VRChat controls) and the
+//! log panel, drawn as OscRelayApp methods.
+
+use super::*;
+
+impl OscRelayApp {
+    pub(super) fn show_top_panel(&mut self, ui: &mut egui::Ui, hmd_status: HmdStatus) {
+        let is_relay_running = self.relay.is_running();
+        let relay_mode = self.relay.mode();
+        let discovery_stage = self.relay.discovery_stage();
+
+        egui::Panel::top("top_controls").show_inside(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(i18n::t("top.listen_port"));
+                let port_resp = ui.add_enabled(
+                    !is_relay_running,
+                    egui::TextEdit::singleline(&mut self.listen_port_text).desired_width(64.0),
+                );
+                let port_resp = port_resp.on_hover_text(i18n::t("top.listen_port_hover"));
+                if port_resp.changed() {
+                    if let Ok(p) = self.listen_port_text.trim().parse::<u16>() {
+                        if p > 0 {
+                            self.listen_port = p;
+                            self.mark_config_dirty();
+                        }
+                    }
+                }
+                if port_resp.lost_focus() {
+                    self.listen_port_text = self.listen_port.to_string();
+                    if let Some(hint) = config::stale_listen_port_hint(self.listen_port) {
+                        self.logger.push(hint);
+                    }
+                }
+
+                if is_relay_running {
+                    if ui.button(i18n::t("top.stop_relay")).clicked() {
+                        self.relay.stop();
+                        self.fallback_ephemeral_port = None;
+                    }
+                    if relay_mode == Some(RelayMode::OscQueryFallback) {
+                        let ephemeral = self
+                            .fallback_ephemeral_port
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "?".to_string());
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 200, 120),
+                            i18n::tf("top.running_fallback", &[("port", &ephemeral)]),
+                        );
+                        if let Some(stage) = discovery_stage {
+                            ui.label(stage.to_string());
+                        }
+                        if ui.button(i18n::t("top.retry_fixed_port")).clicked() {
+                            self.relay.stop();
+                            self.fallback_ephemeral_port = None;
+                            self.start_relay_flow();
+                        }
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 200, 120),
+                            i18n::t("common.running"),
+                        );
+                    }
+                } else {
+                    if ui.button(i18n::t("top.start_relay")).clicked() {
+                        self.start_relay_flow();
+                    }
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.stopped"));
+                }
+
+                ui.separator();
+                ui.label(i18n::tf(
+                    "top.rx",
+                    &[("count", &self.relay.stats().rx().to_string())],
+                ));
+                ui.label(i18n::tf(
+                    "top.tx",
+                    &[("count", &self.relay.stats().tx().to_string())],
+                ));
+
+                ui.separator();
+                ui.label(i18n::t("top.hmd"));
+                if hmd_status.hmd_connected {
+                    let text = match hmd_status.method {
+                        Some(method) => {
+                            i18n::tf("top.connected_method", &[("method", &method.to_string())])
+                        }
+                        None => i18n::t("common.connected").to_string(),
+                    };
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), text);
+                } else {
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_connected"));
+                }
+
+                ui.separator();
+                ui.label("SteamVR");
+                if hmd_status.steamvr_running {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(80, 200, 120),
+                        i18n::t("common.running"),
+                    );
+                } else {
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
+                }
+
+                ui.separator();
+                ui.label("VRChat");
+                if hmd_status.vrchat_running {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(80, 200, 120),
+                        i18n::t("common.running"),
+                    );
+                } else {
+                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.auto_start_relay,
+                        i18n::t("settings.auto_start_relay"),
+                    )
+                    .on_hover_text(i18n::t("settings.auto_start_relay_hover"))
+                    .changed()
+                {
+                    self.mark_config_dirty();
+                }
+            });
+
+            // The UI language (SPEC 2.12): Auto follows the
+            // system, the other two fix the language. The change
+            // applies immediately and is persisted as the
+            // setting itself ("auto" / "en" / "ja"). The two
+            // fixed options are language names in their own
+            // script, not localized text, so the selector stays
+            // readable in either UI language.
+            ui.horizontal(|ui| {
+                ui.label(i18n::t("settings.language"));
+                let current = match self.ui_language.as_str() {
+                    "en" => "en",
+                    "ja" => "ja",
+                    _ => "auto",
+                };
+                let mut selected = current;
+                egui::ComboBox::from_id_salt("ui_language_selector")
+                    .selected_text(match current {
+                        "en" => "English",
+                        "ja" => "日本語",
+                        _ => i18n::t("settings.language_auto"),
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut selected,
+                            "auto",
+                            i18n::t("settings.language_auto"),
+                        );
+                        ui.selectable_value(&mut selected, "en", "English");
+                        ui.selectable_value(&mut selected, "ja", "日本語");
+                    });
+                if selected != current {
+                    self.ui_language = selected.to_string();
+                    let resolved =
+                        i18n::resolve_language(Some(selected), None, platform::os_is_japanese());
+                    i18n::set_language(resolved);
+                    self.mark_config_dirty();
+                }
+            });
+
+            egui::CollapsingHeader::new(i18n::t("settings.advanced"))
+                .id_salt("advanced_settings")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.auto_oscquery_fallback,
+                                i18n::t("settings.auto_fallback"),
+                            )
+                            .on_hover_text(i18n::t("settings.auto_fallback_hover"))
+                            .changed()
+                        {
+                            self.mark_config_dirty();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::t("settings.advertised_override"));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.advertised_address_override)
+                                .desired_width(120.0)
+                                .hint_text(i18n::t("settings.advertised_override_hint")),
+                        );
+                        let resp =
+                            resp.on_hover_text(i18n::t("settings.advertised_override_hover"));
+                        if resp.changed() {
+                            self.mark_config_dirty();
+                        }
+                        if resp.lost_focus() {
+                            self.refresh_advertised_ip();
+                        }
+                    });
+                });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.stop_apps_on_exit,
+                        i18n::t("settings.stop_on_exit"),
+                    )
+                    .on_hover_text(i18n::t("settings.stop_on_exit_hover"))
+                    .changed()
+                {
+                    self.mark_config_dirty();
+                }
+                #[cfg(windows)]
+                {
+                    ui.separator();
+                    let login_resp = ui
+                        .checkbox(&mut self.start_on_login, i18n::t("settings.start_on_login"))
+                        .on_hover_text(i18n::t("settings.start_on_login_hover"));
+                    if login_resp.changed() {
+                        match platform::set_start_on_login(
+                            self.start_on_login,
+                            self.start_headless_on_login,
+                        ) {
+                            Ok(()) => {
+                                self.logger.push(if self.start_on_login {
+                                    i18n::t("log.app.login_registered")
+                                } else {
+                                    i18n::t("log.app.login_removed")
+                                });
+                                self.mark_config_dirty();
+                            }
+                            Err(err) => {
+                                // The registry does not match the checkbox;
+                                // put the flag back so the UI stays true.
+                                self.start_on_login = !self.start_on_login;
+                                self.logger
+                                    .push(i18n::tf("log.app.login_failed", &[("error", &err)]));
+                            }
+                        }
+                    }
+                    ui.separator();
+                    // A sub-option of start-on-login: operable only
+                    // while that setting is on. The stored value is
+                    // kept while it is off; it just has no effect.
+                    let headless_login_resp = ui
+                        .add_enabled(
+                            self.start_on_login,
+                            egui::Checkbox::new(
+                                &mut self.start_headless_on_login,
+                                i18n::t("settings.start_headless_on_login"),
+                            ),
+                        )
+                        .on_hover_text(i18n::t("settings.start_headless_on_login_hover"));
+                    if headless_login_resp.changed() {
+                        // Start-on-login is on here (the checkbox is
+                        // disabled otherwise), so this rewrites the
+                        // Run value with the new command at once.
+                        match platform::set_start_on_login(true, self.start_headless_on_login) {
+                            Ok(()) => {
+                                self.logger.push(i18n::t("log.app.login_headless_changed"));
+                                self.mark_config_dirty();
+                            }
+                            Err(err) => {
+                                self.start_headless_on_login = !self.start_headless_on_login;
+                                self.logger
+                                    .push(i18n::tf("log.app.login_failed", &[("error", &err)]));
+                            }
+                        }
+                    }
+                    ui.separator();
+                    let tray_resp = ui
+                        .checkbox(
+                            &mut self.minimize_to_tray,
+                            i18n::t("settings.minimize_to_tray"),
+                        )
+                        .on_hover_text(i18n::t("settings.minimize_to_tray_hover"));
+                    if tray_resp.changed() {
+                        self.mark_config_dirty();
+                        if self.minimize_to_tray {
+                            if self.tray.is_none() {
+                                self.tray = TrayIcon::spawn(
+                                    ui.ctx().clone(),
+                                    Arc::clone(&self.tray_channel),
+                                    self.logger.clone(),
+                                );
+                                if self.tray.is_none() {
+                                    self.logger.push(i18n::t("log.app.tray_create_failed"));
+                                }
+                            }
+                        } else if let Some(tray) = self.tray.take() {
+                            tray.shutdown();
+                        }
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(i18n::tf(
+                        "settings.config_path",
+                        &[("path", &self.config_path.display().to_string())],
+                    ))
+                    .weak()
+                    .small(),
+                );
+                #[cfg(windows)]
+                if ui
+                    .button(i18n::t("settings.open_folder"))
+                    .on_hover_text(i18n::t("settings.open_folder_hover"))
+                    .clicked()
+                {
+                    if let Err(err) = platform::open_folder_of(&self.config_path) {
+                        self.logger.push(err);
+                    }
+                }
+            });
+
+            // Version and the manual update check (SPEC 2.11).
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(i18n::tf(
+                        "settings.version",
+                        &[("version", env!("CARGO_PKG_VERSION"))],
+                    ))
+                    .weak()
+                    .small(),
+                );
+                let checking = matches!(
+                    self.update_state,
+                    UpdateState::Checking
+                        | UpdateState::Downloading { .. }
+                        | UpdateState::Launching
+                );
+                if ui
+                    .add_enabled(!checking, egui::Button::new(i18n::t("update.check_button")))
+                    .on_hover_text(i18n::t("update.check_hover"))
+                    .clicked()
+                {
+                    self.start_update_check(true, ui.ctx());
+                }
+                if let Some(status) = &self.update_status {
+                    ui.label(egui::RichText::new(status.clone()).weak().small());
+                }
+                ui.separator();
+                // The permanent escape hatch: an app that can hide
+                // into the tray must always be quittable from its
+                // own window, even if the tray icon is unusable. It
+                // sets the same exit flag the tray menu sets; the
+                // poll at the top of update() turns it into a real
+                // exit on the next frame.
+                if ui.button(i18n::t("settings.quit")).clicked() {
+                    self.tray_channel
+                        .exit_requested
+                        .store(true, Ordering::SeqCst);
+                    ui.ctx().request_repaint();
+                }
+            });
+
+            // The update banner (SPEC 2.11): an available update,
+            // a download in progress, or the installer hand-off.
+            // Snapshotted first: the buttons mutate the state.
+            enum UpdateBanner {
+                None,
+                Available(String),
+                Downloading(u64, Option<u64>),
+                Launching,
+            }
+            let banner = match &self.update_state {
+                UpdateState::Available(info) if info.version != self.dismissed_update_version => {
+                    UpdateBanner::Available(info.version.clone())
+                }
+                UpdateState::Downloading { done, total, .. } => {
+                    UpdateBanner::Downloading(*done, *total)
+                }
+                UpdateState::Launching => UpdateBanner::Launching,
+                _ => UpdateBanner::None,
+            };
+            match banner {
+                UpdateBanner::Available(version) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 200, 120),
+                            i18n::tf("update.available", &[("version", &version)]),
+                        );
+                        if ui.button(i18n::t("update.now")).clicked() {
+                            self.start_update_download(ui.ctx());
+                        }
+                        if ui.button(i18n::t("update.later")).clicked() {
+                            self.dismissed_update_version = version.clone();
+                            self.update_state = UpdateState::Idle;
+                            self.mark_config_dirty();
+                        }
+                    });
+                }
+                UpdateBanner::Downloading(done, total) => {
+                    let text = match total {
+                        Some(total) => i18n::tf(
+                            "update.downloading",
+                            &[("done", &done.to_string()), ("total", &total.to_string())],
+                        ),
+                        None => {
+                            i18n::tf("update.downloading_unknown", &[("done", &done.to_string())])
+                        }
+                    };
+                    ui.label(text);
+                }
+                UpdateBanner::Launching => {
+                    ui.label(i18n::t("update.launching_installer"));
+                }
+                UpdateBanner::None => {}
+            }
+
+            if let Some(conflict) = self.pending_conflict.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    let owner_text = match &conflict.owner {
+                        Some(owner) => {
+                            format!("{} (PID {})", owner.process_name, owner.pid)
+                        }
+                        None => i18n::t("conflict.owner_none").to_string(),
+                    };
+                    let mut text = i18n::tf(
+                        "conflict.text",
+                        &[("port", &conflict.port.to_string()), ("owner", &owner_text)],
+                    );
+                    let local_ip = self.effective_advertised_ip();
+                    let has_port_destination = self
+                        .destinations
+                        .iter()
+                        .any(|d| self.destination_points_at_listen_port(&d.config, local_ip));
+                    if has_port_destination {
+                        text.push_str(&i18n::tf(
+                            "conflict.note_skipped",
+                            &[("port", &conflict.port.to_string())],
+                        ));
+                    }
+                    ui.colored_label(egui::Color32::from_rgb(230, 200, 90), text);
+                    if ui.button(i18n::t("conflict.use_fallback")).clicked() {
+                        self.start_fallback_flow();
+                    }
+                    if ui.button(i18n::t("conflict.dismiss")).clicked() {
+                        self.pending_conflict = None;
+                    }
+                });
+            }
+            ui.add_space(4.0);
+        });
+    }
+
+    pub(super) fn show_log_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("log_panel")
+            .resizable(true)
+            .default_size(160.0)
+            .min_size(80.0)
+            .show_inside(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.strong(i18n::t("log.title"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(i18n::t("log.clear")).clicked() {
+                            self.logger.clear();
+                        }
+                        if ui
+                            .button(i18n::t("log.copy"))
+                            .on_hover_text(i18n::t("log.copy_hover"))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(self.logger.text());
+                        }
+                    });
+                });
+                ui.separator();
+
+                // Only the visible rows are built (and only their
+                // lines cloned), instead of laying out the full
+                // 500-line buffer every frame.
+                let logger = self.logger.clone();
+                let row_count = logger.line_count();
+                let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                ui.push_id("log_scroll", |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show_rows(ui, row_height, row_count, |ui, row_range| {
+                            for line in logger.lines_in_range(row_range) {
+                                ui.monospace(line);
+                            }
+                        });
+                });
+            });
+    }
+}

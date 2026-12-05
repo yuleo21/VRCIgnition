@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use vrc_ignition::handoff::RuntimeHandoff;
-use vrc_ignition::{app, headless, instance, tray};
+use vrc_ignition::{app, headless, instance};
 use vrc_ignition::PRODUCT_NAME;
 
 // Opt-in allocator swap for the Private WS A/B (SPEC revision 47).
@@ -164,7 +164,7 @@ fn run_gui(handoff: Option<RuntimeHandoff>) -> eframe::Result<()> {
     // candidate (see tray.rs). At tray start the app's window may
     // already be the foreground, so this cannot wait until then.
     #[cfg(windows)]
-    tray::capture_startup_foreground();
+    vrc_ignition::tray::capture_startup_foreground();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(PRODUCT_NAME)

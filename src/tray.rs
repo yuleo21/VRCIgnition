@@ -212,7 +212,7 @@ pub(crate) fn tray_is_available(thread_alive: bool, icon_registered: bool) -> bo
 /// that must not become the target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)] // Built by the app's hide handler on Windows; tests cover it everywhere.
-pub(crate) struct PendingHandoff {
+pub struct PendingHandoff {
     pub pinned: Option<usize>,
     pub history: Vec<usize>,
 }
@@ -543,7 +543,7 @@ pub(crate) const FOREGROUND_HISTORY_CAP: usize = 4;
 /// frame happened to observe them.
 #[derive(Debug, Default)]
 #[allow(dead_code)] // Written by the Windows hook callback; tests cover it everywhere.
-pub(crate) struct ForegroundHistory {
+pub struct ForegroundHistory {
     entries: Vec<usize>,
 }
 

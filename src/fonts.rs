@@ -1,0 +1,370 @@
+//! System font loading for the GUI: candidates are parsed before
+//! adoption, and an adopted font is the whole file mapped read-only
+//! instead of copied into private memory.
+
+use eframe::egui;
+
+use crate::i18n;
+use crate::logger::Logger;
+
+/// A system font candidate and its face index. Japanese candidates come
+/// first; the Windows Japanese fonts ship as .ttc collections, so the index
+/// is needed to select the face.
+struct FontCandidate {
+    path: &'static str,
+    index: u32,
+}
+
+/// An adopted font: the whole file, memory-mapped read-only for the
+/// process lifetime, and the face to use within it.
+struct FontSource {
+    bytes: &'static [u8],
+    index: u32,
+    path: &'static str,
+}
+
+const JP_FONT_CANDIDATES: &[FontCandidate] = &[
+    // Meiryo's kana fill the full em width and its strokes are heavier than
+    // Yu Gothic's, so text stays legible at egui's small default sizes,
+    // where Yu Gothic Medium renders thin and cramped (egui applies no hinting).
+    FontCandidate {
+        path: r"C:\Windows\Fonts\meiryo.ttc",
+        index: 0,
+    },
+    // Keep the other Japanese fonts as fallbacks if Meiryo is unavailable.
+    FontCandidate {
+        path: r"C:\Windows\Fonts\YuGothM.ttc",
+        index: 1,
+    },
+    FontCandidate {
+        path: r"C:\Windows\Fonts\YuGothR.ttc",
+        index: 1,
+    },
+    FontCandidate {
+        path: r"C:\Windows\Fonts\YuGothM.ttc",
+        index: 0,
+    },
+    FontCandidate {
+        path: r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
+        index: 0,
+    },
+    FontCandidate {
+        path: r"C:\Windows\Fonts\msgothic.ttc",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        index: 0,
+    },
+];
+
+// Keep controls readable if no Japanese font is installed. Japanese glyph
+// coverage still depends on one of the preferred candidates above.
+const FALLBACK_FONT_CANDIDATES: &[FontCandidate] = &[
+    FontCandidate {
+        path: r"C:\Windows\Fonts\segoeui.ttf",
+        index: 0,
+    },
+    FontCandidate {
+        path: r"C:\Windows\Fonts\arial.ttf",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        index: 0,
+    },
+];
+
+/// Whether font bytes pass ab_glyph's preflight parser at the given face
+/// index. epaint 0.34.3 uses skrifa instead, so this reduces obviously bad
+/// candidates but does not guarantee that epaint will accept the font; its
+/// face construction can still fail when the registered font is first used.
+fn jp_font_parses(bytes: &[u8], index: u32) -> bool {
+    ab_glyph::FontRef::try_from_slice_and_index(bytes, index).is_ok()
+}
+
+/// Maps the first installed Japanese font candidate that parses. Tests use
+/// this Japanese-only list to verify glyph coverage.
+#[cfg(test)]
+fn jp_font_source() -> Option<FontSource> {
+    jp_font_source_logged(None)
+}
+
+fn jp_font_source_logged(logger: Option<&Logger>) -> Option<FontSource> {
+    font_source_from_candidates(JP_FONT_CANDIDATES, logger)
+}
+
+fn system_font_source_logged(logger: Option<&Logger>) -> Option<FontSource> {
+    jp_font_source_logged(logger)
+        .or_else(|| font_source_from_candidates(FALLBACK_FONT_CANDIDATES, logger))
+}
+
+fn font_source_from_candidates(
+    candidates: &[FontCandidate],
+    logger: Option<&Logger>,
+) -> Option<FontSource> {
+    for candidate in candidates {
+        let Ok(file) = std::fs::File::open(candidate.path) else {
+            continue;
+        };
+        if let Some(bytes) = map_font_file(&file, candidate.index) {
+            return Some(FontSource {
+                bytes,
+                index: candidate.index,
+                path: candidate.path,
+            });
+        }
+        if let Some(logger) = logger {
+            logger.push(i18n::tf(
+                "log.font.candidate_skipped",
+                &[("path", candidate.path)],
+            ));
+        }
+    }
+    None
+}
+
+/// Maps a font file read-only and, if the requested face parses, keeps the
+/// mapping for the process lifetime. A rejected file is unmapped again.
+///
+/// Mapping instead of reading matters for memory: file-backed read-only
+/// pages are not private memory and are not charged to commit, and only
+/// the pages the rasterizer touches are brought into the working set. A
+/// collection is mapped whole and the face is selected by index, so no
+/// per-face copy is needed either.
+fn map_font_file(file: &std::fs::File, index: u32) -> Option<&'static [u8]> {
+    // SAFETY: a mapping is only sound while nobody modifies the file in
+    // place. The candidates are fixed, system-owned font files: Windows
+    // refuses to truncate a file that has a mapped view, and system
+    // updates replace font files instead of rewriting them.
+    let mapping = unsafe { memmap2::Mmap::map(file) }.ok()?;
+    if !jp_font_parses(&mapping, index) {
+        return None;
+    }
+    let mapping: &'static memmap2::Mmap = Box::leak(Box::new(mapping));
+    Some(&mapping[..])
+}
+
+fn system_font_definitions(logger: Option<&Logger>) -> Option<egui::FontDefinitions> {
+    let source = system_font_source_logged(logger)?;
+    if let Some(logger) = logger {
+        let index = source.index.to_string();
+        let size = source.bytes.len().to_string();
+        logger.push(i18n::tf(
+            "log.font.loaded",
+            &[("path", source.path), ("index", &index), ("size", &size)],
+        ));
+    }
+    Some(font_definitions_from_source(source))
+}
+
+fn font_definitions_from_source(source: FontSource) -> egui::FontDefinitions {
+    // Borrowed static data: epaint's FontData clones share the mapping.
+    let mut data = egui::FontData::from_static(source.bytes);
+    data.index = source.index;
+    let mut fonts = egui::FontDefinitions::empty();
+    fonts
+        .font_data
+        .insert("system_font".to_owned(), data.into());
+    fonts.families.insert(
+        egui::FontFamily::Proportional,
+        vec!["system_font".to_owned()],
+    );
+    fonts
+        .families
+        .insert(egui::FontFamily::Monospace, vec!["system_font".to_owned()]);
+    fonts
+}
+
+pub(crate) fn setup_fonts(ctx: &egui::Context, logger: &Logger) {
+    if let Some(fonts) = system_font_definitions(Some(logger)) {
+        ctx.set_fonts(fonts);
+    } else {
+        logger.push(i18n::t("log.font.none").to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+        #[test]
+        fn font_data_borrows_the_mapping_and_keeps_the_face_index() {
+            static BYTES: [u8; 5] = [0, 1, 2, 3, 4];
+            let definitions = font_definitions_from_source(FontSource {
+                bytes: &BYTES,
+                index: 1,
+                path: "unused",
+            });
+            let data = &definitions.font_data["system_font"];
+            assert_eq!(data.index, 1);
+            let cloned = egui::FontData::clone(data);
+            assert!(matches!(&cloned.font, std::borrow::Cow::Borrowed(_)));
+            assert_eq!(cloned.font.as_ptr(), BYTES.as_ptr());
+        }
+
+        #[test]
+        fn system_font_definitions_register_only_one_font_for_both_families() {
+            let Some(source) = system_font_source_logged(None) else {
+                return;
+            };
+            let definitions = font_definitions_from_source(source);
+            assert_eq!(definitions.font_data.len(), 1);
+            assert!(definitions.font_data.contains_key("system_font"));
+            assert_eq!(
+                definitions.families.get(&egui::FontFamily::Proportional),
+                Some(&vec!["system_font".to_owned()])
+            );
+            assert_eq!(
+                definitions.families.get(&egui::FontFamily::Monospace),
+                Some(&vec!["system_font".to_owned()])
+            );
+        }
+
+        #[test]
+        fn jp_font_candidates_start_with_meiryo() {
+            let candidate = JP_FONT_CANDIDATES
+                .first()
+                .expect("the Japanese font candidate list is not empty");
+            assert_eq!(candidate.path, r"C:\Windows\Fonts\meiryo.ttc");
+            assert_eq!(candidate.index, 0);
+        }
+
+        #[test]
+        fn jp_font_face_parses_with_full_width_kana_advance() {
+            // Uses the same candidate list and face index as the app. Skips on
+            // machines with none of the candidate fonts installed.
+            let Some(source) = jp_font_source() else {
+                return;
+            };
+            let font = ab_glyph::FontRef::try_from_slice_and_index(source.bytes, source.index)
+                .expect("the chosen Japanese font must parse");
+            use ab_glyph::Font as _;
+            let upem = font.units_per_em().expect("font has units per em");
+            assert!(upem > 0.0);
+            let glyph = font.glyph_id('あ');
+            assert_ne!(glyph.0, 0, "font has a glyph for あ");
+            assert_ne!(
+                font.glyph_id('A').0,
+                0,
+                "font has a glyph for Latin UI text"
+            );
+            let ratio = font.h_advance_unscaled(glyph) / upem;
+            assert!(
+                (0.9..=1.1).contains(&ratio),
+                "full-width kana advance should be about 1 em, got ratio {ratio}"
+            );
+        }
+
+        #[test]
+        fn jp_font_parses_rejects_a_corrupt_buffer() {
+            // The adoption check the production path runs: bytes
+            // that are not a font at all must not parse, at any face
+            // index, so a corrupt candidate file is skipped instead
+            // of reaching epaint.
+            let garbage: Vec<u8> = (0..256).map(|i| (i * 37 % 251) as u8).collect();
+            assert!(!jp_font_parses(&garbage, 0));
+            assert!(!jp_font_parses(&garbage, 1));
+            assert!(!jp_font_parses(&[], 0));
+            // And a real candidate, when one is installed here,
+            // parses — the check must not reject everything.
+            if let Some(source) = jp_font_source() {
+                assert!(jp_font_parses(source.bytes, source.index));
+            }
+        }
+
+        #[test]
+        fn adopted_font_is_the_whole_file_mapped() {
+            let Some(source) = system_font_source_logged(None) else {
+                return;
+            };
+            let on_disk = std::fs::read(source.path).expect("the adopted font file is readable");
+            assert!(
+                source.bytes == on_disk.as_slice(),
+                "the registered bytes must be the unmodified font file"
+            );
+        }
+
+        #[test]
+        fn font_candidates_that_do_not_parse_are_skipped() {
+            let dir = std::env::temp_dir().join(format!("vrc-ignition-font-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create the temp folder");
+            let garbage = dir.join("garbage.ttc");
+            let empty = dir.join("empty.ttf");
+            let invalid_font: Vec<u8> = (0..256).map(|i| (i * 37 % 251) as u8).collect();
+            std::fs::write(&garbage, invalid_font).expect("write garbage");
+            std::fs::write(&empty, b"").expect("write empty file");
+            let leak = |path: &Path| -> &'static str {
+                Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
+            };
+            let candidates = [
+                FontCandidate {
+                    path: leak(&dir.join("missing.ttf")),
+                    index: 0,
+                },
+                FontCandidate {
+                    path: leak(&garbage),
+                    index: 0,
+                },
+                FontCandidate {
+                    path: leak(&empty),
+                    index: 0,
+                },
+            ];
+            assert!(font_source_from_candidates(&candidates, None).is_none());
+            // Rejected files are unmapped, so they can be removed (Windows
+            // would otherwise refuse).
+            std::fs::remove_dir_all(&dir).expect("remove the temp folder");
+        }
+
+        #[test]
+        fn jp_font_layout_gives_full_width_rows() {
+            // Lays out five full-width kana through egui's own text layout and
+            // checks the row comes out at about five em wide.
+            let Some(source) = jp_font_source() else {
+                return;
+            };
+            let definitions = font_definitions_from_source(source);
+            let mut fonts = egui::epaint::text::Fonts::new(
+                egui::epaint::text::TextOptions {
+                    max_texture_side: 1024,
+                    ..Default::default()
+                },
+                definitions,
+            );
+            let font_id = egui::FontId::proportional(14.0);
+            assert!(fonts.has_glyphs(&font_id, "VRC & Ignition 日本語 123"));
+            let galley = fonts.with_pixels_per_point(1.0).layout(
+                "あああああ".to_owned(),
+                font_id,
+                egui::Color32::WHITE,
+                1_000.0,
+            );
+            let width = galley.size().x;
+            assert!(
+                (60.0..=80.0).contains(&width),
+                "five kana at 14 px should lay out near 70 px wide, got {width}"
+            );
+        }
+}

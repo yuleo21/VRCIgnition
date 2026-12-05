@@ -1,0 +1,561 @@
+//! The VRChat panel and its launch-arguments editor.
+
+use super::*;
+
+impl OscRelayApp {
+    /// The VRChat section at the top of the central panel: status,
+    /// launch buttons, the exe path, the custom launch options, and
+    /// the launch profiles. Button presses are deferred through the
+    /// pending flags and actions, like the rest of the panel.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_vrchat_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        hmd_status: HmdStatus,
+        config_dirty: &mut bool,
+        profile_actions: &mut Vec<PendingProfileAction>,
+        launch_manual: &mut bool,
+        stop_vrchat: &mut bool,
+        launch_default_profile: &mut bool,
+    ) {
+        let tracked = self.launcher.is_running(VRCHAT_ENTRY_ID);
+        ui.horizontal(|ui| {
+            ui.strong("VRChat");
+            if hmd_status.vrchat_running {
+                ui.colored_label(
+                    egui::Color32::from_rgb(80, 200, 120),
+                    i18n::t("common.running"),
+                );
+                if !tracked {
+                    ui.label(egui::RichText::new(i18n::t("vrchat.not_tracked")).weak());
+                }
+            } else {
+                ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
+            }
+            if ui
+                .button(i18n::t("vrchat.launch"))
+                .on_hover_text(i18n::t("vrchat.launch_hover"))
+                .clicked()
+            {
+                *launch_manual = true;
+            }
+            if ui
+                .add_enabled(tracked, egui::Button::new(i18n::t("vrchat.stop")))
+                .on_hover_text(i18n::t("vrchat.stop_hover"))
+                .clicked()
+            {
+                *stop_vrchat = true;
+            }
+            if self.vrchat_profiles.iter().any(|p| p.is_default) {
+                if ui
+                    .button(i18n::t("vrchat.launch_default"))
+                    .on_hover_text(i18n::t("vrchat.launch_default_hover"))
+                    .clicked()
+                {
+                    *launch_default_profile = true;
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("vrchat.launcher_label"));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.vrchat_exe_override)
+                    .desired_width(430.0)
+                    .hint_text(i18n::t("vrchat.launcher_hint")),
+            );
+            let resp = resp.on_hover_text(i18n::t("vrchat.launcher_hover"));
+            if resp.changed() {
+                *config_dirty = true;
+            }
+            if resp.lost_focus() {
+                self.refresh_vrchat_detection();
+            }
+            if ui.button(i18n::t("common.browse")).clicked() {
+                if let Some(path) = pick_file_dialog() {
+                    self.vrchat_exe_override = path.to_string_lossy().to_string();
+                    self.refresh_vrchat_detection();
+                    *config_dirty = true;
+                }
+            }
+        });
+        let override_missing = self.vrchat_override_missing;
+        match &self.detected_vrchat_exe {
+            Some(exe) => {
+                let mut text = i18n::tf(
+                    "vrchat.target_detected",
+                    &[("path", &exe.display().to_string())],
+                );
+                if override_missing {
+                    text.push_str(i18n::t("vrchat.target_missing_suffix"));
+                }
+                ui.label(egui::RichText::new(text).weak().small());
+            }
+            None => {
+                let mut text = i18n::t("vrchat.target_steam").to_string();
+                if override_missing {
+                    text.push_str(i18n::t("vrchat.target_steam_missing_suffix"));
+                }
+                ui.label(egui::RichText::new(text).weak().small());
+            }
+        }
+
+        // The OSC mismatch check needs this machine's LAN address,
+        // but only when an editor on screen can actually mismatch.
+        let osc_check = OscCheckContext {
+            listen_port: self.listen_port,
+            local_ip: if self.vrchat_editor.args.osc_override
+                || self
+                    .profile_editor
+                    .as_ref()
+                    .is_some_and(|e| e.args.osc_override)
+            {
+                Some(self.effective_advertised_ip())
+            } else {
+                None
+            },
+        };
+
+        egui::CollapsingHeader::new(i18n::t("vrchat.custom_options"))
+            .id_salt("vrchat_custom_options")
+            .default_open(false)
+            .show(ui, |ui| {
+                if show_vrchat_args_editor(ui, &mut self.vrchat_editor, "custom", &osc_check) {
+                    *config_dirty = true;
+                }
+            });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong(i18n::t("preset.title"));
+            if ui
+                .button(i18n::t("preset.new"))
+                .on_hover_text(i18n::t("preset.new_hover"))
+                .clicked()
+            {
+                profile_actions.push(PendingProfileAction::New);
+            }
+        });
+        ui.label(egui::RichText::new(i18n::t("preset.note")).weak().small());
+        if self.vrchat_profiles.is_empty() {
+            ui.label(egui::RichText::new(i18n::t("preset.empty")).weak());
+        }
+        for idx in 0..self.vrchat_profiles.len() {
+            let selected = self.selected_profile == Some(idx);
+            let is_default = self.vrchat_profiles[idx].is_default;
+            ui.horizontal(|ui| {
+                if self.renaming_profile == Some(idx) {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile_rename_buffer)
+                            .desired_width(160.0),
+                    );
+                    if ui.button(i18n::t("common.ok")).clicked() {
+                        profile_actions.push(PendingProfileAction::RenameOk(idx));
+                    }
+                    if ui.button(i18n::t("common.cancel")).clicked() {
+                        self.renaming_profile = None;
+                    }
+                } else {
+                    let mut label = self.vrchat_profiles[idx].name.clone();
+                    if is_default {
+                        label.push_str(i18n::t("preset.default_suffix"));
+                    }
+                    if ui
+                        .selectable_label(selected, label)
+                        .on_hover_text(i18n::t("preset.select_hover"))
+                        .clicked()
+                    {
+                        profile_actions.push(PendingProfileAction::Select(idx));
+                    }
+                    if ui.button(i18n::t("preset.launch")).clicked() {
+                        profile_actions.push(PendingProfileAction::Launch(idx));
+                    }
+                    if !is_default {
+                        if ui.button(i18n::t("preset.set_default")).clicked() {
+                            profile_actions.push(PendingProfileAction::SetDefault(idx));
+                        }
+                    }
+                    if ui.button(i18n::t("preset.duplicate")).clicked() {
+                        profile_actions.push(PendingProfileAction::Duplicate(idx));
+                    }
+                    if ui.button(i18n::t("preset.rename")).clicked() {
+                        profile_actions.push(PendingProfileAction::RenameStart(idx));
+                    }
+                    if ui.button(i18n::t("preset.delete")).clicked() {
+                        profile_actions.push(PendingProfileAction::Delete(idx));
+                    }
+                }
+            });
+            if selected {
+                ui.indent(("profile_body", idx), |ui| {
+                    if let Some(editor) = &mut self.profile_editor {
+                        if show_vrchat_args_editor(ui, editor, "profile", &osc_check) {
+                            *config_dirty = true;
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.label(i18n::t("preset.apps_label"));
+                    if self.destinations.is_empty() {
+                        ui.label(egui::RichText::new(i18n::t("preset.no_apps")).weak());
+                    }
+                    for dest_idx in 0..self.destinations.len() {
+                        let dest_id = self.destinations[dest_idx].config.id.clone();
+                        let dest_name = self.destinations[dest_idx].config.name.clone();
+                        let profile = &mut self.vrchat_profiles[idx];
+                        let mut checked = profile.app_ids.iter().any(|id| id == &dest_id);
+                        if ui.checkbox(&mut checked, dest_name).changed() {
+                            if toggle_profile_app_id(&mut profile.app_ids, &dest_id, checked) {
+                                *config_dirty = true;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        ui.separator();
+    }
+}
+
+/// The launch-option controls for one VrchatArgs, shared by the
+/// custom setup and the preset editor. Every control maps to one
+/// documented VRChat launch option (SPEC 2.8). Returns true when
+/// anything changed. A numeric field whose text does not parse is
+/// shown in red and named in a note below the controls: it is
+/// ignored when the arguments are built, instead of the text and
+/// the effective value diverging silently.
+pub(super) fn show_vrchat_args_editor(
+    ui: &mut egui::Ui,
+    editor: &mut VrchatArgsEditor,
+    id_prefix: &str,
+    osc_check: &OscCheckContext,
+) -> bool {
+    let mut changed = false;
+    let invalid_color = egui::Color32::from_rgb(255, 110, 110);
+    let field_color = |valid: bool| -> Option<egui::Color32> {
+        if valid {
+            None
+        } else {
+            Some(invalid_color)
+        }
+    };
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut editor.args.desktop_mode, i18n::t("args.desktop_mode"))
+            .on_hover_text(i18n::t("args.desktop_mode_hover"))
+            .changed()
+        {
+            changed = true;
+        }
+        ui.separator();
+        ui.label(i18n::t("args.fps_cap"));
+        let fps_color = field_color(opt_u32_text_valid(&editor.fps_text));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.fps_text)
+                .desired_width(48.0)
+                .hint_text(i18n::t("args.hint_default"))
+                .text_color_opt(fps_color),
+        );
+        let resp = resp.on_hover_text(i18n::t("args.fps_hover"));
+        if resp.changed() {
+            editor.sync_numbers();
+            changed = true;
+        }
+        ui.separator();
+        ui.label(i18n::t("args.profile"));
+        let profile_color = field_color(opt_u32_text_valid(&editor.profile_text));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.profile_text)
+                .desired_width(32.0)
+                .hint_text(i18n::t("args.profile_hint"))
+                .text_color_opt(profile_color),
+        );
+        let resp = resp.on_hover_text(i18n::t("args.profile_hover"));
+        if resp.changed() {
+            editor.sync_numbers();
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut editor.args.osc_override, i18n::t("args.osc_custom"))
+            .on_hover_text(i18n::t("args.osc_custom_hover"))
+            .changed()
+        {
+            changed = true;
+        }
+        ui.add_enabled_ui(editor.args.osc_override, |ui| {
+            ui.label(i18n::t("args.osc_recv_label"));
+            let osc_in_color = field_color(port_text_valid(&editor.osc_in_text));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut editor.osc_in_text)
+                    .desired_width(56.0)
+                    .text_color_opt(osc_in_color),
+            );
+            if resp.changed() {
+                editor.sync_numbers();
+                changed = true;
+            }
+            if resp.lost_focus() {
+                // An unparsable port keeps the last value; show that
+                // value again instead of the ignored text (the same
+                // reformatting the listen port field does).
+                editor.osc_in_text = editor.args.osc_in_port.to_string();
+            }
+            ui.label(i18n::t("args.osc_send_label"));
+            if ui
+                .add(egui::TextEdit::singleline(&mut editor.args.osc_out_ip).desired_width(104.0))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label(i18n::t("args.port_word"));
+            let osc_out_color = field_color(port_text_valid(&editor.osc_out_text));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut editor.osc_out_text)
+                    .desired_width(56.0)
+                    .text_color_opt(osc_out_color),
+            );
+            if resp.changed() {
+                editor.sync_numbers();
+                changed = true;
+            }
+            if resp.lost_focus() {
+                editor.osc_out_text = editor.args.osc_out_port.to_string();
+            }
+        });
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(i18n::t("args.priority"));
+        if priority_combo(
+            ui,
+            &format!("{id_prefix}_process_priority"),
+            &mut editor.args.process_priority,
+        ) {
+            changed = true;
+        }
+        ui.separator();
+        ui.label(i18n::t("args.main_thread_priority"));
+        if priority_combo(
+            ui,
+            &format!("{id_prefix}_main_thread_priority"),
+            &mut editor.args.main_thread_priority,
+        ) {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut editor.args.debug_gui, i18n::t("args.debug_gui"))
+            .on_hover_text(i18n::t("args.debug_gui_hover"))
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(&mut editor.args.sdk_log_levels, i18n::t("args.sdk_log"))
+            .on_hover_text(i18n::t("args.sdk_log_hover"))
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut editor.args.udon_debug_logging,
+                i18n::t("args.udon_log"),
+            )
+            .on_hover_text(i18n::t("args.udon_log_hover"))
+            .changed()
+        {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(i18n::t("args.midi_label"));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.args.midi_device)
+                .desired_width(150.0)
+                .hint_text(i18n::t("args.hint_optional")),
+        );
+        let resp = resp.on_hover_text(i18n::t("args.midi_hover"));
+        if resp.changed() {
+            changed = true;
+        }
+        ui.separator();
+        if ui
+            .checkbox(&mut editor.args.watch_worlds, i18n::t("args.watch_worlds"))
+            .on_hover_text(i18n::t("args.watch_worlds_hover"))
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut editor.args.watch_avatars,
+                i18n::t("args.watch_avatars"),
+            )
+            .on_hover_text(i18n::t("args.watch_avatars_hover"))
+            .changed()
+        {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(i18n::t("args.screen_width"));
+        let width_color = field_color(opt_u32_text_valid(&editor.width_text));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.width_text)
+                .desired_width(56.0)
+                .hint_text(i18n::t("args.hint_default"))
+                .text_color_opt(width_color),
+        );
+        if resp.changed() {
+            editor.sync_numbers();
+            changed = true;
+        }
+        ui.label(i18n::t("args.screen_height"));
+        let height_color = field_color(opt_u32_text_valid(&editor.height_text));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.height_text)
+                .desired_width(56.0)
+                .hint_text(i18n::t("args.hint_default"))
+                .text_color_opt(height_color),
+        );
+        if resp.changed() {
+            editor.sync_numbers();
+            changed = true;
+        }
+        ui.label(i18n::t("args.fullscreen_label"));
+        if fullscreen_combo(
+            ui,
+            &format!("{id_prefix}_fullscreen"),
+            &mut editor.args.fullscreen,
+        ) {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(i18n::t("args.world_label"));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.args.world_link)
+                .desired_width(430.0)
+                .hint_text(i18n::t("args.world_hint")),
+        );
+        let resp = resp.on_hover_text(i18n::t("args.world_hover"));
+        if resp.changed() {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(i18n::t("args.extra_label"));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut editor.args.extra_args)
+                .desired_width(430.0)
+                .hint_text(i18n::t("args.extra_hint")),
+        );
+        let resp = resp.on_hover_text(i18n::t("args.extra_hover"));
+        if resp.changed() {
+            changed = true;
+        }
+    });
+
+    let invalid = editor.invalid_number_fields();
+    if !invalid.is_empty() {
+        ui.colored_label(
+            invalid_color,
+            i18n::tf("args.invalid_numbers", &[("fields", &invalid.join(", "))]),
+        );
+    }
+
+    // With custom OSC ports, VRChat sends to the configured address;
+    // unless that is this computer at the relay's listen port, the
+    // relay receives nothing and the failure is silent. Say so here,
+    // where the mismatch is being typed.
+    if editor.args.osc_override {
+        if let Some(local_ip) = osc_check.local_ip {
+            let out_ip = editor.args.osc_out_ip.trim();
+            if editor.args.osc_out_port != osc_check.listen_port
+                || !points_at_local_host(out_ip, local_ip)
+            {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 170, 60),
+                    i18n::tf(
+                        "args.osc_mismatch",
+                        &[
+                            ("ip", out_ip),
+                            ("port", &editor.args.osc_out_port.to_string()),
+                            ("listen", &osc_check.listen_port.to_string()),
+                        ],
+                    ),
+                );
+            }
+        }
+    }
+
+    changed
+}
+
+fn priority_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<i32>) -> bool {
+    let mut changed = false;
+    let text = match value {
+        None => i18n::t("args.hint_default").to_string(),
+        Some(v) => v.to_string(),
+    };
+    let resp = egui::ComboBox::from_id_salt(salt)
+        .selected_text(text)
+        .width(84.0)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_value(value, None, i18n::t("args.hint_default"))
+                .changed()
+            {
+                changed = true;
+            }
+            for v in -2..=2_i32 {
+                if ui.selectable_value(value, Some(v), v.to_string()).changed() {
+                    changed = true;
+                }
+            }
+        });
+    resp.response.on_hover_text(i18n::t("args.priority_hover"));
+    changed
+}
+
+fn fullscreen_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<bool>) -> bool {
+    let mut changed = false;
+    let text = match value {
+        None => i18n::t("args.hint_default"),
+        Some(true) => i18n::t("args.fullscreen_value"),
+        Some(false) => i18n::t("args.windowed_value"),
+    };
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(text)
+        .width(96.0)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_value(value, None, i18n::t("args.hint_default"))
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .selectable_value(value, Some(true), i18n::t("args.fullscreen_value"))
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .selectable_value(value, Some(false), i18n::t("args.windowed_value"))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+    changed
+}

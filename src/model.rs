@@ -6,7 +6,7 @@
 use crate::config::{ConditionRule, DestinationConfig, TriggerAction};
 use crate::relay::RelayTarget;
 
-pub(crate) struct DestinationEntry {
+pub struct DestinationEntry {
     pub(crate) id: u64,
     pub(crate) config: DestinationConfig,
     pub(crate) port_text: String,
@@ -26,7 +26,7 @@ pub(crate) struct DestinationEntry {
 /// the condition rules. A mirror of the matching DestinationConfig
 /// fields, kept apart so the subsection can edit a draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AutomationDraft {
+pub struct AutomationDraft {
     pub(crate) on_hmd_connect: TriggerAction,
     pub(crate) on_hmd_disconnect: TriggerAction,
     pub(crate) on_steamvr_start: TriggerAction,

@@ -2,6 +2,7 @@ pub mod app;
 pub mod app_state;
 pub mod config;
 pub mod exit_lifecycle;
+pub mod fonts;
 pub mod handoff;
 pub mod headless;
 pub mod i18n;
