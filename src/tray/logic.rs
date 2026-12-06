@@ -325,3 +325,281 @@ pub(crate) fn guard_reaction(
 pub(crate) fn we_hold_foreground(foreground_root: usize, main_hwnd: usize) -> bool {
     main_hwnd != 0 && foreground_root == main_hwnd
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        activation_code, activation_fallback_needed, activation_from_code, activation_outcome,
+        decode_tray_callback, exit_wake, guard_reaction, in_frame_focus_needed, tray_anchor,
+        tray_event, tray_menu_action, we_hold_foreground, ActivationOutcome, ExitWake,
+        GuardReaction, TrayIntent, TrayMenuAction, ACTIVATION_NONE, GUARD_FRESH_INPUT_MS,
+        GUARD_MAX_REASSERTS, MENU_EXIT, MENU_SHOW,
+    };
+
+    #[test]
+    fn exit_wake_takes_the_handoff_path_only_for_a_known_hidden_window() {
+        // The case being fixed: Exit picked while the window is
+        // hidden into the tray — hand-off plus the no-flash wake.
+        assert_eq!(exit_wake(true, false), ExitWake::HiddenExit);
+        // The window is up: an ordinary close the user is
+        // looking at — plain wake, standard OS exit behavior.
+        assert_eq!(exit_wake(true, true), ExitWake::Plain);
+        // The handle is not published yet (the tray was used
+        // before the first frame): the plain wake's own
+        // unknown-handle branch is the repaint fallback, and a
+        // visibility reading for a window that may not exist
+        // must never select the hand-off path.
+        assert_eq!(exit_wake(false, false), ExitWake::Plain);
+        assert_eq!(exit_wake(false, true), ExitWake::Plain);
+    }
+    #[test]
+    fn handoff_requires_the_main_window_to_hold_the_foreground() {
+        // The ordinary close: the user is looking at this
+        // window, it is the foreground, and the hand-off may
+        // give the foreground back.
+        assert!(we_hold_foreground(0x100, 0x100));
+        // The background close (taskbar thumbnail × while
+        // working in another window): the foreground is the
+        // other window, and nothing may be recorded.
+        assert!(!we_hold_foreground(0x200, 0x100));
+        // No foreground window at all: nothing to hand back.
+        assert!(!we_hold_foreground(0, 0x100));
+        // The main handle is not published yet: never treated
+        // as holding the foreground, whatever the OS reports.
+        assert!(!we_hold_foreground(0x100, 0));
+        assert!(!we_hold_foreground(0, 0));
+    }
+    #[test]
+    fn guard_keeps_watching_while_the_target_holds() {
+        // The target in the foreground is the state the guard
+        // exists to protect: nothing about it ends or spends
+        // anything — not even a spent cap or a fresh-input
+        // reading (the user clicking the target window itself
+        // is not a theft).
+        assert_eq!(guard_reaction(true, false, 10_000, 0), GuardReaction::Keep);
+        assert_eq!(
+            guard_reaction(true, false, 0, GUARD_MAX_REASSERTS),
+            GuardReaction::Keep
+        );
+        assert_eq!(
+            guard_reaction(true, true, 0, GUARD_MAX_REASSERTS),
+            GuardReaction::Keep
+        );
+    }
+    #[test]
+    fn guard_ends_when_the_main_window_is_shown_again() {
+        // The user came back to this app: his intent changed,
+        // and the guard ends whatever the other readings say —
+        // shown outranks even a fresh-input reading.
+        assert_eq!(
+            guard_reaction(false, true, 10_000, 0),
+            GuardReaction::EndShown
+        );
+        assert_eq!(guard_reaction(false, true, 0, 0), GuardReaction::EndShown);
+        assert_eq!(
+            guard_reaction(false, true, 10_000, GUARD_MAX_REASSERTS),
+            GuardReaction::EndShown
+        );
+    }
+    #[test]
+    fn guard_yields_to_fresh_user_input() {
+        // A switch within the fresh-input window of the last
+        // input is the user taking the foreground himself; the
+        // boundary itself counts as fresh. Fresh input also
+        // outranks the cap: the user outranks the guard's
+        // bookkeeping.
+        assert_eq!(guard_reaction(false, false, 0, 0), GuardReaction::EndUser);
+        assert_eq!(
+            guard_reaction(false, false, GUARD_FRESH_INPUT_MS, 0),
+            GuardReaction::EndUser
+        );
+        assert_eq!(
+            guard_reaction(false, false, 0, GUARD_MAX_REASSERTS),
+            GuardReaction::EndUser
+        );
+    }
+    #[test]
+    fn guard_reasserts_programmatic_theft_up_to_the_cap() {
+        // No fresh input behind the switch: a programmatic
+        // theft, re-asserted — from just past the fresh-input
+        // boundary up to the last re-assert the cap allows.
+        assert_eq!(
+            guard_reaction(false, false, GUARD_FRESH_INPUT_MS + 1, 0),
+            GuardReaction::Reassert
+        );
+        assert_eq!(
+            guard_reaction(false, false, 10_000, GUARD_MAX_REASSERTS - 1),
+            GuardReaction::Reassert
+        );
+        // A failed input read (u32::MAX) is "no recent input",
+        // never a reason to yield.
+        assert_eq!(
+            guard_reaction(false, false, u32::MAX, 0),
+            GuardReaction::Reassert
+        );
+        // The cap spent, the foreground still being taken: the
+        // guard concedes to the taker instead of fighting on.
+        assert_eq!(
+            guard_reaction(false, false, 10_000, GUARD_MAX_REASSERTS),
+            GuardReaction::EndCap
+        );
+        assert_eq!(
+            guard_reaction(false, false, u32::MAX, GUARD_MAX_REASSERTS),
+            GuardReaction::EndCap
+        );
+    }
+    #[test]
+    fn activation_fallback_runs_only_after_a_denial() {
+        // The AttachThreadInput route exists for the denied direct
+        // call (shell-delivered clicks give this process no
+        // foreground right of its own); a landed direct call must
+        // not trigger it.
+        assert!(activation_fallback_needed(false));
+        assert!(!activation_fallback_needed(true));
+    }
+    #[test]
+    fn activation_outcome_combines_both_routes() {
+        assert_eq!(
+            activation_outcome(true, false),
+            ActivationOutcome::Foreground
+        );
+        assert_eq!(
+            activation_outcome(false, true),
+            ActivationOutcome::Foreground
+        );
+        assert_eq!(
+            activation_outcome(true, true),
+            ActivationOutcome::Foreground
+        );
+        assert_eq!(activation_outcome(false, false), ActivationOutcome::Denied);
+    }
+    #[test]
+    fn activation_codes_round_trip_and_none_reads_as_no_window() {
+        for outcome in [
+            ActivationOutcome::Foreground,
+            ActivationOutcome::Denied,
+            ActivationOutcome::NoWindow,
+        ] {
+            assert_eq!(activation_from_code(activation_code(outcome)), outcome);
+        }
+        // The channel's resting value and unknown codes both mean
+        // "nothing is known to have landed".
+        assert_eq!(
+            activation_from_code(ACTIVATION_NONE),
+            ActivationOutcome::NoWindow
+        );
+        assert_eq!(activation_from_code(99), ActivationOutcome::NoWindow);
+    }
+    #[test]
+    fn in_frame_focus_is_a_last_resort_only() {
+        // After a successful tray-side activation the in-frame
+        // Focus is gated off, so it cannot race the result; when
+        // the activation was denied or never attempted, the app
+        // still tries it.
+        assert!(!in_frame_focus_needed(ActivationOutcome::Foreground));
+        assert!(in_frame_focus_needed(ActivationOutcome::Denied));
+        assert!(in_frame_focus_needed(ActivationOutcome::NoWindow));
+    }
+    #[test]
+    fn tray_event_reads_the_low_word() {
+        // Version 4 layout: lParam = (icon id << 16) | event.
+        let lparam = (1_isize << 16) | 0x0205; // WM_RBUTTONUP, icon id 1
+        assert_eq!(tray_event(lparam), 0x0205);
+        let balloon = (1_isize << 16) | 0x0405; // NIN_BALLOONUSERCLICK
+        assert_eq!(tray_event(balloon), 0x0405);
+        // No icon id packed in: the event alone survives too.
+        assert_eq!(tray_event(0x0203), 0x0203); // WM_LBUTTONDBLCLK
+    }
+    #[test]
+    fn tray_anchor_sign_extends_both_halves() {
+        let packed = (300_usize << 16) | 120;
+        assert_eq!(tray_anchor(packed), (120, 300));
+        // Negative coordinates: a monitor left of or above the
+        // primary one must come back negative, not as a huge value.
+        let packed = (0xFF38_usize << 16) | 0xFFCE;
+        assert_eq!(tray_anchor(packed), (-50, -200));
+    }
+    #[test]
+    fn tray_menu_action_maps_picks() {
+        assert_eq!(tray_menu_action(MENU_SHOW), Some(TrayMenuAction::Show));
+        assert_eq!(tray_menu_action(MENU_EXIT), Some(TrayMenuAction::Exit));
+        // 0 is a dismissed menu; anything else is not a command.
+        assert_eq!(tray_menu_action(0), None);
+        assert_eq!(tray_menu_action(99), None);
+    }
+    #[test]
+    fn decode_accepts_the_legacy_layout() {
+        // Legacy: lParam is the message itself and wParam is the
+        // icon id (1). The id must not be read as an anchor (the
+        // menu would open at (1, 0), the screen corner) and must
+        // not be used as a filter.
+        assert_eq!(
+            decode_tray_callback(1, 0x0205), // WM_RBUTTONUP
+            TrayIntent::ShowMenu(None)
+        );
+        assert_eq!(
+            decode_tray_callback(1, 0x007B), // WM_CONTEXTMENU
+            TrayIntent::ShowMenu(None)
+        );
+        assert_eq!(
+            decode_tray_callback(1, 0x0203), // WM_LBUTTONDBLCLK
+            TrayIntent::ShowWindow
+        );
+        assert_eq!(
+            decode_tray_callback(1, 0x0400), // NIN_SELECT
+            TrayIntent::ShowWindow
+        );
+        assert_eq!(
+            decode_tray_callback(1, 0x0401), // NIN_KEYSELECT
+            TrayIntent::ShowWindow
+        );
+        assert_eq!(
+            decode_tray_callback(1, 0x0405), // NIN_BALLOONUSERCLICK
+            TrayIntent::ShowWindow
+        );
+    }
+    #[test]
+    fn decode_accepts_the_v4_layout_with_coordinates_in_wparam() {
+        // Version 4: lParam = (icon id << 16) | event and wParam
+        // packs the anchor as two signed 16-bit halves. A decoder
+        // (or filter) that expected wParam to be the icon id would
+        // drop or misplace every one of these.
+        let wparam = (300_usize << 16) | 120;
+        assert_eq!(
+            decode_tray_callback(wparam, (1_isize << 16) | 0x007B), // WM_CONTEXTMENU
+            TrayIntent::ShowMenu(Some((120, 300)))
+        );
+        assert_eq!(
+            decode_tray_callback(wparam, (1_isize << 16) | 0x0205), // WM_RBUTTONUP
+            TrayIntent::ShowMenu(Some((120, 300)))
+        );
+        assert_eq!(
+            decode_tray_callback(0, (1_isize << 16) | 0x0203), // WM_LBUTTONDBLCLK
+            TrayIntent::ShowWindow
+        );
+        assert_eq!(
+            decode_tray_callback(0, (1_isize << 16) | 0x0405), // NIN_BALLOONUSERCLICK
+            TrayIntent::ShowWindow
+        );
+        // Negative anchor coordinates survive (multi-monitor).
+        let wparam = (0xFF38_usize << 16) | 0xFFCE;
+        assert_eq!(
+            decode_tray_callback(wparam, (1_isize << 16) | 0x007B),
+            TrayIntent::ShowMenu(Some((-50, -200)))
+        );
+    }
+    #[test]
+    fn decode_ignores_unrelated_events_in_both_layouts() {
+        // Mouse move (hover) and balloon show/hide are shell noise,
+        // a plain left click selects nothing, and 0 is no message.
+        assert_eq!(decode_tray_callback(1, 0x0200), TrayIntent::Ignore); // WM_MOUSEMOVE, legacy
+        assert_eq!(
+            decode_tray_callback(0, (1_isize << 16) | 0x0200),
+            TrayIntent::Ignore
+        ); // WM_MOUSEMOVE, v4
+        assert_eq!(decode_tray_callback(1, 0x0202), TrayIntent::Ignore); // WM_LBUTTONUP
+        assert_eq!(decode_tray_callback(1, 0x0402), TrayIntent::Ignore); // NIN_BALLOONSHOW
+        assert_eq!(decode_tray_callback(1, 0x0404), TrayIntent::Ignore); // NIN_BALLOONTIMEOUT
+        assert_eq!(decode_tray_callback(0, 0), TrayIntent::Ignore);
+    }
+}
