@@ -1,48 +1,88 @@
 # Development
 
-For maintainers: building VRC Ignition from source, installing a source build, building the Setup installer locally, and cutting releases. Installing from a Release is covered in [README.md](README.md).
+This file is for maintainers. It covers building VRC Ignition from source, installing a source build, building Setup locally, and cutting releases. To install from a Release, see [README.md](README.md#install). To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Prerequisites
 
-- To build the app: Rust (install with rustup; the stable MSVC toolchain) and Visual Studio Build Tools with the C++ workload, which provides the MSVC linker and libraries the MSVC target needs.
-- To build the installer exe as well: NSIS (makensis). On Windows it can be installed with winget: `winget install NSIS.NSIS`.
+| To do this | You need |
+| --- | --- |
+| Build the app | Rust (the stable MSVC toolchain, installed with rustup) and Visual Studio Build Tools with the C++ workload. The workload provides the MSVC linker and libraries that the MSVC target needs |
+| Also build Setup | NSIS (`makensis`). On Windows, install it with `winget install NSIS.NSIS` |
 
 ## Building the app
 
-```
+```powershell
 cargo build --release
 ```
 
-Produces a single exe, VRCIgnition.exe, which can be run as-is. Settings are saved to config.json in the same folder as the exe.
+This produces a single exe, `VRCIgnition.exe`, which can be run as-is. Settings are saved to `config.json` in the same folder as the exe.
 
-Run `VRCIgnition.exe --headless` to start the runtime without creating a window. It uses the same config file and appends logs to `headless.log` beside it. Ctrl+C requests a graceful exit when the process is attached to a console. If the config enables minimize-to-tray, the lightweight native tray icon remains available; Show hands the runtime back to a GUI process, and Exit follows the normal shutdown settings.
+To run the app without a window, see [Headless mode](README.md#headless-mode) in README.md.
 
 ## Installing a source build
 
-A source build produces the same exe directly, with two ways to run it:
+A source build gives you `VRCIgnition.exe`. You can use it in two ways.
 
-- **Run it as-is**: the built exe runs from any folder. Nothing is installed; settings are saved to config.json in the same folder as the exe. This standalone exe is not published on the Releases page — building from source is how it is obtained.
-- **Install script**: with VRCIgnition.exe next to it, or from the repository root after a build, run `powershell -ExecutionPolicy Bypass -File .\Install-VRCIgnition.ps1`. It copies the exe into %LOCALAPPDATA%\Programs\VRC Ignition, adds the Start Menu shortcut, and registers the app in Apps & Features with Uninstall-VRCIgnition.ps1 as the uninstaller. Existing config.json in the install folder is kept.
+### Run it as-is
 
-The PowerShell install scripts in the repository root are the install route for builds from source.
+The built exe runs from any folder. Nothing is installed. Settings are saved to `config.json` in the same folder as the exe. This standalone exe is not published on the Releases page. Building from source is how you get it.
 
-## Building the Setup installer locally
+### Use the install script
 
-For a local Setup build, one command does all of the above: run `.\build-setup.ps1` from the repository root. It reads the version from Cargo.toml, runs the release build (skip that step with `-SkipBuild` when the exe is already fresh), finds makensis (on the PATH or in the standard NSIS install folders) and writes `VRCIgnition-Setup-<version>.exe` in the repository root.
+Run the script with `VRCIgnition.exe` next to it, or from the repository root after a build:
 
-Manually, the installer exe is built from the same tree with makensis: `makensis -DPRODUCT_VERSION=<the Cargo package version> -DINPUT_EXE=target\x86_64-pc-windows-msvc\release\VRCIgnition.exe -DOUTFILE=VRCIgnition-Setup.exe installer\VRCIgnition.nsi`. The INPUT_EXE path in that example is the cross-build output path; after a plain `cargo build --release` on Windows the exe is at `target\release\VRCIgnition.exe` instead — pass whichever path the build produced.
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Install-VRCIgnition.ps1
+```
+
+The script copies the exe into `%LOCALAPPDATA%\Programs\VRC Ignition`, adds the Start Menu shortcut, and registers the app in Apps & Features with `Uninstall-VRCIgnition.ps1` as the uninstaller. An existing `config.json` in the install folder is kept.
+
+## Building Setup locally
+
+### With the script
+
+Run `.\build-setup.ps1` from the repository root. It does the following:
+
+1. Reads the version from `Cargo.toml`.
+2. Runs the release build. Skip this step with `-SkipBuild` when the exe is already fresh.
+3. Finds `makensis`, on the PATH or in the standard NSIS install folders.
+4. Writes `VRCIgnition-Setup-<version>.exe` in the repository root.
+
+### With makensis directly
+
+Setup is built from the same tree with `makensis`:
+
+```powershell
+makensis -DPRODUCT_VERSION=<version> -DINPUT_EXE=target\x86_64-pc-windows-msvc\release\VRCIgnition.exe -DOUTFILE=VRCIgnition-Setup.exe installer\VRCIgnition.nsi
+```
+
+`<version>` is the Cargo package version. The `INPUT_EXE` path in this example is the cross-build output path. After a plain `cargo build --release` on Windows, the exe is at `target\release\VRCIgnition.exe` instead. Pass whichever path the build produced.
 
 ## Releasing
 
-Releases are automated: pushing a version tag (for example `v1.0.0`) runs the release workflow (`.github/workflows/release.yml`) on a Windows runner, which sets the version from the tag, builds the exe and the installer, and publishes the Release with the Setup exe and notes generated from the commits since the previous tag. A tag with a prerelease suffix (for example `v1.0.0-beta.1`) is published as a prerelease. A Release publishes the Setup exe only; the plain exe is not published.
+Releases are automated. Pushing a version tag, for example `v1.0.0`, runs the release workflow (`.github/workflows/release.yml`) on a Windows runner. The workflow does the following:
 
-The workflow file lives at `.github/workflows/release.yml`. It cannot be changed through the automated push route used for the rest of the tree (GitHub requires the workflow scope for workflow files), so edits to it are committed from a regular clone.
+1. Sets the version from the tag.
+2. Builds the exe and Setup.
+3. Publishes the Release with Setup and notes generated from the commits since the previous tag.
 
-From a clean checkout on `main`, run one command with an exact version or a bump word:
+A tag with a prerelease suffix, for example `v1.0.0-beta.1`, is published as a prerelease. A Release publishes Setup only. The plain exe is not published.
 
-```
+### Cutting a release
+
+From a clean checkout on `main`, run one command with an exact version or a bump word (`patch`, `minor`, or `major`):
+
+```powershell
 .\release.ps1 1.0.0
 .\release.ps1 patch
 ```
 
-The script sets the Cargo package version, refreshes Cargo.lock, commits as `chore: release v<version>`, tags `v<version>` and pushes both. The tag push does the rest: the release workflow builds the exe and the installer and publishes the Release with notes generated from the commits since the previous tag. Add `-Yes` to skip the confirmation. This script is the only supported way to cut a release, so the tag and the Cargo version cannot drift.
+The script sets the Cargo package version, refreshes `Cargo.lock`, commits as `chore: release v<version>`, tags `v<version>` and pushes both. The tag push starts the release workflow. Add `-Yes` to skip the confirmation.
+
+This script is the only supported way to cut a release, so the tag and the Cargo version cannot drift.
+
+
+
+### Editing the workflow file
+
+`.github/workflows/release.yml` cannot be changed through the automated push route used for the rest of the tree, because GitHub requires the workflow scope for workflow files. Commit edits to it from a regular clone.
