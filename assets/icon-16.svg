@@ -1,7 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
   <!-- Keyway Hex, own 16 px drawing: hexagon circumradius 7.5, slot 2 px wide
-       (above the 1.5 px minimum) cut out via even-odd. -->
-  <path fill="#000000" fill-rule="evenodd"
-        d="M 15.5 8 L 11.75 14.5 L 4.25 14.5 L 0.5 8 L 4.25 1.5 L 11.75 1.5 Z
-           M 7 5 A 1 1 0 0 1 9 5 L 9 11 A 1 1 0 0 1 7 11 Z"/>
+       (above the 1.5 px minimum) filled white. -->
+  <path fill="#000000"
+        d="M 15.5 8 L 11.75 14.5 L 4.25 14.5 L 0.5 8 L 4.25 1.5 L 11.75 1.5 Z"/>
+  <path fill="#FFFFFF"
+        d="M 7 5 A 1 1 0 0 1 9 5 L 9 11 A 1 1 0 0 1 7 11 Z"/>
 </svg>

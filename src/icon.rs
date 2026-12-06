@@ -103,12 +103,15 @@ mod tests {
         let icon = window_icon().expect("window icon decodes");
         assert_eq!((icon.width, icon.height), (256, 256));
         // The hexagon is solid black: the centre column above the
-        // slot is opaque, the slot itself and the corner outside
-        // the hexagon are transparent.
-        let alpha = |x: u32, y: u32| icon.rgba[((y * icon.width + x) * 4 + 3) as usize];
-        assert_eq!(alpha(128, 60), 255);
-        assert_eq!(alpha(128, 128), 0);
-        assert_eq!(alpha(0, 0), 0);
+        // slot is opaque, the slot is filled white, and the corner
+        // outside the hexagon is transparent.
+        let pixel = |x: u32, y: u32| {
+            let i = ((y * icon.width + x) * 4) as usize;
+            (icon.rgba[i], icon.rgba[i + 1], icon.rgba[i + 2], icon.rgba[i + 3])
+        };
+        assert_eq!(pixel(128, 60), (0, 0, 0, 255));
+        assert_eq!(pixel(128, 128), (255, 255, 255, 255));
+        assert_eq!(pixel(0, 0).3, 0);
     }
 
     #[test]
