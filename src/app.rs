@@ -26,7 +26,7 @@ use crate::config::{
 };
 use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
-use crate::launcher::Launcher;
+use crate::launcher::{Launcher, VrchatPortContext};
 use crate::logger::Logger;
 use crate::model::{AutomationDraft, DestinationEntry};
 use crate::platform;
@@ -919,7 +919,6 @@ impl OscRelayApp {
     /// found, the steam:// protocol is used and the launch is not
     /// tracked.
     fn launch_vrchat_with(&mut self, args: &VrchatArgs, context: &str) {
-        let arg_vec = vrchat::build_vrchat_args(args);
         // Redetect in case VRChat was installed or moved since the
         // last detection.
         self.refresh_vrchat_detection();
@@ -927,16 +926,28 @@ impl OscRelayApp {
             Some(exe) => {
                 let exe_str = exe.to_string_lossy().to_string();
                 let status = self.watcher.status();
+                // The port facts for the instance's OSC port
+                // allocation (SPEC 2.8): the panel-wide switches,
+                // the relay listen port, and the registered apps'
+                // ports.
+                let ports = VrchatPortContext {
+                    avoid_in_conflict: self.config.vrchat.osc_avoid_in_conflict,
+                    avoid_out_conflict: self.config.vrchat.osc_avoid_out_conflict,
+                    listen_port: self.config.listen_port,
+                    app_ports: self.registered_app_ports(),
+                };
                 self.launcher.start_vrchat(
                     VRCHAT_ENTRY_ID,
                     &exe_str,
-                    &arg_vec,
+                    args,
+                    &ports,
                     &status.vrchat_pids,
                     status.bootstrapper_running,
                     &self.logger,
                 );
             }
             None => {
+                let arg_vec = vrchat::build_vrchat_args(args);
                 let url = vrchat::steam_launch_url(&arg_vec);
                 match vrchat::open_steam_url(&url) {
                     Ok(()) => self.logger.push(i18n::tf(
@@ -950,6 +961,12 @@ impl OscRelayApp {
                 }
             }
         }
+    }
+
+    /// The ports the config assigns to the registered apps, as
+    /// the VRChat port allocation judges them (SPEC 2.8).
+    fn registered_app_ports(&self) -> Vec<u16> {
+        self.destinations.iter().map(|d| d.config.port).collect()
     }
 
     /// Launches one preset: queues its apps (skipping ones already
@@ -1546,6 +1563,8 @@ impl eframe::App for OscRelayApp {
                         &self.logger,
                         &status.vrchat_pids,
                         status.bootstrapper_running,
+                        self.config.listen_port,
+                        &self.registered_app_ports(),
                     );
                     let handoff = RuntimeHandoff {
                         relay_mode: if self.relay.is_running() {
@@ -1623,8 +1642,13 @@ impl eframe::App for OscRelayApp {
         }
 
         let status = self.watcher.status();
-        self.launcher
-            .poll_exits(&self.logger, &status.vrchat_pids, status.bootstrapper_running);
+        self.launcher.poll_exits(
+            &self.logger,
+            &status.vrchat_pids,
+            status.bootstrapper_running,
+            self.config.listen_port,
+            &self.registered_app_ports(),
+        );
 
         // Debounced config save: write once changes settle, and schedule
         // a frame so the write happens even when nothing else repaints.

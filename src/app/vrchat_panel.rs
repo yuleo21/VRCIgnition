@@ -129,6 +129,33 @@ impl OscRelayApp {
                 if show_vrchat_args_editor(ui, &mut self.vrchat_editor, "custom", &osc_check) {
                     *config_dirty = true;
                 }
+                // The port deconfliction switches are panel-wide,
+                // not part of a launch setup: they apply to preset
+                // launches too, so they sit under the shared editor
+                // rather than in it (the editor is also the preset
+                // editor, where a global switch would mislead).
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.config.vrchat.osc_avoid_in_conflict,
+                            i18n::t("vrchat.avoid_osc_in_conflict"),
+                        )
+                        .on_hover_text(i18n::t("vrchat.avoid_osc_in_conflict_hover"))
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.vrchat.osc_avoid_out_conflict,
+                            i18n::t("vrchat.avoid_osc_out_conflict"),
+                        )
+                        .on_hover_text(i18n::t("vrchat.avoid_osc_out_conflict_hover"))
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                });
             });
 
         ui.add_space(4.0);

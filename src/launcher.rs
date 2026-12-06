@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use crate::config::DestinationConfig;
+use crate::config::{DestinationConfig, VrchatArgs};
 use crate::i18n;
 use crate::logger::Logger;
 
@@ -499,12 +499,85 @@ fn deferred_decision(
 /// deadline it is dropped instead. The baseline of pre-existing
 /// game processes is taken when the launch actually starts, not
 /// when it was requested, so instances that appeared during the
-/// wait are not adopted by it either.
+/// wait are not adopted by it either. The launch setup and the
+/// deconfliction switches are likewise the ones from the request;
+/// the ports are allocated when the launch fires, against the
+/// port facts the exit poll is then given.
 struct VrchatDeferredLaunch {
     entry_id: u64,
     exe: String,
-    args: Vec<String>,
+    args: VrchatArgs,
+    avoid_in_conflict: bool,
+    avoid_out_conflict: bool,
     deadline: Instant,
+}
+
+/// The port facts one VRChat launch is judged against when it
+/// picks the OSC ports for its instance (SPEC 2.8): the two
+/// deconfliction switches from the VRChat settings, this
+/// launcher's relay listen port, and the ports the config assigns
+/// to the registered apps. The launch's own setup travels with
+/// the launch; these facts are supplied fresh at the moment the
+/// launch actually starts, so a deferred launch allocates against
+/// the state at its fire time, not at its request time.
+#[derive(Debug, Clone, Default)]
+pub struct VrchatPortContext {
+    pub avoid_in_conflict: bool,
+    pub avoid_out_conflict: bool,
+    pub listen_port: u16,
+    pub app_ports: Vec<u16>,
+}
+
+/// How far apart the OSC port blocks for extra VRChat instances
+/// sit: block k starts this many ports above the configured
+/// receive port. A block holds the receive port and the send port
+/// side by side, and the stride keeps blocks far apart, so many
+/// instances fit before the blocks run into each other or into
+/// the port range's end.
+const OSC_PORT_BLOCK_STRIDE: u32 = 100;
+
+/// The OSC port pair one more VRChat instance launches with, or
+/// None when the launch keeps its configured pair as built: both
+/// switches off, or no instance tracked yet (the first instance
+/// always keeps the configured ports), or no block left in the
+/// port range. Block k assigns the receive port
+/// `base_in + 100 * k` and the send port one above it; a switch
+/// that is off keeps its configured port instead, for this
+/// instance and every other. A block is free when each port it
+/// would assign is outside `used` — the tracked VRChat instances'
+/// ports, the relay listen port, the registered apps' ports and
+/// the tracked app instances' ports, all in one set — and differs
+/// from the pair's other port: a receive candidate equal to the
+/// (kept) send port would make the instance listen and send on
+/// one port. Freed blocks are simply absent from `used` again,
+/// so the first free block is reused.
+fn allocate_osc_ports(
+    base_in: u16,
+    base_out: u16,
+    avoid_in: bool,
+    avoid_out: bool,
+    instance_running: bool,
+    used: &HashSet<u16>,
+) -> Option<(u16, u16)> {
+    if (!avoid_in && !avoid_out) || !instance_running {
+        return None;
+    }
+    let mut k: u32 = 1;
+    loop {
+        let start = u32::from(base_in) + OSC_PORT_BLOCK_STRIDE * k;
+        if start + 1 > u32::from(u16::MAX) {
+            return None;
+        }
+        let cand_in = if avoid_in { start as u16 } else { base_in };
+        let cand_out = if avoid_out { (start + 1) as u16 } else { base_out };
+        let distinct = cand_in != cand_out;
+        let in_free = !avoid_in || (distinct && !used.contains(&cand_in));
+        let out_free = !avoid_out || (distinct && !used.contains(&cand_out));
+        if in_free && out_free {
+            return Some((cand_in, cand_out));
+        }
+        k += 1;
+    }
 }
 
 /// How long Stop waits for VRChat to exit on its own after its
@@ -670,6 +743,23 @@ pub struct Launcher {
     /// VRChat launches deferred while the bootstrapper is busy,
     /// in request order. Driven by the exit poll.
     vrchat_deferred: VecDeque<VrchatDeferredLaunch>,
+    /// The OSC port pair each tracked VRChat instance launched
+    /// with, by tracking id: the configured pair, or the
+    /// deconflicted block its launch was assigned. Written when
+    /// the instance spawns and removed when its tracking ends
+    /// for good, so a freed block can be assigned again. A
+    /// bootstrapper turning into an adoption keeps its record:
+    /// the launch continues under the same id. Instances
+    /// reattached after a handoff have no record — their ports
+    /// predate this process, so a later allocation does not
+    /// count them (their configured pair is still avoided in
+    /// practice: blocks start a full stride above it).
+    vrchat_instance_ports: HashMap<u64, (u16, u16)>,
+    /// The OSC port each tracked app instance was started with,
+    /// by tracking id: the destination's port at its start time,
+    /// which the config may have moved away from since. Removed
+    /// when the app's tracking ends for good.
+    app_instance_ports: HashMap<u64, u16>,
     /// The next synthetic tracking id for a VRChat instance whose
     /// launch found the primary entry busy. Counts down from just
     /// below the primary entry's id (u64::MAX in the app), so it
@@ -688,6 +778,8 @@ impl Default for Launcher {
             vrchat_instance_order: Vec::new(),
             vrchat_graceful_stops: Vec::new(),
             vrchat_deferred: VecDeque::new(),
+            vrchat_instance_ports: HashMap::new(),
+            app_instance_ports: HashMap::new(),
             next_vrchat_instance_id: u64::MAX - 1,
         }
     }
@@ -738,6 +830,32 @@ impl Launcher {
         !self.processes.is_empty() || !self.vrchat_adoptions.is_empty()
     }
 
+    /// Every port a new VRChat instance must not be assigned:
+    /// the relay listen port, the ports the config assigns to
+    /// the registered apps, and the ports of everything this
+    /// launcher tracks — each VRChat instance's pair and each app
+    /// instance's start-time port.
+    fn used_osc_ports(&self, listen_port: u16, app_ports: &[u16]) -> HashSet<u16> {
+        let mut used: HashSet<u16> = app_ports.iter().copied().collect();
+        used.insert(listen_port);
+        used.extend(self.app_instance_ports.values().copied());
+        for (in_port, out_port) in self.vrchat_instance_ports.values() {
+            used.insert(*in_port);
+            used.insert(*out_port);
+        }
+        used
+    }
+
+    /// Drops the port records of a tracking id whose process is
+    /// gone for good, so its ports can be assigned again. Called
+    /// wherever a tracked process leaves the map without coming
+    /// back; a bootstrapper turning into an adoption does not
+    /// call this, because its launch continues under the same id.
+    fn forget_tracked_ports(&mut self, id: u64) {
+        self.vrchat_instance_ports.remove(&id);
+        self.app_instance_ports.remove(&id);
+    }
+
     /// Drops instance-order entries whose instance is gone (its
     /// process exited and was removed, or its adoption ended
     /// without one), keeping the launch order of the rest.
@@ -781,6 +899,8 @@ impl Launcher {
         logger: &Logger,
         vrchat_game_pids: &[u32],
         bootstrapper_running: bool,
+        listen_port: u16,
+        app_ports: &[u16],
     ) {
         let mut finished = Vec::new();
         for (&id, proc) in &mut self.processes {
@@ -809,6 +929,7 @@ impl Launcher {
             // line above is the process's own exit line, with its
             // real exit code, as the stop intended.
             self.vrchat_entries.remove(&id);
+            self.forget_tracked_ports(id);
         }
 
         // Adoptions, oldest first. A process one adoption claims
@@ -853,6 +974,7 @@ impl Launcher {
                 AdoptionDecision::Expire => {
                     let adoption = self.vrchat_adoptions.remove(idx);
                     self.vrchat_entries.remove(&adoption.id);
+                    self.forget_tracked_ports(adoption.id);
                     logger.push(adoption.exit_message);
                 }
                 AdoptionDecision::Wait => idx += 1,
@@ -898,10 +1020,21 @@ impl Launcher {
             ) {
                 DeferredDecision::Fire => {
                     let launch = self.vrchat_deferred.pop_front().expect("checked above");
+                    // The launch's setup and switches are the ones
+                    // from its request; the port facts are this
+                    // poll's, so the ports are allocated against
+                    // the state at the fire time.
+                    let ports = VrchatPortContext {
+                        avoid_in_conflict: launch.avoid_in_conflict,
+                        avoid_out_conflict: launch.avoid_out_conflict,
+                        listen_port,
+                        app_ports: app_ports.to_vec(),
+                    };
                     self.launch_vrchat_tracked(
                         launch.entry_id,
                         &launch.exe,
                         &launch.args,
+                        &ports,
                         vrchat_game_pids,
                         logger,
                     );
@@ -993,10 +1126,19 @@ impl Launcher {
                     ));
                 }
             }
+            // The instance's port is the config's port at this
+            // start; the VRChat port allocation avoids it while
+            // the instance is tracked (see used_osc_ports).
+            if self.processes.contains_key(&id) {
+                self.app_instance_ports.insert(id, cfg.port);
+            }
             return;
         }
 
         self.spawn_direct(id, &cfg.name.clone(), exe, &args, working_dir, logger);
+        if self.processes.contains_key(&id) {
+            self.app_instance_ports.insert(id, cfg.port);
+        }
     }
 
     /// Registers a started process and logs the start. The one
@@ -1024,16 +1166,22 @@ impl Launcher {
         }
     }
 
-    /// Starts VRChat with a prebuilt argument list, as one more
-    /// instance: a launch is never skipped for an instance already
-    /// running, whoever started it. The instance is tracked under
-    /// the entry id while that id is free, and under a synthetic
-    /// id once it is taken, so several instances are tracked side
-    /// by side; every one is a VRChat entry, with the graceful
-    /// stop (see stop). `game_pids` is the watcher's current set
-    /// of VRChat processes: it becomes the launch's adoption
+    /// Starts VRChat from one launch setup, as one more instance:
+    /// a launch is never skipped for an instance already running,
+    /// whoever started it. The instance is tracked under the
+    /// entry id while that id is free, and under a synthetic id
+    /// once it is taken, so several instances are tracked side by
+    /// side; every one is a VRChat entry, with the graceful stop
+    /// (see stop). `game_pids` is the watcher's current set of
+    /// VRChat processes: it becomes the launch's adoption
     /// baseline, so only a game process appearing after this
     /// launch can be adopted as its own.
+    ///
+    /// The instance's OSC ports are picked when it actually
+    /// starts (see launch_vrchat_tracked): the first tracked
+    /// instance keeps the setup's configured pair, and a later
+    /// one takes the first free deconfliction block for the ports
+    /// whose switch in `ports` is on.
     ///
     /// When the target is the EAC bootstrapper (launch.exe) and a
     /// bootstrapper is already running — `bootstrapper_busy` from
@@ -1048,7 +1196,8 @@ impl Launcher {
         &mut self,
         entry_id: u64,
         exe: &str,
-        args: &[String],
+        args: &VrchatArgs,
+        ports: &VrchatPortContext,
         game_pids: &[u32],
         bootstrapper_busy: bool,
         logger: &Logger,
@@ -1066,7 +1215,9 @@ impl Launcher {
             self.vrchat_deferred.push_back(VrchatDeferredLaunch {
                 entry_id,
                 exe: exe.to_string(),
-                args: args.to_vec(),
+                args: args.clone(),
+                avoid_in_conflict: ports.avoid_in_conflict,
+                avoid_out_conflict: ports.avoid_out_conflict,
                 deadline: Instant::now() + VRCHAT_LAUNCH_DEFER_WINDOW,
             });
             logger.push(i18n::tf(
@@ -1075,7 +1226,7 @@ impl Launcher {
             ));
             return;
         }
-        self.launch_vrchat_tracked(entry_id, exe, args, game_pids, logger);
+        self.launch_vrchat_tracked(entry_id, exe, args, ports, game_pids, logger);
     }
 
     /// Spawns one VRChat instance and tracks it. The tracking id
@@ -1087,11 +1238,21 @@ impl Launcher {
     /// bootstrapper exits as soon as it has started the game, and
     /// that exit opens the adoption window (see poll_exits)
     /// instead of ending the launch.
+    ///
+    /// The OSC ports are allocated here, at the actual start, so
+    /// a deferred launch allocates at its fire time with the port
+    /// facts of that moment. An allocated pair is forced through
+    /// the setup's dedicated OSC values; a setup whose Extra field
+    /// carries its own --osc is exempt, because the extra
+    /// arguments win there and an offset could not take effect.
+    /// The pair the instance launches with is recorded under its
+    /// tracking id, so its block stays taken while it runs.
     fn launch_vrchat_tracked(
         &mut self,
         entry_id: u64,
         exe: &str,
-        args: &[String],
+        args: &VrchatArgs,
+        ports: &VrchatPortContext,
         game_pids: &[u32],
         logger: &Logger,
     ) {
@@ -1109,16 +1270,38 @@ impl Launcher {
             self.next_vrchat_instance_id = candidate.wrapping_sub(1);
             candidate
         };
+        let allocation = if crate::vrchat::extra_has_osc(args) {
+            None
+        } else {
+            let used = self.used_osc_ports(ports.listen_port, &ports.app_ports);
+            allocate_osc_ports(
+                args.osc_in_port,
+                args.osc_out_port,
+                ports.avoid_in_conflict,
+                ports.avoid_out_conflict,
+                !self.vrchat_instance_ports.is_empty(),
+                &used,
+            )
+        };
+        let mut effective = args.clone();
+        if let Some((in_port, out_port)) = allocation {
+            effective.osc_override = true;
+            effective.osc_in_port = in_port;
+            effective.osc_out_port = out_port;
+        }
+        let launched_pair = (effective.osc_in_port, effective.osc_out_port);
+        let arg_vec = crate::vrchat::build_vrchat_args(&effective);
         let working_dir = default_working_dir(exe);
         self.spawn_direct(
             tracking_id,
             "VRChat",
             exe,
-            args,
+            &arg_vec,
             working_dir.as_deref(),
             logger,
         );
         if self.processes.contains_key(&tracking_id) {
+            self.vrchat_instance_ports.insert(tracking_id, launched_pair);
             self.vrchat_entries.insert(tracking_id);
             self.vrchat_instance_order.push(tracking_id);
             if is_bootstrapper_path(exe) {
@@ -1374,6 +1557,7 @@ impl Launcher {
         if let Some(idx) = adoption_idx {
             let adoption = self.vrchat_adoptions.remove(idx);
             self.vrchat_entries.remove(&adoption.id);
+            self.forget_tracked_ports(adoption.id);
             logger.push(i18n::tf(
                 "log.launcher.stopped",
                 &[("name", name), ("path", &adoption.game_exe)],
@@ -1419,6 +1603,7 @@ impl Launcher {
         if let Some(status) = proc.exited_status() {
             self.processes.remove(&id);
             self.vrchat_entries.remove(&id);
+            self.forget_tracked_ports(id);
             logger.push(i18n::tf(
                 "log.launcher.already_exited",
                 &[("name", name), ("status", &status)],
@@ -1471,6 +1656,7 @@ impl Launcher {
                     self.processes.remove(&id);
                     self.vrchat_graceful_stops.retain(|s| s.id != id);
                     self.vrchat_entries.remove(&id);
+                    self.forget_tracked_ports(id);
                     logger.push(exit_log_message(&name, result));
                     return true;
                 }
@@ -1534,6 +1720,7 @@ impl Launcher {
             self.vrchat_bootstrappers.remove(&id);
             self.vrchat_entries.remove(&id);
             self.vrchat_graceful_stops.retain(|s| s.id != id);
+            self.forget_tracked_ports(id);
         }
         stopped
     }
@@ -2060,17 +2247,117 @@ mod tests {
         );
     }
 
+    #[test]
+    fn osc_allocation_keeps_the_configured_pair_without_switches_or_instances() {
+        let used: HashSet<u16> = [9000, 9001].into_iter().collect();
+        // Both switches off: never an offset, however many run.
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, false, false, true, &used),
+            None
+        );
+        // The first instance keeps the configured pair.
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, true, true, false, &used),
+            None
+        );
+    }
+
+    #[test]
+    fn osc_allocation_steps_by_block_and_reuses_freed_blocks() {
+        let mut used: HashSet<u16> = [9000, 9001].into_iter().collect();
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, true, true, true, &used),
+            Some((9100, 9101))
+        );
+        used.extend([9100, 9101]);
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, true, true, true, &used),
+            Some((9200, 9201))
+        );
+        // Block 1's instance exited, so its ports left the used
+        // set: the block is the first free one again and is
+        // reused, not stepped over.
+        used.remove(&9100);
+        used.remove(&9101);
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, true, true, true, &used),
+            Some((9100, 9101))
+        );
+    }
+
+    #[test]
+    fn osc_allocation_moves_only_the_switched_ports() {
+        let used: HashSet<u16> = [9000, 9001].into_iter().collect();
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, true, false, true, &used),
+            Some((9100, 9001))
+        );
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, false, true, true, &used),
+            Some((9000, 9101))
+        );
+    }
+
+    #[test]
+    fn osc_allocation_skips_blocks_taken_by_the_relay_or_an_app() {
+        // The relay listens on block 1's receive port.
+        let used: HashSet<u16> = [9000, 9001, 9100].into_iter().collect();
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, true, true, true, &used),
+            Some((9200, 9201))
+        );
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, true, false, true, &used),
+            Some((9200, 9001))
+        );
+        // A registered app's port — or a tracked app instance's —
+        // holds block 1's send port.
+        let used: HashSet<u16> = [9000, 9001, 9101].into_iter().collect();
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, true, true, true, &used),
+            Some((9200, 9201))
+        );
+        assert_eq!(
+            allocate_osc_ports(9000, 9001, false, true, true, &used),
+            Some((9000, 9201))
+        );
+    }
+
+    #[test]
+    fn osc_allocation_skips_a_block_colliding_with_the_kept_port() {
+        // The send port stays at the configured 9100; block 1's
+        // receive candidate is that same port, so block 2 is taken.
+        let used: HashSet<u16> = [9000, 9100].into_iter().collect();
+        assert_eq!(
+            allocate_osc_ports(9000, 9100, true, false, true, &used),
+            Some((9200, 9100))
+        );
+    }
+
+    #[test]
+    fn osc_allocation_gives_up_past_the_port_range() {
+        let used: HashSet<u16> = [65500, 65501].into_iter().collect();
+        assert_eq!(
+            allocate_osc_ports(65500, 65501, true, true, true, &used),
+            None
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn vrchat_launches_track_several_instances() {
         let logger = Logger::new();
         let mut launcher = Launcher::default();
-        let args = vec!["30".to_string()];
+        let args = VrchatArgs {
+            extra_args: "30".to_string(),
+            ..VrchatArgs::default()
+        };
+        let ports = VrchatPortContext::default();
         // The first launch takes the entry's own id; the second,
         // made while the first still runs, takes a synthetic one.
         // Neither is skipped.
-        launcher.start_vrchat(7, "sleep", &args, &[], false, &logger);
-        launcher.start_vrchat(7, "sleep", &args, &[], false, &logger);
+        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
         assert_eq!(launcher.running_ids().len(), 2);
         assert!(launcher.vrchat_tracked());
 
@@ -2091,16 +2378,18 @@ mod tests {
         // The bootstrapper is reported busy: the launch is queued,
         // nothing starts, and the entry reads as tracked so its
         // stop can cancel the wait.
-        launcher.start_vrchat(7, "/no/such/launch.exe", &[], &[], true, &logger);
+        let args = VrchatArgs::default();
+        let ports = VrchatPortContext::default();
+        launcher.start_vrchat(7, "/no/such/launch.exe", &args, &ports, &[], true, &logger);
         assert!(launcher.running_ids().is_empty());
         assert!(launcher.vrchat_tracked());
         // Still busy at the next poll: still waiting.
-        launcher.poll_exits(&logger, &[], true);
+        launcher.poll_exits(&logger, &[], true, 9001, &[]);
         assert!(launcher.vrchat_tracked());
         // The bootstrapper cleared: the launch fires. Its target
         // does not exist here, so the start fails and the queue
         // drains instead of retrying.
-        launcher.poll_exits(&logger, &[], false);
+        launcher.poll_exits(&logger, &[], false, 9001, &[]);
         assert!(!launcher.vrchat_tracked());
     }
 
@@ -2109,12 +2398,100 @@ mod tests {
     fn vrchat_stop_cancels_a_deferred_launch() {
         let logger = Logger::new();
         let mut launcher = Launcher::default();
-        launcher.start_vrchat(7, "/no/such/launch.exe", &[], &[], true, &logger);
+        let args = VrchatArgs::default();
+        let ports = VrchatPortContext::default();
+        launcher.start_vrchat(7, "/no/such/launch.exe", &args, &ports, &[], true, &logger);
         assert!(launcher.stop(7, "VRChat", &logger));
         assert!(!launcher.vrchat_tracked());
         // Nothing fires for the cancelled launch afterwards.
-        launcher.poll_exits(&logger, &[], false);
+        launcher.poll_exits(&logger, &[], false, 9001, &[]);
         assert!(launcher.running_ids().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vrchat_instances_record_their_port_blocks() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        let args = VrchatArgs {
+            extra_args: "30".to_string(),
+            ..VrchatArgs::default()
+        };
+        let ports = VrchatPortContext {
+            avoid_in_conflict: true,
+            avoid_out_conflict: true,
+            listen_port: 9001,
+            app_ports: vec![],
+        };
+        // The first instance keeps the configured pair; the second
+        // takes block 1. (sleep rejects the --osc argument and
+        // exits; the records are written at spawn, before any exit
+        // is polled, so they can be read right away.)
+        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        let mut pairs: Vec<(u16, u16)> =
+            launcher.vrchat_instance_ports.values().copied().collect();
+        pairs.sort();
+        assert_eq!(pairs, vec![(9000, 9001), (9100, 9101)]);
+
+        // Stopping the newest instance frees its block, and the
+        // next launch reuses it instead of stepping further.
+        assert!(launcher.stop(7, "VRChat", &logger));
+        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        let mut pairs: Vec<(u16, u16)> =
+            launcher.vrchat_instance_ports.values().copied().collect();
+        pairs.sort();
+        assert_eq!(pairs, vec![(9000, 9001), (9100, 9101)]);
+        launcher.stop_all(&logger);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_vrchat_launch_allocates_its_ports_when_it_fires() {
+        // A bootstrapper that can actually be spawned here: a copy
+        // of sleep under the bootstrapper's name.
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("sleep must exist for the process tests");
+        let dir = std::env::temp_dir().join(format!(
+            "vrc-ignition-deferred-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bootstrapper_path = dir.join("launch.exe");
+        std::fs::copy(sleep, &bootstrapper_path).expect("copy sleep");
+        let bootstrapper = bootstrapper_path.to_string_lossy().to_string();
+
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        let args = VrchatArgs {
+            extra_args: "30".to_string(),
+            ..VrchatArgs::default()
+        };
+        let ports = VrchatPortContext {
+            avoid_in_conflict: true,
+            avoid_out_conflict: true,
+            listen_port: 9001,
+            app_ports: vec![],
+        };
+        // One instance running with the configured pair.
+        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        assert_eq!(launcher.vrchat_instance_ports.len(), 1);
+        // The bootstrapper is busy: the second launch waits, and
+        // no ports are allocated for it yet.
+        launcher.start_vrchat(7, &bootstrapper, &args, &ports, &[], true, &logger);
+        assert_eq!(launcher.vrchat_instance_ports.len(), 1);
+        // The bootstrapper clears and the launch fires: its ports
+        // are allocated now, against the running instance.
+        launcher.poll_exits(&logger, &[], false, 9001, &[]);
+        assert_eq!(launcher.vrchat_instance_ports.len(), 2);
+        assert!(launcher
+            .vrchat_instance_ports
+            .values()
+            .any(|pair| *pair == (9100, 9101)));
+        launcher.stop_all(&logger);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

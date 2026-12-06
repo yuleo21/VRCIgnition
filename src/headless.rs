@@ -292,7 +292,14 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             }
         }
         let status = watcher.status();
-        launcher.poll_exits(&logger, &status.vrchat_pids, status.bootstrapper_running);
+        let app_ports: Vec<u16> = settings.destinations.iter().map(|d| d.port).collect();
+        launcher.poll_exits(
+            &logger,
+            &status.vrchat_pids,
+            status.bootstrapper_running,
+            settings.listen_port,
+            &app_ports,
+        );
         let now = started_at.elapsed();
         let entries: Vec<(u64, &DestinationConfig)> = settings
             .destinations

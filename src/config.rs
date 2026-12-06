@@ -398,6 +398,13 @@ impl Default for VrchatArgs {
 pub struct VrchatSettings {
     pub exe_path_override: String,
     pub args: VrchatArgs,
+    // Per-instance OSC port deconfliction (SPEC 2.8). These are
+    // panel-wide, not part of a launch setup: they apply to every
+    // launch, the manual one and presets alike, so they live here
+    // and not in VrchatArgs (which presets each carry a copy of).
+    // Missing in old config files means off.
+    pub osc_avoid_in_conflict: bool,
+    pub osc_avoid_out_conflict: bool,
 }
 
 /// A named VRChat launch profile: one argument setup plus the set of

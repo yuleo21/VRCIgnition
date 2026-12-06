@@ -107,6 +107,15 @@ pub fn build_vrchat_args(args: &VrchatArgs) -> Vec<String> {
     out
 }
 
+/// Whether the setup's Extra field carries its own --osc. When it
+/// does, the dedicated OSC values never reach VRChat (the extra
+/// arguments win, see build_vrchat_args), so a per-instance offset
+/// of those values cannot take effect either: the launcher checks
+/// this before allocating ports for an instance (SPEC 2.8).
+pub fn extra_has_osc(args: &VrchatArgs) -> bool {
+    extra_has_option(&split_args(&args.extra_args), "--osc")
+}
+
 /// Whether the extra arguments already carry the named value option,
 /// in either form VRChat accepts: `--name=value`, or the bare name
 /// token followed by a separate value token. Also used for the Unity
