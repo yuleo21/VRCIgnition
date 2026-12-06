@@ -17,6 +17,43 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Fetches an IP helper table through `call`, which follows the
+/// GetExtendedTcpTable / GetExtendedUdpTable shape: called with a
+/// null buffer first to learn the needed size, then with the
+/// allocated buffer. Retries up to 4 times while the reported size
+/// grows. On success returns the raw buffer, whose first u32 is the
+/// row count; the caller casts it to its table type and reads the
+/// rows. Returns None on any error, and when the successful call
+/// left the buffer empty or shorter than the row-count header.
+#[cfg(windows)]
+pub(crate) fn read_ip_table(
+    mut call: impl FnMut(*mut std::ffi::c_void, *mut u32) -> u32,
+) -> Option<Vec<u32>> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+
+    let mut size: u32 = 0;
+    let mut buf: Vec<u32> = Vec::new();
+    for _ in 0..4 {
+        let ptr: *mut std::ffi::c_void = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast()
+        };
+        let ret = call(ptr, &mut size);
+        if ret == NO_ERROR {
+            if buf.is_empty() {
+                return None;
+            }
+            return Some(buf);
+        }
+        if ret != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return None;
+        }
+        buf.resize((size as usize).div_ceil(std::mem::size_of::<u32>()), 0);
+    }
+    None
+}
+
 /// Attaches a GUI-subsystem process to the console that launched it.
 /// The release executable is detached from parent consoles by default,
 /// so headless mode must do this before registering its Ctrl+C handler.

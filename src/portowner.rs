@@ -35,16 +35,12 @@ fn udp_port_owner_pid(port: u16) -> Option<u32> {
 /// otherwise) and returns the PID owning a local endpoint on `port`.
 #[cfg(windows)]
 fn udp_table_owner_pid(port: u16, ipv4: bool) -> Option<u32> {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedUdpTable, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
         MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-    let mut size: u32 = 0;
-    let mut buf: Vec<u32> = Vec::new();
     let header_bytes = std::mem::size_of::<u32>();
     let (family, row_bytes) = if ipv4 {
         (AF_INET as u32, std::mem::size_of::<MIB_UDPROW_OWNER_PID>())
@@ -55,49 +51,31 @@ fn udp_table_owner_pid(port: u16, ipv4: bool) -> Option<u32> {
         )
     };
 
-    for _ in 0..4 {
-        let ptr: *mut c_void = if buf.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            buf.as_mut_ptr().cast()
-        };
-        let ret = unsafe { GetExtendedUdpTable(ptr, &mut size, 0, family, UDP_TABLE_OWNER_PID, 0) };
-        if ret == NO_ERROR {
-            let buf_bytes = buf.len() * std::mem::size_of::<u32>();
-            if buf.is_empty() || buf_bytes < header_bytes {
-                return None;
-            }
-            let max_rows = (buf_bytes - header_bytes) / row_bytes;
-            if ipv4 {
-                let table_ptr = buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>();
-                let count = unsafe { (*table_ptr).dwNumEntries } as usize;
-                let safe_count = count.min(max_rows);
-                let row_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table) }
-                    .cast::<MIB_UDPROW_OWNER_PID>();
-                let rows = unsafe { std::slice::from_raw_parts(row_ptr, safe_count) };
-                return rows
-                    .iter()
-                    .find(|row| u16::from_be(row.dwLocalPort as u16) == port)
-                    .map(|row| row.dwOwningPid);
-            }
-            let table_ptr = buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>();
-            let count = unsafe { (*table_ptr).dwNumEntries } as usize;
-            let safe_count = count.min(max_rows);
-            let row_ptr =
-                unsafe { std::ptr::addr_of!((*table_ptr).table) }.cast::<MIB_UDP6ROW_OWNER_PID>();
-            let rows = unsafe { std::slice::from_raw_parts(row_ptr, safe_count) };
-            return rows
-                .iter()
-                .find(|row| u16::from_be(row.dwLocalPort as u16) == port)
-                .map(|row| row.dwOwningPid);
-        }
-        if ret != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return None;
-        }
-        buf.resize((size as usize).div_ceil(std::mem::size_of::<u32>()), 0);
+    let buf = crate::platform::read_ip_table(|ptr, size| unsafe {
+        GetExtendedUdpTable(ptr, size, 0, family, UDP_TABLE_OWNER_PID, 0)
+    })?;
+    let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+    let max_rows = (buf_bytes - header_bytes) / row_bytes;
+    if ipv4 {
+        let table_ptr = buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>();
+        let count = unsafe { (*table_ptr).dwNumEntries } as usize;
+        let safe_count = count.min(max_rows);
+        let row_ptr =
+            unsafe { std::ptr::addr_of!((*table_ptr).table) }.cast::<MIB_UDPROW_OWNER_PID>();
+        let rows = unsafe { std::slice::from_raw_parts(row_ptr, safe_count) };
+        return rows
+            .iter()
+            .find(|row| u16::from_be(row.dwLocalPort as u16) == port)
+            .map(|row| row.dwOwningPid);
     }
-
-    None
+    let table_ptr = buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>();
+    let count = unsafe { (*table_ptr).dwNumEntries } as usize;
+    let safe_count = count.min(max_rows);
+    let row_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table) }.cast::<MIB_UDP6ROW_OWNER_PID>();
+    let rows = unsafe { std::slice::from_raw_parts(row_ptr, safe_count) };
+    rows.iter()
+        .find(|row| u16::from_be(row.dwLocalPort as u16) == port)
+        .map(|row| row.dwOwningPid)
 }
 
 #[cfg(not(windows))]

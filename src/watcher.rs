@@ -467,8 +467,6 @@ fn process_matches(proc_name: &str, expected: &str) -> bool {
 
 #[cfg(windows)]
 fn has_established_tcp_on_port(pids: &[u32], port: u16) -> bool {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB,
         TCP_TABLE_OWNER_PID_ALL,
@@ -479,52 +477,26 @@ fn has_established_tcp_on_port(pids: &[u32], port: u16) -> bool {
         return false;
     }
 
-    let mut size: u32 = 0;
-    let mut buf: Vec<u32> = Vec::new();
     let header_bytes = std::mem::size_of::<u32>();
     let row_bytes = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
 
-    for _ in 0..4 {
-        let ptr: *mut c_void = if buf.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            buf.as_mut_ptr().cast()
-        };
-        let ret = unsafe {
-            GetExtendedTcpTable(
-                ptr,
-                &mut size,
-                0,
-                AF_INET as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            )
-        };
-        if ret == NO_ERROR {
-            let buf_bytes = buf.len() * std::mem::size_of::<u32>();
-            if buf.is_empty() || buf_bytes < header_bytes {
-                return false;
-            }
-            let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-            let count = unsafe { (*table_ptr).dwNumEntries } as usize;
-            let max_rows = (buf_bytes - header_bytes) / row_bytes;
-            let safe_count = count.min(max_rows);
-            let row_ptr =
-                unsafe { std::ptr::addr_of!((*table_ptr).table) }.cast::<MIB_TCPROW_OWNER_PID>();
-            let rows = unsafe { std::slice::from_raw_parts(row_ptr, safe_count) };
-            return rows.iter().any(|row| {
-                pids.contains(&row.dwOwningPid)
-                    && row.dwState == MIB_TCP_STATE_ESTAB as u32
-                    && u16::from_be(row.dwLocalPort as u16) == port
-            });
-        }
-        if ret != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return false;
-        }
-        buf.resize((size as usize).div_ceil(std::mem::size_of::<u32>()), 0);
-    }
-
-    false
+    let Some(buf) = crate::platform::read_ip_table(|ptr, size| unsafe {
+        GetExtendedTcpTable(ptr, size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+    }) else {
+        return false;
+    };
+    let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+    let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+    let count = unsafe { (*table_ptr).dwNumEntries } as usize;
+    let max_rows = (buf_bytes - header_bytes) / row_bytes;
+    let safe_count = count.min(max_rows);
+    let row_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table) }.cast::<MIB_TCPROW_OWNER_PID>();
+    let rows = unsafe { std::slice::from_raw_parts(row_ptr, safe_count) };
+    rows.iter().any(|row| {
+        pids.contains(&row.dwOwningPid)
+            && row.dwState == MIB_TCP_STATE_ESTAB as u32
+            && u16::from_be(row.dwLocalPort as u16) == port
+    })
 }
 
 #[cfg(not(windows))]
