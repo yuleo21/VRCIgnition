@@ -232,6 +232,16 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     let mut transition_to_gui = false;
     let mut gui_request_pending = false;
     let mut gui_wait_logged = false;
+    // The settings cannot change while this loop runs (nothing
+    // reloads the config here), so the port list and the entry
+    // list are built once instead of on every iteration.
+    let app_ports: Vec<u16> = settings.destinations.iter().map(|d| d.port).collect();
+    let entries: Vec<(u64, &DestinationConfig)> = settings
+        .destinations
+        .iter()
+        .enumerate()
+        .map(|(index, destination)| (runtime_entry_id(index), destination))
+        .collect();
 
     loop {
         if decide_headless_flow(exit_request_pending(&stop_requested), false) == HeadlessFlow::Stop
@@ -292,7 +302,6 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             }
         }
         let status = watcher.status();
-        let app_ports: Vec<u16> = settings.destinations.iter().map(|d| d.port).collect();
         launcher.poll_exits(
             &logger,
             &status.vrchat_pids,
@@ -301,12 +310,6 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             &app_ports,
         );
         let now = started_at.elapsed();
-        let entries: Vec<(u64, &DestinationConfig)> = settings
-            .destinations
-            .iter()
-            .enumerate()
-            .map(|(index, destination)| (runtime_entry_id(index), destination))
-            .collect();
 
         crate::automation::handle_trigger_transition(
             &mut scheduler,

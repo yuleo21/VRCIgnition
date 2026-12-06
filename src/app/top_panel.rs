@@ -4,7 +4,7 @@
 use super::*;
 
 impl OscRelayApp {
-    pub(super) fn show_top_panel(&mut self, ui: &mut egui::Ui, hmd_status: HmdStatus) {
+    pub(super) fn show_top_panel(&mut self, ui: &mut egui::Ui, hmd_status: &HmdStatus) {
         let is_relay_running = self.relay.is_running();
         let relay_mode = self.relay.mode();
         let discovery_stage = self.relay.discovery_stage();

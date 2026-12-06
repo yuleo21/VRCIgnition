@@ -170,6 +170,14 @@ pub struct OscRelayApp {
     // again, so a painted frame shows exactly the state its
     // trigger evaluation acted on.
     frame_hmd_status: HmdStatus,
+    // The registered apps' ports, rebuilt only when a port or the
+    // app set changes (refresh_cached_app_ports checks). Poll and
+    // launch paths read this instead of rebuilding the list.
+    cached_app_ports: Vec<u16>,
+    // When logic() last ran its periodic poll_exits; the poll runs
+    // at most every 250 ms there. The window-close path polls
+    // immediately and does not consult this.
+    last_poll_exits_at: Option<Instant>,
     last_hmd_connected: bool,
     last_steamvr_running: bool,
     logger: Logger,
@@ -380,6 +388,8 @@ impl OscRelayApp {
             })
             .collect();
 
+        let cached_app_ports: Vec<u16> = destinations.iter().map(|d| d.config.port).collect();
+
         let relay = RelayController::new(logger.clone(), Some(cc.egui_ctx.clone()));
         let targets: Vec<RelayTarget> = destinations
             .iter()
@@ -441,6 +451,8 @@ impl OscRelayApp {
             launcher: Launcher::default(),
             watcher,
             frame_hmd_status: HmdStatus::default(),
+            cached_app_ports,
+            last_poll_exits_at: None,
             last_hmd_connected,
             last_steamvr_running,
             logger,
@@ -977,10 +989,27 @@ impl OscRelayApp {
         }
     }
 
+    /// Rebuilds the cached app-port list when a port or the app
+    /// set changed since it was built. The check is a plain
+    /// comparison, so port edits made in the app rows (which write
+    /// the config directly) are picked up without a change hook.
+    fn refresh_cached_app_ports(&mut self) {
+        let stale = self.cached_app_ports.len() != self.destinations.len()
+            || self
+                .destinations
+                .iter()
+                .zip(self.cached_app_ports.iter())
+                .any(|(d, cached)| d.config.port != *cached);
+        if stale {
+            self.cached_app_ports = self.destinations.iter().map(|d| d.config.port).collect();
+        }
+    }
+
     /// The ports the config assigns to the registered apps, as
     /// the VRChat port allocation judges them (SPEC 2.8).
-    fn registered_app_ports(&self) -> Vec<u16> {
-        self.destinations.iter().map(|d| d.config.port).collect()
+    fn registered_app_ports(&mut self) -> Vec<u16> {
+        self.refresh_cached_app_ports();
+        self.cached_app_ports.clone()
     }
 
     /// Launches one preset: queues its apps (skipping ones already
@@ -1326,85 +1355,139 @@ impl OscRelayApp {
         );
     }
 
-
-    fn handle_trigger_transition(
-        &mut self,
-        source: TriggerSource,
-        was_active: bool,
-        is_active: bool,
-        rise_label: &str,
-        fall_label: &str,
-    ) {
-        let entries: Vec<(u64, &DestinationConfig)> = self
-            .destinations
-            .iter()
-            .map(|d| (d.id, &d.config))
-            .collect();
-        let now = self.trigger_now();
-        crate::automation::handle_trigger_transition(
-            &mut self.trigger_scheduler,
-            &mut self.launcher,
-            &self.logger,
-            self.config.listen_port,
-            &entries,
-            source,
-            was_active,
-            is_active,
-            rise_label,
-            fall_label,
-            now,
-        );
-    }
-
-    /// Evaluates every app's condition rules against the current
-    /// source states (SPEC 2.4), through the automation execution
-    /// shared with the headless runtime. Runs on every frame: the
-    /// scheduler owns the edge detection, so a rule fires on the
-    /// frame its combination starts holding.
-    fn evaluate_condition_rules(&mut self, status: HmdStatus) {
-        let states = status.source_states();
-        let entries: Vec<(u64, &DestinationConfig)> = self
-            .destinations
-            .iter()
-            .map(|d| (d.id, &d.config))
-            .collect();
-        let now = self.trigger_now();
-        crate::automation::evaluate_condition_rules(
-            &mut self.trigger_scheduler,
-            &mut self.launcher,
-            &self.logger,
-            self.config.listen_port,
-            &entries,
-            states,
-            now,
-        );
-    }
-
     /// The scheduler's clock: time since this app started, passed
     /// into the pure scheduling functions.
     fn trigger_now(&self) -> Duration {
         self.started_at.elapsed()
     }
 
-    /// Fires the delayed trigger actions whose deadline has
-    /// arrived, through the same path as immediate ones, and
-    /// schedules a frame for the next deadline. This runs in
-    /// logic(): since eframe 0.34, a logic pass also runs while
-    /// the window is hidden in the tray whenever a repaint was
-    /// requested (throttled to a 100 ms floor), and the repaint
-    /// armed below for the next deadline is such a request, so a
-    /// due action fires while hidden too, at most the throttle
+    /// One logic pass of automation against the frame's watcher
+    /// snapshot: the three source transitions, the condition
+    /// rules, and the delayed actions that came due (SPEC 2.4),
+    /// through the automation execution shared with the headless
+    /// runtime. The (id, config) entry list is built at most once
+    /// here, and only when this pass can use it: a source changed
+    /// state, an app has a condition rule, or a delayed action is
+    /// due. A pass with none of those only re-arms the repaint for
+    /// the next deadline. This runs in logic(): since eframe
+    /// 0.34, a logic pass also runs while the window is hidden in
+    /// the tray whenever a repaint was requested (throttled to a
+    /// 100 ms floor), and the repaint armed for the next deadline
+    /// is such a request, so transitions, rules and due actions
+    /// are all handled while hidden too, at most the throttle
     /// interval late.
-    fn fire_due_triggers(&mut self, ctx: &egui::Context) {
+    fn run_automation_frame(&mut self, status: &HmdStatus, ctx: &egui::Context) {
+        let was_hmd = self.last_hmd_connected;
+        let was_steamvr = self.last_steamvr_running;
+        let was_vrchat = self.last_vrchat_running;
+        self.last_hmd_connected = status.hmd_connected;
+        self.last_steamvr_running = status.steamvr_running;
+        self.last_vrchat_running = status.vrchat_running;
+        let any_transition = was_hmd != status.hmd_connected
+            || was_steamvr != status.steamvr_running
+            || was_vrchat != status.vrchat_running;
+        let has_rules = self
+            .destinations
+            .iter()
+            .any(|d| !d.config.conditions.is_empty());
         let now = self.trigger_now();
-        for item in self.trigger_scheduler.take_due(now) {
-            self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
+        let due_exists = self
+            .trigger_scheduler
+            .next_deadline()
+            .is_some_and(|deadline| deadline <= now);
+        if !any_transition && !has_rules && !due_exists {
+            if self.trigger_scheduler.has_pending_actions() {
+                if let Some(delay) = self.trigger_scheduler.next_delay(now) {
+                    ctx.request_repaint_after(delay);
+                }
+            }
+            return;
         }
-        for item in self.trigger_scheduler.take_due_rules(now) {
-            self.apply_trigger_action(item.entry_id, item.action, Some(&item.context));
+        let entries: Vec<(u64, &DestinationConfig)> = self
+            .destinations
+            .iter()
+            .map(|d| (d.id, &d.config))
+            .collect();
+        if any_transition {
+            crate::automation::handle_trigger_transition(
+                &mut self.trigger_scheduler,
+                &mut self.launcher,
+                &self.logger,
+                self.config.listen_port,
+                &entries,
+                TriggerSource::Hmd,
+                was_hmd,
+                status.hmd_connected,
+                i18n::t("ctx.hmd_connect"),
+                i18n::t("ctx.hmd_disconnect"),
+                now,
+            );
+            crate::automation::handle_trigger_transition(
+                &mut self.trigger_scheduler,
+                &mut self.launcher,
+                &self.logger,
+                self.config.listen_port,
+                &entries,
+                TriggerSource::SteamVr,
+                was_steamvr,
+                status.steamvr_running,
+                i18n::t("ctx.steamvr_start"),
+                i18n::t("ctx.steamvr_stop"),
+                now,
+            );
+            crate::automation::handle_trigger_transition(
+                &mut self.trigger_scheduler,
+                &mut self.launcher,
+                &self.logger,
+                self.config.listen_port,
+                &entries,
+                TriggerSource::VrChat,
+                was_vrchat,
+                status.vrchat_running,
+                i18n::t("ctx.vrchat_start"),
+                i18n::t("ctx.vrchat_exit"),
+                now,
+            );
         }
-        if let Some(delay) = self.trigger_scheduler.next_delay(now) {
-            ctx.request_repaint_after(delay);
+        if has_rules {
+            crate::automation::evaluate_condition_rules(
+                &mut self.trigger_scheduler,
+                &mut self.launcher,
+                &self.logger,
+                self.config.listen_port,
+                &entries,
+                status.source_states(),
+                now,
+            );
+        }
+        if self.trigger_scheduler.has_pending_actions() {
+            for item in self.trigger_scheduler.take_due(now) {
+                crate::automation::apply_trigger_action(
+                    &mut self.trigger_scheduler,
+                    &mut self.launcher,
+                    &self.logger,
+                    self.config.listen_port,
+                    &entries,
+                    item.entry_id,
+                    item.action,
+                    Some(&item.context),
+                );
+            }
+            for item in self.trigger_scheduler.take_due_rules(now) {
+                crate::automation::apply_trigger_action(
+                    &mut self.trigger_scheduler,
+                    &mut self.launcher,
+                    &self.logger,
+                    self.config.listen_port,
+                    &entries,
+                    item.entry_id,
+                    item.action,
+                    Some(&item.context),
+                );
+            }
+            if let Some(delay) = self.trigger_scheduler.next_delay(now) {
+                ctx.request_repaint_after(delay);
+            }
         }
     }
 
@@ -1560,6 +1643,12 @@ impl eframe::App for OscRelayApp {
             }
         }
 
+        // The one watcher snapshot for this pass: the close
+        // handling below, the process poll, the trigger decisions
+        // and the frame ui() paints all work from it.
+        let status = self.watcher.status();
+        self.frame_hmd_status = status.clone();
+
         // With minimize-to-tray on, a window close hands the runtime
         // to the lightweight process. If a delayed action is pending
         // or the child cannot start, the established tray-hide path is
@@ -1575,13 +1664,16 @@ impl eframe::App for OscRelayApp {
                         .push(i18n::t("log.app.headless_handoff_deferred"));
                     fallback_to_tray = true;
                 } else {
-                    let status = self.watcher.status();
+                    // The close path polls at once, not on the
+                    // periodic poll's 250 ms cadence.
+                    self.refresh_cached_app_ports();
+                    self.last_poll_exits_at = Some(Instant::now());
                     self.launcher.poll_exits(
                         &self.logger,
                         &status.vrchat_pids,
                         status.vrchat_launch_busy(),
                         self.config.listen_port,
-                        &self.registered_app_ports(),
+                        &self.cached_app_ports,
                     );
                     let handoff = RuntimeHandoff {
                         relay_mode: if self.relay.is_running() {
@@ -1658,14 +1750,22 @@ impl eframe::App for OscRelayApp {
             ctx.request_repaint();
         }
 
-        let status = self.watcher.status();
-        self.launcher.poll_exits(
-            &self.logger,
-            &status.vrchat_pids,
-            status.vrchat_launch_busy(),
-            self.config.listen_port,
-            &self.registered_app_ports(),
-        );
+        // The periodic process poll runs at most every 250 ms;
+        // the window-close path above polls immediately instead.
+        if self
+            .last_poll_exits_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        {
+            self.last_poll_exits_at = Some(Instant::now());
+            self.refresh_cached_app_ports();
+            self.launcher.poll_exits(
+                &self.logger,
+                &status.vrchat_pids,
+                status.vrchat_launch_busy(),
+                self.config.listen_port,
+                &self.cached_app_ports,
+            );
+        }
 
         // Debounced config save: write once changes settle, and schedule
         // a frame so the write happens even when nothing else repaints.
@@ -1677,51 +1777,19 @@ impl eframe::App for OscRelayApp {
             }
         }
 
-        let hmd_status = self.watcher.status();
-        self.frame_hmd_status = hmd_status.clone();
-
         if self.handoff_trigger_seed_pending
             && self.watcher.wait_for_initial_poll(Duration::from_millis(0))
         {
-            self.last_hmd_connected = hmd_status.hmd_connected;
-            self.last_steamvr_running = hmd_status.steamvr_running;
-            self.last_vrchat_running = hmd_status.vrchat_running;
+            self.last_hmd_connected = status.hmd_connected;
+            self.last_steamvr_running = status.steamvr_running;
+            self.last_vrchat_running = status.vrchat_running;
             self.handoff_trigger_seed_pending = false;
         }
 
         if self.handoff_trigger_seed_pending {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else {
-            self.handle_trigger_transition(
-                TriggerSource::Hmd,
-                self.last_hmd_connected,
-                hmd_status.hmd_connected,
-                i18n::t("ctx.hmd_connect"),
-                i18n::t("ctx.hmd_disconnect"),
-                );
-            self.last_hmd_connected = hmd_status.hmd_connected;
-
-            self.handle_trigger_transition(
-                TriggerSource::SteamVr,
-                self.last_steamvr_running,
-                hmd_status.steamvr_running,
-                i18n::t("ctx.steamvr_start"),
-                i18n::t("ctx.steamvr_stop"),
-                );
-            self.last_steamvr_running = hmd_status.steamvr_running;
-
-            self.handle_trigger_transition(
-                TriggerSource::VrChat,
-                self.last_vrchat_running,
-                hmd_status.vrchat_running,
-                i18n::t("ctx.vrchat_start"),
-                i18n::t("ctx.vrchat_exit"),
-                );
-            self.last_vrchat_running = hmd_status.vrchat_running;
-
-            self.evaluate_condition_rules(hmd_status);
-
-            self.fire_due_triggers(ctx);
+            self.run_automation_frame(&status, ctx);
         }
 
         // One hint per relay run when nothing arrives for a while:
@@ -1774,8 +1842,11 @@ impl eframe::App for OscRelayApp {
                 .or_else(|| i.pointer.hover_pos())
                 .or_else(|| i.pointer.latest_pos())
         });
+        // One clone of the frame snapshot, shared by both panels
+        // (they take it by reference); the panels are &mut self
+        // methods, so it cannot borrow frame_hmd_status directly.
         let hmd_status = self.frame_hmd_status.clone();
-        self.show_top_panel(ui, hmd_status.clone());
+        self.show_top_panel(ui, &hmd_status);
 
         self.show_log_panel(ui);
 
@@ -1827,7 +1898,7 @@ impl eframe::App for OscRelayApp {
                 .show(ui, |ui| {
                     self.show_vrchat_panel(
                         ui,
-                        hmd_status,
+                        &hmd_status,
                         &mut config_dirty,
                         &mut profile_actions,
                         &mut launch_manual,

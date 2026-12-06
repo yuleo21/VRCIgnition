@@ -11,7 +11,7 @@ impl OscRelayApp {
     pub(super) fn show_vrchat_panel(
         &mut self,
         ui: &mut egui::Ui,
-        hmd_status: HmdStatus,
+        hmd_status: &HmdStatus,
         config_dirty: &mut bool,
         profile_actions: &mut Vec<PendingProfileAction>,
         launch_manual: &mut bool,
