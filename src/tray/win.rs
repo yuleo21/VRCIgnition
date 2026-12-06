@@ -1813,60 +1813,49 @@ fn remove_tray_icon(hwnd: windows_sys::Win32::Foundation::HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &mut data) };
 }
 
-/// A small generated icon: a green square with six white dots, echoing
-/// the grip handle in the app list. Built at runtime so the exe needs
-/// no icon resource; a real icon can replace this later.
+/// The application icon (assets/icon.ico, embedded in the binary),
+/// built at the size the shell uses for small icons, so the tray
+/// shows the drawing made for that size. A failure at any step
+/// returns a null handle, which the caller treats as a failed
+/// registration, as before.
 #[cfg(windows)]
 fn create_app_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
-
-    const SIZE: i32 = 32;
-    // BGRA pixels. Transparent outside the rounded square.
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    // 1-bpp mask rows, padded to a 16-bit boundary (32 px = 4 bytes).
-    let mut mask = vec![0u8; (SIZE * 4) as usize];
-    let set_transparent = |mask: &mut Vec<u8>, x: i32, y: i32| {
-        let idx = (y * 4 + x / 8) as usize;
-        mask[idx] |= 0x80 >> (x % 8);
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, GetSystemMetrics, ICONINFO, SM_CXSMICON,
     };
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let in_square = (2..SIZE - 2).contains(&x) && (2..SIZE - 2).contains(&y);
-            let corner_cut = (x < 5 && y < 5 && (5 - x) + (5 - y) > 6)
-                || (x > SIZE - 6 && y < 5 && (x - (SIZE - 6)) + (5 - y) > 6)
-                || (x < 5 && y > SIZE - 6 && (5 - x) + (y - (SIZE - 6)) > 6)
-                || (x > SIZE - 6 && y > SIZE - 6 && (x - (SIZE - 6)) + (y - (SIZE - 6)) > 6);
-            let i = ((y * SIZE + x) * 4) as usize;
-            if !in_square || corner_cut {
-                set_transparent(&mut mask, x, y);
-                continue;
-            }
-            // Green background (BGRA).
-            pixels[i] = 120;
-            pixels[i + 1] = 200;
-            pixels[i + 2] = 80;
-            pixels[i + 3] = 255;
-            // Six white dots in two columns and three rows.
-            for cx in [11_i32, 20] {
-                for cy in [9_i32, 15, 21] {
-                    let dx = x - cx;
-                    let dy = y - cy;
-                    if dx * dx + dy * dy <= 4 {
-                        pixels[i] = 255;
-                        pixels[i + 1] = 255;
-                        pixels[i + 2] = 255;
-                    }
-                }
+
+    let target = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+    let Some((rgba, width, height)) = crate::icon::tray_icon_pixels(target) else {
+        return std::ptr::null_mut();
+    };
+    debug_assert_eq!(width, height);
+    let size = width as i32;
+
+    // CreateIconIndirect takes BGRA pixels and a 1-bpp AND mask
+    // (a set bit is transparent). The alpha channel carries the
+    // shape; the mask marks the fully transparent pixels.
+    let mut bgra = rgba;
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    // Mask rows are padded to a 16-bit boundary.
+    let row_bytes = width.div_ceil(16) * 2;
+    let mut mask = vec![0u8; (row_bytes * height) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            if bgra[((y * width + x) * 4 + 3) as usize] == 0 {
+                let idx = (y * row_bytes + x / 8) as usize;
+                mask[idx] |= 0x80 >> (x % 8);
             }
         }
     }
 
-    let color = unsafe { CreateBitmap(SIZE, SIZE, 1, 32, pixels.as_ptr().cast()) };
+    let color = unsafe { CreateBitmap(size, size, 1, 32, bgra.as_ptr().cast()) };
     if color.is_null() {
         return std::ptr::null_mut();
     }
-    let mask_bitmap = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, mask.as_ptr().cast()) };
+    let mask_bitmap = unsafe { CreateBitmap(size, size, 1, 1, mask.as_ptr().cast()) };
     if mask_bitmap.is_null() {
         unsafe { DeleteObject(color) };
         return std::ptr::null_mut();

@@ -98,6 +98,18 @@ SetCompressor /SOLID lzma
 
 !define MUI_ABORTWARNING
 
+; The installer and uninstaller carry the app icon: the same
+; assets/icon.ico the exe embeds as its resource. The ifndef
+; pattern matches the defines above and lets a build pass an
+; absolute path instead (makensis builds whose icon loader does
+; not resolve relative paths need one).
+!ifndef MUI_ICON
+  !define MUI_ICON "${__FILEDIR__}/../assets/icon.ico"
+!endif
+!ifndef MUI_UNICON
+  !define MUI_UNICON "${__FILEDIR__}/../assets/icon.ico"
+!endif
+
 ; The language selection dialog remembers its choice per-user
 ; under the uninstall key, so later setups and updates reuse it.
 !define MUI_LANGDLL_REGISTRY_ROOT "HKCU"

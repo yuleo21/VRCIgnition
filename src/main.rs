@@ -165,9 +165,16 @@ fn run_gui(handoff: Option<RuntimeHandoff>) -> eframe::Result<()> {
     // already be the foreground, so this cannot wait until then.
     #[cfg(windows)]
     vrc_ignition::tray::capture_startup_foreground();
+    let viewport = egui::ViewportBuilder::default().with_title(PRODUCT_NAME);
+    // The app icon (assets/icon.ico, embedded in the binary); a
+    // decode failure leaves the platform default instead of
+    // blocking the launch.
+    let viewport = match vrc_ignition::icon::window_icon() {
+        Some(icon) => viewport.with_icon(icon),
+        None => viewport,
+    };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(PRODUCT_NAME)
+        viewport: viewport
             .with_inner_size([960.0, 640.0])
             // The app rows anchor their fixed controls to the
             // right edge and give the name field the width that

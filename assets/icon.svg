@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Keyway Hex: solid hexagon (circumradius 25) with one vertical slot
+       (7 wide, 23 tall, semicircular ends) cut out via even-odd. -->
+  <path fill="#000000" fill-rule="evenodd"
+        d="M 57 32 L 44.5 53.65 L 19.5 53.65 L 7 32 L 19.5 10.35 L 44.5 10.35 Z
+           M 28.5 24 A 3.5 3.5 0 0 1 35.5 24 L 35.5 40 A 3.5 3.5 0 0 1 28.5 40 Z"/>
+</svg>
