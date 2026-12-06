@@ -615,6 +615,8 @@ Section "Uninstall"
     Delete "$INSTDIR\config.json.bak"
     Delete "$INSTDIR\config.json.tmp"
   ${EndIf}
+  Delete "$INSTDIR\headless.log"
+  Delete "$INSTDIR\headless.log.old"
   Delete "$INSTDIR\Uninstall.exe"
   ; Without /r: the folder is removed only when nothing (kept
   ; settings included) remains in it.
