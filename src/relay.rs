@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -701,18 +701,15 @@ pub(crate) fn is_local_host(host: &str, local_ip: std::net::Ipv4Addr) -> bool {
     }
 }
 
-/// True (at most once per 5 seconds per destination) when an error for
-/// this destination may be logged again.
-fn err_log_due(
-    last_err_log: &mut HashMap<(String, String, u16), Instant>,
-    target: &RelayTarget,
-) -> bool {
-    let key = (target.name.clone(), target.host.clone(), target.port);
-    let now = Instant::now();
-    match last_err_log.get(&key) {
-        Some(&last) if now.duration_since(last) < Duration::from_secs(5) => false,
+/// True (at most once per `interval` per destination) when an error
+/// for this destination may be logged again. `last` holds the time of
+/// the last logged error for one destination, in a list parallel to
+/// the cached targets.
+fn err_log_due(last: &mut Option<Instant>, now: Instant, interval: Duration) -> bool {
+    match *last {
+        Some(last_time) if now.duration_since(last_time) < interval => false,
         _ => {
-            last_err_log.insert(key, now);
+            *last = Some(now);
             true
         }
     }
@@ -761,8 +758,9 @@ async fn relay_loop(
     let mut cached_targets = targets_rx.borrow_and_update().clone();
     let mut decisions = send_decisions(&cached_targets, blocked);
     let mut last_repaint = Instant::now() - Duration::from_secs(1);
-    // Send/resolve error log throttle, per destination.
-    let mut last_err_log: HashMap<(String, String, u16), Instant> = HashMap::new();
+    // Send/resolve error log throttle, per destination, by index
+    // into the cached targets.
+    let mut last_err_log: Vec<Option<Instant>> = vec![None; cached_targets.len()];
     let mut warned_blocked: HashSet<String> = HashSet::new();
     let mut receiving_marked = false;
 
@@ -784,11 +782,12 @@ async fn relay_loop(
                         if targets_rx.has_changed().unwrap_or(false) {
                             cached_targets = targets_rx.borrow_and_update().clone();
                             decisions = send_decisions(&cached_targets, blocked);
+                            last_err_log = vec![None; cached_targets.len()];
                         }
 
                         let packet = &buf[..len];
-                        for (target, &(basic, blocked_skip)) in
-                            cached_targets.iter().zip(decisions.iter())
+                        for (index, (target, &(basic, blocked_skip))) in
+                            cached_targets.iter().zip(decisions.iter()).enumerate()
                         {
                             if !basic {
                                 continue;
@@ -841,7 +840,11 @@ async fn relay_loop(
                                     // which only happens when the controller
                                     // rebuilds targets (config change or
                                     // relay start).
-                                    if err_log_due(&mut last_err_log, target) {
+                                    if err_log_due(
+                                        &mut last_err_log[index],
+                                        Instant::now(),
+                                        Duration::from_secs(5),
+                                    ) {
                                         logger.push(i18n::tf(
                                             "log.relay.send_failed",
                                             &[
@@ -993,6 +996,33 @@ mod tests {
         assert_eq!(&msg[..14], b"/avatar/change");
         assert_eq!(&msg[14..16], b"\0\0");
         assert_eq!(&msg[16..], b",\0\0\0");
+    }
+
+    #[test]
+    fn err_log_due_throttles_per_destination() {
+        let interval = Duration::from_secs(5);
+        let start = Instant::now();
+        let mut last = None;
+        assert!(err_log_due(&mut last, start, interval));
+        assert!(!err_log_due(
+            &mut last,
+            start + Duration::from_secs(4),
+            interval
+        ));
+        // A suppressed attempt does not move the window.
+        assert!(err_log_due(
+            &mut last,
+            start + Duration::from_secs(5),
+            interval
+        ));
+        assert!(!err_log_due(
+            &mut last,
+            start + Duration::from_secs(9),
+            interval
+        ));
+        // A destination that has not logged yet is due at once.
+        let mut other = None;
+        assert!(err_log_due(&mut other, start, interval));
     }
 
     #[test]
