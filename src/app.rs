@@ -1596,6 +1596,7 @@ impl eframe::App for OscRelayApp {
             .swap(false, Ordering::SeqCst)
         {
             self.window_hidden.store(false, Ordering::SeqCst);
+            self.logger.set_repaint_enabled(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             // The tray thread already unhid the window and tried
             // to foreground it synchronously, at the moment of the
@@ -1636,6 +1637,7 @@ impl eframe::App for OscRelayApp {
             self.logger.push(i18n::t("log.app.tray_lost"));
             if self.window_hidden.load(Ordering::SeqCst) {
                 self.window_hidden.store(false, Ordering::SeqCst);
+                self.logger.set_repaint_enabled(true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -1712,6 +1714,7 @@ impl eframe::App for OscRelayApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     self.window_hidden.store(true, Ordering::SeqCst);
+                    self.logger.set_repaint_enabled(false);
                     if !self.tray_hide_notice_logged {
                         self.tray_hide_notice_logged = true;
                         self.logger.push(i18n::t("log.app.tray_hidden"));

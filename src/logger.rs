@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,10 +14,21 @@ const MAX_LOG_LINES: usize = 500;
 /// The size a log file may reach before it rotates to a ".old" file.
 pub(crate) const LOG_FILE_CAP_BYTES: u64 = 1 << 20;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Logger {
     inner: Arc<Mutex<LoggerInner>>,
     file: Arc<Mutex<Option<LogFile>>>,
+    repaint_enabled: Arc<AtomicBool>,
+}
+
+impl Default for Logger {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(LoggerInner::default())),
+            file: Arc::new(Mutex::new(None)),
+            repaint_enabled: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 struct LogFile {
@@ -89,6 +101,14 @@ impl Logger {
         }
     }
 
+    /// While disabled, push() still buffers and writes lines but does
+    /// not request a repaint for each one. The app disables this while
+    /// the window is hidden in the tray, so log lines do not keep
+    /// waking the hidden window.
+    pub fn set_repaint_enabled(&self, enabled: bool) {
+        self.repaint_enabled.store(enabled, Ordering::SeqCst);
+    }
+
     /// Stops retaining log lines in memory and releases any already buffered lines.
     /// File logging remains enabled when configured.
     pub fn disable_in_memory_buffering(&self) {
@@ -127,7 +147,7 @@ impl Logger {
                 if guard.lines.len() >= MAX_LOG_LINES {
                     guard.lines.pop_front();
                 }
-                guard.lines.push_back(line.clone());
+                guard.lines.push_back(line);
             }
             guard.ctx.clone()
         };
@@ -150,7 +170,9 @@ impl Logger {
             let _ = writeln!(io::stderr().lock(), "headless log write failed: {err}");
         }
         if let Some(ctx) = ctx {
-            ctx.request_repaint();
+            if self.repaint_enabled.load(Ordering::SeqCst) {
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -369,6 +391,19 @@ mod tests {
         assert!(!contents.contains("first line"));
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(old_path);
+    }
+
+    #[test]
+    fn repaint_flag_defaults_to_enabled_and_is_shared_by_clones() {
+        let logger = Logger::new();
+        assert!(logger.repaint_enabled.load(Ordering::SeqCst));
+
+        let clone = logger.clone();
+        clone.set_repaint_enabled(false);
+        assert!(!logger.repaint_enabled.load(Ordering::SeqCst));
+
+        logger.set_repaint_enabled(true);
+        assert!(clone.repaint_enabled.load(Ordering::SeqCst));
     }
 
     #[test]
