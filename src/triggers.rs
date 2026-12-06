@@ -236,17 +236,30 @@ impl TriggerScheduler {
         I::IntoIter: Clone,
     {
         let rules = rules.into_iter();
-        let fingerprint: Vec<(u64, crate::config::ConditionRule)> =
-            rules.clone().map(|(id, rule)| (id, rule.clone())).collect();
-        if self
+        // Compare the incoming rules against the stored fingerprint
+        // element by element first; the fingerprint (with a clone of
+        // every rule) is only built when something actually differs.
+        let unchanged = self
             .last_condition_eval
             .as_ref()
             .is_some_and(|(last_states, last_rules)| {
-                *last_states == states && *last_rules == fingerprint
-            })
-        {
+                if *last_states != states {
+                    return false;
+                }
+                let mut incoming = rules.clone();
+                for (last_id, last_rule) in last_rules {
+                    match incoming.next() {
+                        Some((id, rule)) if id == *last_id && rule == last_rule => {}
+                        _ => return false,
+                    }
+                }
+                incoming.next().is_none()
+            });
+        if unchanged {
             return ConditionOutcome::default();
         }
+        let fingerprint: Vec<(u64, crate::config::ConditionRule)> =
+            rules.clone().map(|(id, rule)| (id, rule.clone())).collect();
         self.rule_states.retain(|state| {
             rules.clone().any(|(entry_id, rule)| {
                 entry_id == state.entry_id && rule.id.as_str() == state.rule_id.as_str()
@@ -683,6 +696,43 @@ mod tests {
         let outcome =
             scheduler.evaluate_conditions(rules, states(true, true, true), "Conditions", at(10));
         assert!(outcome.due.is_empty());
+    }
+
+    #[test]
+    fn unchanged_reevaluation_keeps_the_waiting_rule_action() {
+        // Re-evaluating with the same rules and the same states
+        // (what the app does on every frame while nothing changes)
+        // must not reset the edge state: a waiting action keeps its
+        // original deadline and comes due exactly once.
+        let mut scheduler = TriggerScheduler::new();
+        let r = rule(
+            "rule-1",
+            Requirement::MustBeActive,
+            Requirement::Any,
+            Requirement::Any,
+            TriggerAction::Start,
+            30,
+        );
+        let rules = [(1_u64, &r)];
+        scheduler.evaluate_conditions(rules, states(false, false, false), "Conditions", at(0));
+        let outcome =
+            scheduler.evaluate_conditions(rules, states(true, false, false), "Conditions", at(10));
+        assert_eq!(outcome.scheduled.len(), 1);
+        assert_eq!(outcome.scheduled[0].deadline, at(40));
+        for now in [15, 20, 25] {
+            let outcome = scheduler.evaluate_conditions(
+                rules,
+                states(true, false, false),
+                "Conditions",
+                at(now),
+            );
+            assert!(outcome.due.is_empty());
+            assert!(outcome.scheduled.is_empty());
+        }
+        assert_eq!(scheduler.next_delay(at(25)), Some(at(15)));
+        let due = scheduler.take_due_rules(at(40));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].rule_id, "rule-1");
     }
 
     #[test]
