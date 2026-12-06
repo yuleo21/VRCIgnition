@@ -26,6 +26,13 @@ pub const EXIT_EVENT_NAME: &str = "Local\\VRCIgnitionExitRequest";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const OPEN_GUI_EVENT_NAME: &str = "Local\\VRCIgnitionOpenGuiRequest";
 
+/// The single-instance mutex name. Setup opens the mutex by this
+/// name to tell whether the app is running (see ENSURE_NOT_RUNNING
+/// in installer/VRCIgnition.nsi), so the name is a contract with
+/// the installer script, like the exit event's name above.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\VRCIgnitionSingleInstance";
+
 /// Opens the process-wide Setup exit event early and keeps its handle
 /// alive. Manual reset keeps a request latched until every handoff child
 /// has opened the same event, even if the current watcher already woke.
@@ -88,7 +95,7 @@ pub fn check_single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
-    let name = crate::platform::wide("Local\\VRCIgnitionSingleInstance");
+    let name = crate::platform::wide(SINGLE_INSTANCE_MUTEX_NAME);
 
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
@@ -113,14 +120,8 @@ pub fn notify_already_running() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
         };
-        let message: Vec<u16> = crate::i18n::t("instance.already_running")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let title: Vec<u16> = crate::PRODUCT_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let message: Vec<u16> = crate::platform::wide(&crate::i18n::t("instance.already_running"));
+        let title: Vec<u16> = crate::platform::wide(crate::PRODUCT_NAME);
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
@@ -302,16 +303,13 @@ fn exit_request_loop(
     use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 
-    loop {
-        let result = unsafe { WaitForSingleObject(handle as HANDLE, INFINITE) };
-        if result != WAIT_OBJECT_0 {
-            return;
-        }
-        crate::tray::request_exit_installer(&channel, &ctx, &logger);
-        // The event is manual-reset and remains signaled; this watcher
-        // only needs to dispatch the app's normal exit sequence once.
+    let result = unsafe { WaitForSingleObject(handle as HANDLE, INFINITE) };
+    if result != WAIT_OBJECT_0 {
         return;
     }
+    crate::tray::request_exit_installer(&channel, &ctx, &logger);
+    // The event is manual-reset and remains signaled; this watcher
+    // only needs to dispatch the app's normal exit sequence once.
 }
 
 /// Creates the same named event for a headless runtime. Unlike the GUI
@@ -358,6 +356,14 @@ mod tests {
     #[test]
     fn exit_event_name_matches_the_installer_contract() {
         assert_eq!(EXIT_EVENT_NAME, "Local\\VRCIgnitionExitRequest");
+    }
+
+    #[test]
+    fn single_instance_mutex_name_matches_the_installer_contract() {
+        assert_eq!(
+            SINGLE_INSTANCE_MUTEX_NAME,
+            "Local\\VRCIgnitionSingleInstance"
+        );
     }
 
     #[test]
