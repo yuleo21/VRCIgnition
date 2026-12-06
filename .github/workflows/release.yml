@@ -1,0 +1,135 @@
+# Builds the app and the installer on a Windows runner and publishes
+# them as a GitHub Release. Triggered by pushing a version tag (v*):
+# the tag is the release's version (see SPEC section 9).
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Derive the version from the tag
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".Substring(1)
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Release version: $version"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Set the Cargo package version from the tag
+        shell: pwsh
+        run: |
+          $lines = Get-Content Cargo.toml
+          $inPackage = $false
+          $done = $false
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^\s*\[(.+)\]\s*$') {
+              $inPackage = ($Matches[1].Trim() -eq 'package')
+              continue
+            }
+            if ($inPackage -and -not $done -and $lines[$i] -match '^\s*version\s*=') {
+              $lines[$i] = 'version = "' + $env:VERSION + '"'
+              $done = $true
+            }
+          }
+          if (-not $done) {
+            throw "No version line found in the [package] section of Cargo.toml"
+          }
+          Set-Content -Path Cargo.toml -Value $lines -Encoding utf8
+          $written = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($written -ne $env:VERSION) {
+            throw "Cargo.toml version is '$written' after the rewrite, expected '$env:VERSION'"
+          }
+          Write-Host "Cargo package version set to $written"
+
+      - name: Build the app
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "choco install nsis failed with exit code $LASTEXITCODE"
+          }
+          "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\Program Files\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $setup = "VRCIgnition-Setup-$env:VERSION.exe"
+          makensis "-DPRODUCT_VERSION=$env:VERSION" "-DINPUT_EXE=$PWD\target\release\VRCIgnition.exe" "-DOUTFILE=$PWD\$setup" "installer\VRCIgnition.nsi"
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+          "SETUP_FILE=$setup" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Generate the release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $previous = git tag --list 'v*' --sort=-v:refname |
+            Where-Object { $_ -ne $tag } | Select-Object -First 1
+          if ($previous) {
+            $subjects = git log "$previous..HEAD" --pretty=format:%s --no-merges
+          } else {
+            $subjects = git log HEAD --pretty=format:%s --no-merges
+          }
+          $groups = [ordered]@{ Features = @(); Fixes = @(); 'Other changes' = @() }
+          foreach ($subject in $subjects) {
+            if (-not $subject) { continue }
+            if ($subject -match '^chore: release v') { continue }
+            if ($subject -match '^feat(\(.+\))?!?:') { $groups.Features += $subject }
+            elseif ($subject -match '^fix(\(.+\))?!?:') { $groups.Fixes += $subject }
+            else { $groups.'Other changes' += $subject }
+          }
+          $notes = @('## Changes', '')
+          foreach ($name in $groups.Keys) {
+            if ($groups[$name].Count -eq 0) { continue }
+            $notes += "### $name"
+            $notes += $groups[$name] | ForEach-Object { "- $_" }
+            $notes += ''
+          }
+          if ($notes.Count -le 2) { $notes += 'No changes recorded.' }
+          $notes | Out-File -FilePath release-notes.md -Encoding utf8
+          Write-Host "Release notes generated from the commits since $previous"
+
+      - name: Publish the Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $env:SETUP_FILE --clobber
+            if ($LASTEXITCODE -eq 0) {
+              gh release edit $tag --notes-file release-notes.md
+            }
+          } else {
+            $create = @("release", "create", $tag, "--title", $tag, "--notes-file", "release-notes.md")
+            if ($env:VERSION.Contains('-')) {
+              $create += "--prerelease"
+            }
+            $create += $env:SETUP_FILE
+            gh @create
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Publishing the release failed with exit code $LASTEXITCODE"
+          }
