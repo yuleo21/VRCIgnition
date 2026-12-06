@@ -252,6 +252,7 @@
   "top.tx": "TX: {count}",
   "tray.exit": "Exit",
   "tray.show": "Show",
+  "update.auto_check": "Check for updates automatically",
   "update.available": "Version {version} is available",
   "update.balloon_text": "Version {version} is ready to install",
   "update.balloon_title": "VRC Ignition update available",

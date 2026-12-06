@@ -445,6 +445,7 @@ pub const KEYS: &[&str] = &[
     "top.tx",
     "tray.exit",
     "tray.show",
+    "update.auto_check",
     "update.available",
     "update.balloon_text",
     "update.balloon_title",

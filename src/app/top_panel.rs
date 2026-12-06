@@ -344,6 +344,15 @@ impl OscRelayApp {
                 if let Some(status) = &self.update_status {
                     ui.label(egui::RichText::new(status.clone()).weak().small());
                 }
+                if ui
+                    .checkbox(
+                        &mut self.config.auto_update_check,
+                        i18n::t("update.auto_check"),
+                    )
+                    .changed()
+                {
+                    self.mark_config_dirty();
+                }
                 ui.separator();
                 // The permanent escape hatch: an app that can hide
                 // into the tray must always be quittable from its

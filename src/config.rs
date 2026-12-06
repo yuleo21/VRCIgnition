@@ -474,6 +474,11 @@ pub struct AppConfig {
     // "ja" (empty = not set yet; resolution reads the install
     // record and the system language, in i18n::resolve_language).
     // Config files without these fields load as 0 / empty / empty.
+    // On by default. Config files without this field load as true;
+    // an explicitly saved false stays false and turns off only the
+    // automatic check. The manual check still runs.
+    #[serde(default = "default_true")]
+    pub auto_update_check: bool,
     #[serde(default)]
     pub last_update_check_unix: u64,
     #[serde(default)]
@@ -617,6 +622,7 @@ impl Default for AppConfig {
             minimize_to_tray: cfg!(windows),
             tray_close_default_migrated: true,
             advertised_address_override: String::new(),
+            auto_update_check: true,
             last_update_check_unix: 0,
             dismissed_update_version: String::new(),
             ui_language: String::new(),
@@ -1539,6 +1545,21 @@ mod tests {
         let saved = serde_json::to_string(&config).expect("serialize");
         let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
         assert_eq!(reloaded, config);
+    }
+
+    #[test]
+    fn old_config_without_auto_update_check_loads_as_on() {
+        let raw = r#"{"listen_port": 9001, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert!(config.auto_update_check);
+        assert!(AppConfig::default().auto_update_check);
+    }
+
+    #[test]
+    fn explicit_auto_update_check_off_is_preserved() {
+        let raw = r#"{"auto_update_check": false, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert!(!config.auto_update_check);
     }
 
     #[test]

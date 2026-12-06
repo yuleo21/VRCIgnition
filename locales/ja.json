@@ -252,6 +252,7 @@
   "top.tx": "TX: {count}",
   "tray.exit": "終了",
   "tray.show": "表示",
+  "update.auto_check": "更新を自動で確認",
   "update.available": "バージョン {version} が利用できます",
   "update.balloon_text": "バージョン {version} をインストールできます",
   "update.balloon_title": "VRC Ignition の更新があります",

@@ -59,12 +59,14 @@ fn now_unix() -> u64 {
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 impl OscRelayApp {
-    /// True when the automatic update check is due: never
-    /// checked, or the last successful check is over 24 hours old.
+    /// True when the automatic update check is due: the check
+    /// is enabled, and it has never run or the last successful
+    /// check is over 24 hours old.
     pub(super) fn update_check_due(&self) -> bool {
-        self.config.last_update_check_unix == 0
-            || now_unix().saturating_sub(self.config.last_update_check_unix)
-                >= UPDATE_CHECK_INTERVAL_SECS
+        self.config.auto_update_check
+            && (self.config.last_update_check_unix == 0
+                || now_unix().saturating_sub(self.config.last_update_check_unix)
+                    >= UPDATE_CHECK_INTERVAL_SECS)
     }
 
     /// Starts a version check on a worker thread. `manual` checks

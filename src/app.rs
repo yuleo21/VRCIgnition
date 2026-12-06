@@ -2585,6 +2585,7 @@ mod tests {
             minimize_to_tray: false,
             tray_close_default_migrated: true,
             advertised_address_override: "192.168.1.50".to_string(),
+            auto_update_check: false,
             last_update_check_unix: 1_700_000_000,
             dismissed_update_version: "1.2.3".to_string(),
             ui_language: "ja".to_string(),
