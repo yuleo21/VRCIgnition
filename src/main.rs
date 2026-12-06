@@ -2,8 +2,8 @@
 
 use eframe::egui;
 use vrc_ignition::handoff::RuntimeHandoff;
-use vrc_ignition::{app, headless, instance, platform};
 use vrc_ignition::PRODUCT_NAME;
+use vrc_ignition::{app, headless, instance, platform};
 
 // Opt-in allocator swap for the Private WS A/B (SPEC revision 47).
 // Only `--features memory-mimalloc` builds use it; default builds

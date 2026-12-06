@@ -35,9 +35,6 @@ impl Default for DestinationUiActions {
     }
 }
 
-/// Renders one destination row. Changes and button presses are reported
-/// through the returned actions so the caller can act after the UI pass.
-#[allow(clippy::too_many_arguments)]
 /// Width given to the flexible text field of an app row. The row's
 /// fixed controls are placed before the field — the head in the
 /// normal direction, the tail anchored to the right edge by a
@@ -51,6 +48,9 @@ fn flexible_field_width(available: f32, min: f32) -> f32 {
     available.max(min)
 }
 
+/// Renders one destination row. Changes and button presses are reported
+/// through the returned actions so the caller can act after the UI pass.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show_destination(
     ui: &mut egui::Ui,
     entry: &mut DestinationEntry,
@@ -333,12 +333,16 @@ pub(super) fn show_destination(
                         trigger_combo_cell(
                             ui,
                             (entry.id, "hmd_connect"),
-                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::Hmd, true),
+                            entry
+                                .automation_draft
+                                .event_mut(crate::triggers::TriggerSource::Hmd, true),
                         );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "hmd_disconnect"),
-                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::Hmd, false),
+                            entry
+                                .automation_draft
+                                .event_mut(crate::triggers::TriggerSource::Hmd, false),
                         );
                         ui.end_row();
 
@@ -346,12 +350,16 @@ pub(super) fn show_destination(
                         trigger_combo_cell(
                             ui,
                             (entry.id, "steamvr_start"),
-                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::SteamVr, true),
+                            entry
+                                .automation_draft
+                                .event_mut(crate::triggers::TriggerSource::SteamVr, true),
                         );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "steamvr_stop"),
-                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::SteamVr, false),
+                            entry
+                                .automation_draft
+                                .event_mut(crate::triggers::TriggerSource::SteamVr, false),
                         );
                         ui.end_row();
 
@@ -359,12 +367,16 @@ pub(super) fn show_destination(
                         trigger_combo_cell(
                             ui,
                             (entry.id, "vrchat_start"),
-                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::VrChat, true),
+                            entry
+                                .automation_draft
+                                .event_mut(crate::triggers::TriggerSource::VrChat, true),
                         );
                         trigger_combo_cell(
                             ui,
                             (entry.id, "vrchat_stop"),
-                            entry.automation_draft.event_mut(crate::triggers::TriggerSource::VrChat, false),
+                            entry
+                                .automation_draft
+                                .event_mut(crate::triggers::TriggerSource::VrChat, false),
                         );
                         ui.end_row();
                     });
@@ -568,7 +580,11 @@ fn trigger_combo_cell(
         if setting.action != TriggerAction::None {
             ui.label(i18n::t("row.delay"));
             let resp = ui
-                .add(egui::DragValue::new(&mut setting.delay_secs).range(0..=3600).speed(1.0))
+                .add(
+                    egui::DragValue::new(&mut setting.delay_secs)
+                        .range(0..=3600)
+                        .speed(1.0),
+                )
                 .on_hover_text(i18n::t("row.delay_hover"));
             if resp.changed() {
                 changed = true;
@@ -646,7 +662,11 @@ pub(super) fn automation_summary(cfg: &DestinationConfig) -> String {
 /// Drop handling for one folder section while a grip drag is in progress.
 /// Highlights the section when the pointer is over it and returns the
 /// dragged destination id on the frame the pointer is released over it.
-pub(super) fn section_drop(ui: &egui::Ui, rect: egui::Rect, pointer_pos: Option<egui::Pos2>) -> Option<u64> {
+pub(super) fn section_drop(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    pointer_pos: Option<egui::Pos2>,
+) -> Option<u64> {
     let payload = egui::DragAndDrop::payload::<u64>(ui.ctx())?;
     let pos = pointer_pos?;
     if !rect.contains(pos) {
@@ -669,64 +689,64 @@ pub(super) fn section_drop(ui: &egui::Ui, rect: egui::Rect, pointer_pos: Option<
 mod tests {
     use super::*;
 
-        #[test]
-        fn flexible_field_tiles_the_row_and_grows_with_it() {
-            // The layout contract the app rows rely on: the fixed parts
-            // (head + tail + the gaps between every part) take F points,
-            // measured by egui's placer at run time, and the field placed
-            // last sees the rest. For any fixed total F the parts must
-            // tile the row exactly — no overlap, no slack — and the field
-            // must grow one-for-one with the row. Below the minimum the
-            // field clamps instead of shrinking further. The F values
-            // span both rows with OSC on and off; the exact totals do not
-            // matter, the contract must hold for all of them.
-            for (fixed, min) in [(850.0_f32, 120.0_f32), (640.0, 120.0), (570.0, 140.0)] {
-                for row in [880.0_f32, 960.0, 1200.0, 1600.0] {
-                    let field = flexible_field_width(row - fixed, min);
-                    if row - fixed >= min {
-                        assert_eq!(fixed + field, row, "the parts must tile the row");
-                        assert_eq!(
-                            flexible_field_width(row + 200.0 - fixed, min) - field,
-                            200.0,
-                            "the field must grow one-for-one with the row"
-                        );
-                    } else {
-                        assert_eq!(field, min, "the field must clamp at its minimum");
-                    }
+    #[test]
+    fn flexible_field_tiles_the_row_and_grows_with_it() {
+        // The layout contract the app rows rely on: the fixed parts
+        // (head + tail + the gaps between every part) take F points,
+        // measured by egui's placer at run time, and the field placed
+        // last sees the rest. For any fixed total F the parts must
+        // tile the row exactly — no overlap, no slack — and the field
+        // must grow one-for-one with the row. Below the minimum the
+        // field clamps instead of shrinking further. The F values
+        // span both rows with OSC on and off; the exact totals do not
+        // matter, the contract must hold for all of them.
+        for (fixed, min) in [(850.0_f32, 120.0_f32), (640.0, 120.0), (570.0, 140.0)] {
+            for row in [880.0_f32, 960.0, 1200.0, 1600.0] {
+                let field = flexible_field_width(row - fixed, min);
+                if row - fixed >= min {
+                    assert_eq!(fixed + field, row, "the parts must tile the row");
+                    assert_eq!(
+                        flexible_field_width(row + 200.0 - fixed, min) - field,
+                        200.0,
+                        "the field must grow one-for-one with the row"
+                    );
+                } else {
+                    assert_eq!(field, min, "the field must clamp at its minimum");
                 }
             }
-            // The clamp also covers a row narrower than the fixed parts.
-            assert_eq!(flexible_field_width(-10.0, 120.0), 120.0);
         }
+        // The clamp also covers a row narrower than the fixed parts.
+        assert_eq!(flexible_field_width(-10.0, 120.0), 120.0);
+    }
 
-        #[test]
-        fn automation_summary_lists_only_set_actions() {
-            // The expected text is in the default locale (English):
-            // the tests never init a language, so i18n resolves to
-            // the fallback. The composition — which entries appear,
-            // in which order, joined how — is what is tested here;
-            // the wording itself is covered by the i18n tests.
-            let mut cfg = DestinationConfig::default();
-            assert_eq!(automation_summary(&cfg), "");
-            cfg.on_hmd_connect = TriggerAction::Start;
-            cfg.on_steamvr_stop = TriggerAction::Start;
-            assert_eq!(
-                automation_summary(&cfg),
-                "Connect HMD Start, Stop SteamVR Start"
-            );
-            // Start on launch is not automation (it moved out of the
-            // subsection in revision 41) and stays out of the summary.
-            cfg.start_on_launch = true;
-            assert_eq!(
-                automation_summary(&cfg),
-                "Connect HMD Start, Stop SteamVR Start"
-            );
-            cfg.on_vrchat_start = TriggerAction::Start;
-            cfg.on_vrchat_stop = TriggerAction::Stop;
-            assert_eq!(
-                automation_summary(&cfg),
-                "Connect HMD Start, Stop SteamVR Start, \
+    #[test]
+    fn automation_summary_lists_only_set_actions() {
+        // The expected text is in the default locale (English):
+        // the tests never init a language, so i18n resolves to
+        // the fallback. The composition — which entries appear,
+        // in which order, joined how — is what is tested here;
+        // the wording itself is covered by the i18n tests.
+        let mut cfg = DestinationConfig::default();
+        assert_eq!(automation_summary(&cfg), "");
+        cfg.on_hmd_connect = TriggerAction::Start;
+        cfg.on_steamvr_stop = TriggerAction::Start;
+        assert_eq!(
+            automation_summary(&cfg),
+            "Connect HMD Start, Stop SteamVR Start"
+        );
+        // Start on launch is not automation (it moved out of the
+        // subsection in revision 41) and stays out of the summary.
+        cfg.start_on_launch = true;
+        assert_eq!(
+            automation_summary(&cfg),
+            "Connect HMD Start, Stop SteamVR Start"
+        );
+        cfg.on_vrchat_start = TriggerAction::Start;
+        cfg.on_vrchat_stop = TriggerAction::Stop;
+        assert_eq!(
+            automation_summary(&cfg),
+            "Connect HMD Start, Stop SteamVR Start, \
                  Start VRChat Start, Exit VRChat Stop"
-            );
-        }
+        );
+    }
 }

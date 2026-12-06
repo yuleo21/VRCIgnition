@@ -186,9 +186,11 @@ impl OscRelayApp {
                     ui.horizontal(|ui| {
                         ui.label(i18n::t("settings.advertised_override"));
                         let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.config.advertised_address_override)
-                                .desired_width(120.0)
-                                .hint_text(i18n::t("settings.advertised_override_hint")),
+                            egui::TextEdit::singleline(
+                                &mut self.config.advertised_address_override,
+                            )
+                            .desired_width(120.0)
+                            .hint_text(i18n::t("settings.advertised_override_hint")),
                         );
                         let resp =
                             resp.on_hover_text(i18n::t("settings.advertised_override_hover"));
@@ -216,7 +218,10 @@ impl OscRelayApp {
                 {
                     ui.separator();
                     let login_resp = ui
-                        .checkbox(&mut self.config.start_on_login, i18n::t("settings.start_on_login"))
+                        .checkbox(
+                            &mut self.config.start_on_login,
+                            i18n::t("settings.start_on_login"),
+                        )
                         .on_hover_text(i18n::t("settings.start_on_login_hover"));
                     if login_resp.changed() {
                         match platform::set_start_on_login(
@@ -257,13 +262,17 @@ impl OscRelayApp {
                         // Start-on-login is on here (the checkbox is
                         // disabled otherwise), so this rewrites the
                         // Run value with the new command at once.
-                        match platform::set_start_on_login(true, self.config.start_headless_on_login) {
+                        match platform::set_start_on_login(
+                            true,
+                            self.config.start_headless_on_login,
+                        ) {
                             Ok(()) => {
                                 self.logger.push(i18n::t("log.app.login_headless_changed"));
                                 self.mark_config_dirty();
                             }
                             Err(err) => {
-                                self.config.start_headless_on_login = !self.config.start_headless_on_login;
+                                self.config.start_headless_on_login =
+                                    !self.config.start_headless_on_login;
                                 self.logger
                                     .push(i18n::tf("log.app.login_failed", &[("error", &err)]));
                             }
@@ -368,7 +377,9 @@ impl OscRelayApp {
                 Launching,
             }
             let banner = match &self.update_state {
-                UpdateState::Available(info) if info.version != self.config.dismissed_update_version => {
+                UpdateState::Available(info)
+                    if info.version != self.config.dismissed_update_version =>
+                {
                     UpdateBanner::Available(info.version.clone())
                 }
                 UpdateState::Downloading { done, total, .. } => {

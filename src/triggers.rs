@@ -239,22 +239,22 @@ impl TriggerScheduler {
         // Compare the incoming rules against the stored fingerprint
         // element by element first; the fingerprint (with a clone of
         // every rule) is only built when something actually differs.
-        let unchanged = self
-            .last_condition_eval
-            .as_ref()
-            .is_some_and(|(last_states, last_rules)| {
-                if *last_states != states {
-                    return false;
-                }
-                let mut incoming = rules.clone();
-                for (last_id, last_rule) in last_rules {
-                    match incoming.next() {
-                        Some((id, rule)) if id == *last_id && rule == last_rule => {}
-                        _ => return false,
+        let unchanged =
+            self.last_condition_eval
+                .as_ref()
+                .is_some_and(|(last_states, last_rules)| {
+                    if *last_states != states {
+                        return false;
                     }
-                }
-                incoming.next().is_none()
-            });
+                    let mut incoming = rules.clone();
+                    for (last_id, last_rule) in last_rules {
+                        match incoming.next() {
+                            Some((id, rule)) if id == *last_id && rule == last_rule => {}
+                            _ => return false,
+                        }
+                    }
+                    incoming.next().is_none()
+                });
         if unchanged {
             return ConditionOutcome::default();
         }

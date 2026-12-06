@@ -561,7 +561,6 @@ fn is_own_process_name(process_name: &str) -> bool {
     process_name.eq_ignore_ascii_case(without_ext)
 }
 
-
 /// Fills in `resolved_ip` for targets named by host name, using std
 /// resolution. Literal addresses were already parsed by
 /// `RelayTarget::new` and are left alone. Returns one message per
@@ -719,7 +718,6 @@ fn err_log_due(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The per-target send decisions that do not depend on the
 /// packet, computed once when the target list changes instead of
 /// on every packet: whether the target passes the basic checks
@@ -746,6 +744,7 @@ fn send_decisions(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_loop(
     recv_socket: UdpSocket,
     send_v4: UdpSocket,

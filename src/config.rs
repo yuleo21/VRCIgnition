@@ -771,7 +771,6 @@ fn load_config_at(path: PathBuf) -> LoadResult {
     }
 }
 
-
 /// Renames a config file that failed to parse to "<name>.bak" next to
 /// it, so a later save cannot overwrite it. Returns the backup path,
 /// or None when the rename failed.
@@ -1242,7 +1241,8 @@ mod tests {
         // The option takes effect only while start_on_login is on,
         // but the stored choice survives turning login off, so it is
         // still there when login is turned back on.
-        let raw = r#"{"start_on_login": false, "start_headless_on_login": true, "destinations": []}"#;
+        let raw =
+            r#"{"start_on_login": false, "start_headless_on_login": true, "destinations": []}"#;
         let config: AppConfig = serde_json::from_str(raw).expect("config must load");
         assert!(!config.start_on_login);
         assert!(config.start_headless_on_login);

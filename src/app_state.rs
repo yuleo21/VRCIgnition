@@ -2,8 +2,8 @@
 //! delete/restore, and id selection. They operate on plain data only,
 //! so they are unit-tested here without the UI.
 
-use crate::model::DestinationEntry;
 use crate::config::{DestinationConfig, VrchatProfile};
+use crate::model::DestinationEntry;
 
 /// The folder a destination is displayed under. A stored name that is
 /// not in the folder list counts as ungrouped.

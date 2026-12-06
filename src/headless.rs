@@ -471,10 +471,6 @@ fn log_no_relay_targets_hint(settings: &AppConfig, logger: &Logger) {
     }
 }
 
-
-
-
-
 fn runtime_entry_id(index: usize) -> u64 {
     index as u64 + 1
 }

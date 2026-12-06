@@ -642,8 +642,12 @@ impl OscRelayApp {
         };
         if !self.launcher.is_running(id) {
             if let Some(entry) = self.destinations.iter().find(|d| d.id == id) {
-                self.launcher
-                    .start(entry.id, &entry.config, self.config.listen_port, &self.logger);
+                self.launcher.start(
+                    entry.id,
+                    &entry.config,
+                    self.config.listen_port,
+                    &self.logger,
+                );
             }
         }
         !self.pending_launch_ids.is_empty()
@@ -658,8 +662,8 @@ impl OscRelayApp {
     fn next_available_port(&self) -> u16 {
         let mut port = 9001_u16;
         for _ in 0..1000 {
-            let used =
-                port == self.config.listen_port || self.destinations.iter().any(|d| d.config.port == port);
+            let used = port == self.config.listen_port
+                || self.destinations.iter().any(|d| d.config.port == port);
             if !used {
                 return port;
             }
@@ -764,7 +768,10 @@ impl OscRelayApp {
     /// resolution. Display only; the fallback start resolves fresh
     /// and logs an invalid override once.
     fn effective_advertised_ip(&self) -> std::net::Ipv4Addr {
-        display_advertised_ip(&self.config.advertised_address_override, self.cached_advertised_ip)
+        display_advertised_ip(
+            &self.config.advertised_address_override,
+            self.cached_advertised_ip,
+        )
     }
 
     /// Re-resolves the cached advertised address. The refresh points
@@ -844,7 +851,8 @@ impl OscRelayApp {
     }
 
     fn start_fallback_flow(&mut self) {
-        let resolved = crate::oscquery::resolve_advertised(&self.config.advertised_address_override);
+        let resolved =
+            crate::oscquery::resolve_advertised(&self.config.advertised_address_override);
         // The fallback start is one of the cache's refresh points:
         // store this fresh resolution so later warnings read the
         // address this run actually advertises.
@@ -854,10 +862,11 @@ impl OscRelayApp {
                 .push(i18n::tf("log.app.invalid_override", &[("text", text)]));
         }
         let advertised_ip = resolved.ip;
-        match self
-            .relay
-            .start_fallback(self.config.listen_port, advertised_ip, resolved.is_override)
-        {
+        match self.relay.start_fallback(
+            self.config.listen_port,
+            advertised_ip,
+            resolved.is_override,
+        ) {
             Ok(ephemeral) => {
                 self.fallback_ephemeral_port = Some(ephemeral);
                 self.pending_conflict = None;
@@ -872,7 +881,10 @@ impl OscRelayApp {
                 for name in names {
                     self.logger.push(i18n::tf(
                         "log.app.fallback_skip",
-                        &[("name", &name), ("port", &self.config.listen_port.to_string())],
+                        &[
+                            ("name", &name),
+                            ("port", &self.config.listen_port.to_string()),
+                        ],
                     ));
                 }
             }
@@ -938,12 +950,7 @@ impl OscRelayApp {
     /// tracked. The origin records how the launch was set up —
     /// the preset it came from, or how its options compare to the
     /// saved settings — and is shown on the instance's panel row.
-    fn launch_vrchat_with(
-        &mut self,
-        args: &VrchatArgs,
-        origin: VrchatLaunchOrigin,
-        context: &str,
-    ) {
+    fn launch_vrchat_with(&mut self, args: &VrchatArgs, origin: VrchatLaunchOrigin, context: &str) {
         // Redetect in case VRChat was installed or moved since the
         // last detection.
         self.refresh_vrchat_detection();
@@ -1490,7 +1497,6 @@ impl OscRelayApp {
             }
         }
     }
-
 }
 
 /// Whether a close request now reaching the app hides the window
@@ -1656,7 +1662,11 @@ impl eframe::App for OscRelayApp {
         // remains a real exit; without a live tray there is no handoff.
         if ctx.input(|i| i.viewport().close_requested()) {
             let allow_exit = self.allow_exit.load(Ordering::SeqCst);
-            let hide = close_should_hide(self.config.minimize_to_tray, self.tray_available(), allow_exit);
+            let hide = close_should_hide(
+                self.config.minimize_to_tray,
+                self.tray_available(),
+                allow_exit,
+            );
             if hide {
                 let mut fallback_to_tray = false;
                 if self.trigger_scheduler.has_pending_actions() {
@@ -2313,7 +2323,12 @@ impl eframe::App for OscRelayApp {
             self.launcher.show_vrchat_instance_window(id, &self.logger);
         }
         if launch_default_profile {
-            match self.config.vrchat_profiles.iter().position(|p| p.is_default) {
+            match self
+                .config
+                .vrchat_profiles
+                .iter()
+                .position(|p| p.is_default)
+            {
                 Some(idx) => self.launch_profile(idx),
                 None => self.logger.push(i18n::t("log.app.no_default_preset")),
             }
@@ -2322,8 +2337,12 @@ impl eframe::App for OscRelayApp {
         if let Some(idx) = start_idx {
             let entry = &self.destinations[idx];
             self.trigger_scheduler.cancel_app(entry.id);
-            self.launcher
-                .start(entry.id, &entry.config, self.config.listen_port, &self.logger);
+            self.launcher.start(
+                entry.id,
+                &entry.config,
+                self.config.listen_port,
+                &self.logger,
+            );
         }
         if let Some(idx) = stop_idx {
             let entry = &self.destinations[idx];
@@ -2702,7 +2721,6 @@ mod tests {
             EventSetting::default()
         );
     }
-
 }
 
 /// Display name for an app registered from a file: the file stem, or the

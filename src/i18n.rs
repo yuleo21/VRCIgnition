@@ -47,9 +47,8 @@ const LOCALES: &[Locale] = &[
 /// language resolution returns it when nothing else decides.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
-static TABLES: OnceLock<
-    std::sync::Mutex<HashMap<&'static str, &'static HashMap<String, String>>>,
-> = OnceLock::new();
+static TABLES: OnceLock<std::sync::Mutex<HashMap<&'static str, &'static HashMap<String, String>>>> =
+    OnceLock::new();
 static ACTIVE_LANGUAGE: RwLock<&'static str> = RwLock::new(DEFAULT_LANGUAGE);
 
 /// One locale's parsed table, parsed on first use and kept for
@@ -68,8 +67,7 @@ fn table(code: &str) -> &'static HashMap<String, String> {
     let Some(locale) = LOCALES.iter().find(|locale| locale.code == code) else {
         return EMPTY.get_or_init(HashMap::new);
     };
-    let parsed: HashMap<String, String> =
-        serde_json::from_str(locale.json).unwrap_or_default();
+    let parsed: HashMap<String, String> = serde_json::from_str(locale.json).unwrap_or_default();
     let leaked: &'static HashMap<String, String> = Box::leak(Box::new(parsed));
     if let Ok(mut guard) = tables.lock() {
         guard.insert(locale.code, leaked);

@@ -72,11 +72,7 @@ pub fn set_start_on_login(_enabled: bool, _headless: bool) -> Result<(), String>
 /// say so in the log. When the setting is off the registry is not
 /// touched.
 #[cfg(windows)]
-pub fn reconcile_start_on_login(
-    enabled: bool,
-    headless: bool,
-    logger: &crate::logger::Logger,
-) {
+pub fn reconcile_start_on_login(enabled: bool, headless: bool, logger: &crate::logger::Logger) {
     if !enabled {
         return;
     }
@@ -100,12 +96,7 @@ pub fn reconcile_start_on_login(
 }
 
 #[cfg(not(windows))]
-pub fn reconcile_start_on_login(
-    _enabled: bool,
-    _headless: bool,
-    _logger: &crate::logger::Logger,
-) {
-}
+pub fn reconcile_start_on_login(_enabled: bool, _headless: bool, _logger: &crate::logger::Logger) {}
 
 /// Opens the folder containing `file` in Explorer.
 #[cfg(windows)]

@@ -11,6 +11,23 @@ use super::foreground::*;
 use super::logic::*;
 use super::{PendingHandoff, TrayChannel};
 
+/// Records a pending focus hand-off for the tray thread and
+/// posts it the hand-off message. Called from the app's close
+/// handler in the frame that decided to hide. A hand-off is
+/// recorded only when the main window itself holds the
+/// foreground at this moment (see we_hold_foreground): a
+/// background close has no foreground to hand back, and raising
+/// the remembered window would steal the one the user is in.
+/// All this frame does is snapshot the pinned target and the
+/// hook-tracked history into the channel: the activation
+/// itself runs in the tray thread, after the queued
+/// Visible(false) has drained and the window is actually
+/// hidden (see perform_handoff), because an activation issued
+/// before the hide is overwritten when the hide lands and the
+/// OS runs its own foreground re-selection. The snapshot (not
+/// the live values) is what the tray thread works from: the
+/// hide itself fires a foreground event, to whatever window
+/// the OS picks, and that event must not become the target.
 #[cfg(windows)]
 pub(crate) fn request_foreground_handoff(channel: &TrayChannel) {
     use windows_sys::Win32::Foundation::HWND;
@@ -505,7 +522,6 @@ const GUARD_TIMER_MS: u32 = 100;
 const TRAY_UID: u32 = 1;
 #[allow(dead_code)] // Used by the Windows menu code; tests cover them everywhere.
 #[allow(dead_code)] // Used by the Windows menu code; tests cover them everywhere.
-
 #[cfg(windows)]
 fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -1284,7 +1300,6 @@ fn raise_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> ActivationOut
         activation_outcome(direct, attached_set)
     }
 }
-
 
 /// The candidate a hand-off activates: the first that still
 /// exists AND still passes the eligibility test, preferring a

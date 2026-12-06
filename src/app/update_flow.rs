@@ -58,13 +58,13 @@ fn now_unix() -> u64 {
 /// How often the automatic update check runs (SPEC 2.11).
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
-
 impl OscRelayApp {
     /// True when the automatic update check is due: never
     /// checked, or the last successful check is over 24 hours old.
     pub(super) fn update_check_due(&self) -> bool {
         self.config.last_update_check_unix == 0
-            || now_unix().saturating_sub(self.config.last_update_check_unix) >= UPDATE_CHECK_INTERVAL_SECS
+            || now_unix().saturating_sub(self.config.last_update_check_unix)
+                >= UPDATE_CHECK_INTERVAL_SECS
     }
 
     /// Starts a version check on a worker thread. `manual` checks
@@ -289,36 +289,36 @@ impl OscRelayApp {
 mod tests {
     use super::*;
 
-        #[test]
-        fn download_failure_returns_to_the_offer_with_the_same_release() {
-            let info = ReleaseInfo {
-                version: "1.2.0".to_string(),
-                installer_name: "VRCIgnition-Setup-1.2.0.exe".to_string(),
-                installer_url: "https://example.invalid/dl".to_string(),
-                installer_size: Some(42),
-            };
-            let state = after_download_failure(UpdateState::Downloading {
-                info: info.clone(),
-                done: 10,
-                total: Some(42),
-            });
-            match state {
-                UpdateState::Available(back) => {
-                    assert_eq!(back.version, info.version);
-                    assert_eq!(back.installer_name, info.installer_name);
-                    assert_eq!(back.installer_url, info.installer_url);
-                    assert_eq!(back.installer_size, info.installer_size);
-                }
-                _ => panic!("a failed download must return to the offer"),
+    #[test]
+    fn download_failure_returns_to_the_offer_with_the_same_release() {
+        let info = ReleaseInfo {
+            version: "1.2.0".to_string(),
+            installer_name: "VRCIgnition-Setup-1.2.0.exe".to_string(),
+            installer_url: "https://example.invalid/dl".to_string(),
+            installer_size: Some(42),
+        };
+        let state = after_download_failure(UpdateState::Downloading {
+            info: info.clone(),
+            done: 10,
+            total: Some(42),
+        });
+        match state {
+            UpdateState::Available(back) => {
+                assert_eq!(back.version, info.version);
+                assert_eq!(back.installer_name, info.installer_name);
+                assert_eq!(back.installer_url, info.installer_url);
+                assert_eq!(back.installer_size, info.installer_size);
             }
-            // Outside a download there is nothing to restore.
-            assert!(matches!(
-                after_download_failure(UpdateState::Idle),
-                UpdateState::Idle
-            ));
-            assert!(matches!(
-                after_download_failure(UpdateState::Checking),
-                UpdateState::Checking
-            ));
+            _ => panic!("a failed download must return to the offer"),
         }
+        // Outside a download there is nothing to restore.
+        assert!(matches!(
+            after_download_failure(UpdateState::Idle),
+            UpdateState::Idle
+        ));
+        assert!(matches!(
+            after_download_failure(UpdateState::Checking),
+            UpdateState::Checking
+        ));
+    }
 }

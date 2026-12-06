@@ -119,7 +119,10 @@ fn exit_log_message(name: &str, result: Result<String, String>) -> String {
 fn exit_status_text(code: Option<String>) -> String {
     match code {
         Some(code) => i18n::tf("log.launcher.exit_status", &[("code", &code)]),
-        None => i18n::tf("log.launcher.exit_status", &[("code", i18n::t("common.unknown"))]),
+        None => i18n::tf(
+            "log.launcher.exit_status",
+            &[("code", i18n::t("common.unknown"))],
+        ),
     }
 }
 
@@ -390,11 +393,7 @@ enum AdoptionDecision {
     Wait,
 }
 
-fn adoption_decision(
-    deadline: Instant,
-    now: Instant,
-    game_pid: Option<u32>,
-) -> AdoptionDecision {
+fn adoption_decision(deadline: Instant, now: Instant, game_pid: Option<u32>) -> AdoptionDecision {
     match game_pid {
         Some(pid) => AdoptionDecision::Adopt(pid),
         None if now >= deadline => AdoptionDecision::Expire,
@@ -648,7 +647,11 @@ fn allocate_osc_ports(
             return None;
         }
         let cand_in = if avoid_in { start as u16 } else { base_in };
-        let cand_out = if avoid_out { (start + 1) as u16 } else { base_out };
+        let cand_out = if avoid_out {
+            (start + 1) as u16
+        } else {
+            base_out
+        };
         let distinct = cand_in != cand_out;
         let in_free = !avoid_in || (distinct && !used.contains(&cand_in));
         let out_free = !avoid_out || (distinct && !used.contains(&cand_out));
@@ -770,12 +773,7 @@ fn find_main_window(pid: u32) -> Option<usize> {
         pid,
         windows: Vec::new(),
     };
-    unsafe {
-        EnumWindows(
-            Some(enum_proc),
-            &mut state as *mut EnumState as LPARAM,
-        )
-    };
+    unsafe { EnumWindows(Some(enum_proc), &mut state as *mut EnumState as LPARAM) };
     pick_main_window(&state.windows)
 }
 
@@ -985,8 +983,7 @@ impl Default for Launcher {
 
 impl Launcher {
     pub fn is_running(&self, id: u64) -> bool {
-        self.processes.contains_key(&id)
-            || self.vrchat_adoptions.iter().any(|a| a.id == id)
+        self.processes.contains_key(&id) || self.vrchat_adoptions.iter().any(|a| a.id == id)
     }
 
     /// Whether anything VRChat is tracked or pending under the
@@ -1127,10 +1124,7 @@ impl Launcher {
             return false;
         }
         let name = self.vrchat_display_name(id);
-        logger.push(i18n::tf(
-            "log.launcher.window_shown",
-            &[("name", &name)],
-        ));
+        logger.push(i18n::tf("log.launcher.window_shown", &[("name", &name)]));
         true
     }
 
@@ -1175,9 +1169,8 @@ impl Launcher {
     fn prune_vrchat_instances(&mut self) {
         let processes = &self.processes;
         let adoptions = &self.vrchat_adoptions;
-        self.vrchat_instance_order.retain(|id| {
-            processes.contains_key(id) || adoptions.iter().any(|a| a.id == *id)
-        });
+        self.vrchat_instance_order
+            .retain(|id| processes.contains_key(id) || adoptions.iter().any(|a| a.id == *id));
     }
 
     /// The newest tracked VRChat instance: the one a stop of the
@@ -1550,6 +1543,7 @@ impl Launcher {
     /// the deferred launch once the path clears, or drops it at
     /// its deadline (see poll_exits). A direct VRChat.exe target
     /// never defers.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_vrchat(
         &mut self,
         entry_id: u64,
@@ -1615,6 +1609,7 @@ impl Launcher {
     /// spawn. The process is tracked under the name "VRChat #N",
     /// so its start, adoption, exit and stop lines carry the
     /// number its panel row shows.
+    #[allow(clippy::too_many_arguments)]
     fn launch_vrchat_tracked(
         &mut self,
         entry_id: u64,
@@ -1676,7 +1671,8 @@ impl Launcher {
             logger,
         );
         if self.processes.contains_key(&tracking_id) {
-            self.vrchat_instance_ports.insert(tracking_id, launched_pair);
+            self.vrchat_instance_ports
+                .insert(tracking_id, launched_pair);
             self.vrchat_instance_numbers.insert(tracking_id, number);
             self.vrchat_instance_origins.insert(tracking_id, origin);
             self.vrchat_entries.insert(tracking_id);
@@ -2053,10 +2049,7 @@ impl Launcher {
             id,
             deadline: Instant::now() + VRCHAT_GRACEFUL_STOP_WAIT,
         });
-        logger.push(i18n::tf(
-            "log.launcher.close_requested",
-            &[("name", name)],
-        ));
+        logger.push(i18n::tf("log.launcher.close_requested", &[("name", name)]));
         GracefulBegin::Waiting
     }
 
@@ -2478,7 +2471,9 @@ mod tests {
 
     #[test]
     fn bootstrapper_path_matching() {
-        assert!(is_bootstrapper_path(r"C:\Steam\steamapps\common\VRChat\launch.exe"));
+        assert!(is_bootstrapper_path(
+            r"C:\Steam\steamapps\common\VRChat\launch.exe"
+        ));
         assert!(is_bootstrapper_path(r"C:\VRChat\LAUNCH.EXE"));
         assert!(is_bootstrapper_path("launch.exe"));
         assert!(!is_bootstrapper_path(r"C:\VRChat\VRChat.exe"));
@@ -2519,10 +2514,7 @@ mod tests {
             adoption_decision(now + Duration::from_secs(60), now, None),
             AdoptionDecision::Wait
         );
-        assert_eq!(
-            adoption_decision(now, now, None),
-            AdoptionDecision::Expire
-        );
+        assert_eq!(adoption_decision(now, now, None), AdoptionDecision::Expire);
         assert_eq!(
             adoption_decision(now - Duration::from_secs(1), now, None),
             AdoptionDecision::Expire
@@ -3053,8 +3045,7 @@ mod tests {
             false,
             &logger,
         );
-        let mut pairs: Vec<(u16, u16)> =
-            launcher.vrchat_instance_ports.values().copied().collect();
+        let mut pairs: Vec<(u16, u16)> = launcher.vrchat_instance_ports.values().copied().collect();
         pairs.sort();
         assert_eq!(pairs, vec![(9000, 9001), (9100, 9101)]);
 
@@ -3071,8 +3062,7 @@ mod tests {
             false,
             &logger,
         );
-        let mut pairs: Vec<(u16, u16)> =
-            launcher.vrchat_instance_ports.values().copied().collect();
+        let mut pairs: Vec<(u16, u16)> = launcher.vrchat_instance_ports.values().copied().collect();
         pairs.sort();
         assert_eq!(pairs, vec![(9000, 9001), (9100, 9101)]);
         launcher.stop_all(&logger);
@@ -3271,10 +3261,8 @@ mod tests {
             .into_iter()
             .find(|p| Path::new(p).is_file())
             .expect("sleep must exist for the process tests");
-        let dir = std::env::temp_dir().join(format!(
-            "vrc-ignition-adoption-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vrc-ignition-adoption-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let bootstrapper_path = dir.join("launch.exe");
         std::fs::copy(sleep, &bootstrapper_path).expect("copy sleep");
@@ -3342,10 +3330,8 @@ mod tests {
             .into_iter()
             .find(|p| Path::new(p).is_file())
             .expect("sleep must exist for the process tests");
-        let dir = std::env::temp_dir().join(format!(
-            "vrc-ignition-deferred-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vrc-ignition-deferred-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let bootstrapper_path = dir.join("launch.exe");
         std::fs::copy(sleep, &bootstrapper_path).expect("copy sleep");

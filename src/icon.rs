@@ -107,7 +107,12 @@ mod tests {
         // outside the hexagon is transparent.
         let pixel = |x: u32, y: u32| {
             let i = ((y * icon.width + x) * 4) as usize;
-            (icon.rgba[i], icon.rgba[i + 1], icon.rgba[i + 2], icon.rgba[i + 3])
+            (
+                icon.rgba[i],
+                icon.rgba[i + 1],
+                icon.rgba[i + 2],
+                icon.rgba[i + 3],
+            )
         };
         assert_eq!(pixel(128, 60), (0, 0, 0, 255));
         assert_eq!(pixel(128, 128), (255, 255, 255, 255));

@@ -208,7 +208,8 @@ pub fn verify_installer(path: &Path, expected_size: Option<u64>) -> bool {
     if file.read_exact(&mut header).is_err() || &header[0..2] != b"MZ" {
         return false;
     }
-    let pe_offset = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as u64;
+    let pe_offset =
+        u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as u64;
     if len < pe_offset + 4 || file.seek(SeekFrom::Start(pe_offset)).is_err() {
         return false;
     }
@@ -354,7 +355,11 @@ fn http_open(url: &str) -> Result<HttpRequest, String> {
     }
 
     let (host, port, path) = split_url(url)?;
-    let agent = wide(&format!("{}/{}", crate::PRODUCT_NAME, env!("CARGO_PKG_VERSION")));
+    let agent = wide(&format!(
+        "{}/{}",
+        crate::PRODUCT_NAME,
+        env!("CARGO_PKG_VERSION")
+    ));
     let session = unsafe {
         WinHttpOpen(
             agent.as_ptr(),

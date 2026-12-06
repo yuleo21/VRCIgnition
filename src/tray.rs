@@ -167,23 +167,6 @@ impl TrayIcon {
     pub fn shutdown(self) {}
 }
 
-/// Records a pending focus hand-off for the tray thread and
-/// posts it the hand-off message. Called from the app's close
-/// handler in the frame that decided to hide. A hand-off is
-/// recorded only when the main window itself holds the
-/// foreground at this moment (see we_hold_foreground): a
-/// background close has no foreground to hand back, and raising
-/// the remembered window would steal the one the user is in.
-/// All this frame does is snapshot the pinned target and the
-/// hook-tracked history into the channel: the activation
-/// itself runs in the tray thread, after the queued
-/// Visible(false) has drained and the window is actually
-/// hidden (see perform_handoff), because an activation issued
-/// before the hide is overwritten when the hide lands and the
-/// OS runs its own foreground re-selection. The snapshot (not
-/// the live values) is what the tray thread works from: the
-/// hide itself fires a foreground event, to whatever window
-/// the OS picks, and that event must not become the target.
 #[cfg(test)]
 mod tests {
     use super::{
