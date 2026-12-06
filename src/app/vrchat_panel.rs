@@ -16,6 +16,7 @@ impl OscRelayApp {
         profile_actions: &mut Vec<PendingProfileAction>,
         launch_manual: &mut bool,
         stop_vrchat: &mut bool,
+        stop_vrchat_instance: &mut Option<u64>,
         launch_default_profile: &mut bool,
     ) {
         let tracked = self.launcher.vrchat_tracked();
@@ -62,6 +63,60 @@ impl OscRelayApp {
                 }
             }
         });
+
+        // One row per tracked instance, in launch order: its
+        // number (the same number its log lines carry), its game
+        // process id once the game itself is tracked, the OSC
+        // ports it launched with, how it was launched when that
+        // differs from the saved settings, and its own Stop. The
+        // header's Stop stays the aggregate one: it acts on the
+        // newest instance, or cancels what is still pending.
+        for instance in self.launcher.vrchat_instances() {
+            ui.horizontal(|ui| {
+                ui.strong(format!("VRChat #{}", instance.number));
+                match instance.state {
+                    crate::launcher::VrchatInstanceState::Running => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 200, 120),
+                            i18n::t("common.running"),
+                        );
+                        if let Some(pid) = instance.pid {
+                            ui.label(i18n::tf(
+                                "vrchat.instance_pid",
+                                &[("pid", &pid.to_string())],
+                            ));
+                        }
+                    }
+                    crate::launcher::VrchatInstanceState::Starting => {
+                        ui.label(i18n::t("vrchat.instance_starting"));
+                    }
+                    crate::launcher::VrchatInstanceState::Stopping => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 170, 60),
+                            i18n::t("common.stopping"),
+                        );
+                    }
+                }
+                if let Some((in_port, out_port)) = instance.ports {
+                    ui.label(i18n::tf(
+                        "vrchat.instance_ports",
+                        &[("in", &in_port.to_string()), ("out", &out_port.to_string())],
+                    ));
+                }
+                match &instance.origin {
+                    VrchatLaunchOrigin::Preset(name) => {
+                        ui.label(i18n::tf("vrchat.instance_preset", &[("name", name)]));
+                    }
+                    VrchatLaunchOrigin::Custom => {
+                        ui.label(i18n::t("vrchat.instance_custom"));
+                    }
+                    VrchatLaunchOrigin::Default => {}
+                }
+                if ui.button(i18n::t("common.stop")).clicked() {
+                    *stop_vrchat_instance = Some(instance.id);
+                }
+            });
+        }
 
         ui.horizontal(|ui| {
             ui.label(i18n::t("vrchat.launcher_label"));

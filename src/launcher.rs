@@ -514,7 +514,77 @@ struct VrchatDeferredLaunch {
     args: VrchatArgs,
     avoid_in_conflict: bool,
     avoid_out_conflict: bool,
+    /// The launch's origin, recorded with the instance when the
+    /// launch fires, like its setup.
+    origin: VrchatLaunchOrigin,
     deadline: Instant,
+}
+
+/// How one VRChat launch was set up, recorded with its instance
+/// so the panel can say how the instance was launched: a launch
+/// from a preset names the preset, a launch whose options differ
+/// from the default (saved) VRChat settings without a preset is
+/// custom, and a launch with exactly those settings is neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VrchatLaunchOrigin {
+    Default,
+    Custom,
+    Preset(String),
+}
+
+/// The origin one VRChat launch is recorded with: a preset
+/// launch carries its preset's name; without a preset, the
+/// launch is custom when its options differ from the default
+/// settings, and the default launch otherwise.
+pub fn vrchat_launch_origin(
+    preset_name: Option<&str>,
+    args: &VrchatArgs,
+    default_args: &VrchatArgs,
+) -> VrchatLaunchOrigin {
+    match preset_name {
+        Some(name) => VrchatLaunchOrigin::Preset(name.to_string()),
+        None if args != default_args => VrchatLaunchOrigin::Custom,
+        None => VrchatLaunchOrigin::Default,
+    }
+}
+
+/// The number the next tracked VRChat instance takes: the
+/// smallest positive number no live instance holds, so the first
+/// tracked instance is #1 and the next #2, and a number is free
+/// again only once its instance is gone.
+fn next_instance_number(used: &[u64]) -> u64 {
+    (1..)
+        .find(|n| !used.contains(n))
+        .expect("instance numbers do not run out")
+}
+
+/// What state one tracked VRChat instance is in, as its panel
+/// row reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VrchatInstanceState {
+    /// The game process itself is tracked.
+    Running,
+    /// The launch is still on its way to a game process: the
+    /// bootstrapper is tracked, or its exit opened the adoption
+    /// window and no game process has been adopted yet.
+    Starting,
+    /// A graceful stop asked the game to close and is waiting
+    /// for its exit.
+    Stopping,
+}
+
+/// One tracked VRChat instance, as the VRChat panel lists it:
+/// its number, its game process id once the game itself is
+/// tracked, the OSC port pair it launched with, how it was
+/// launched, and its state. The row's Stop acts on `id`.
+#[derive(Debug, Clone)]
+pub struct VrchatInstanceInfo {
+    pub id: u64,
+    pub number: u64,
+    pub pid: Option<u32>,
+    pub ports: Option<(u16, u16)>,
+    pub origin: VrchatLaunchOrigin,
+    pub state: VrchatInstanceState,
 }
 
 /// The port facts one VRChat launch is judged against when it
@@ -760,6 +830,20 @@ pub struct Launcher {
     /// count them (their configured pair is still avoided in
     /// practice: blocks start a full stride above it).
     vrchat_instance_ports: HashMap<u64, (u16, u16)>,
+    /// The number each tracked VRChat instance is known by, by
+    /// tracking id: assigned when the instance is spawned (the
+    /// smallest number no live instance holds) and kept across
+    /// its bootstrapper's adoption, so the instance's panel row
+    /// and its log lines name the same number throughout. Removed
+    /// when the instance's tracking ends for good.
+    vrchat_instance_numbers: HashMap<u64, u64>,
+    /// How each tracked VRChat instance was launched (see
+    /// VrchatLaunchOrigin), by tracking id: recorded at its
+    /// launch — at fire time for a deferred launch — and removed
+    /// with its number. An instance reattached after a handoff
+    /// has no record: how it was launched predates this process,
+    /// like its port pair.
+    vrchat_instance_origins: HashMap<u64, VrchatLaunchOrigin>,
     /// The OSC port each tracked app instance was started with,
     /// by tracking id: the destination's port at its start time,
     /// which the config may have moved away from since. Removed
@@ -784,6 +868,8 @@ impl Default for Launcher {
             vrchat_graceful_stops: Vec::new(),
             vrchat_deferred: VecDeque::new(),
             vrchat_instance_ports: HashMap::new(),
+            vrchat_instance_numbers: HashMap::new(),
+            vrchat_instance_origins: HashMap::new(),
             app_instance_ports: HashMap::new(),
             next_vrchat_instance_id: u64::MAX - 1,
         }
@@ -829,6 +915,73 @@ impl Launcher {
         if !self.vrchat_instance_order.contains(&id) {
             self.vrchat_instance_order.push(id);
         }
+        // The handoff carries no instance number, so a reattached
+        // instance takes the next free one here; on its own it is
+        // #1, like a first launch.
+        if !self.vrchat_instance_numbers.contains_key(&id) {
+            let used: Vec<u64> = self.vrchat_instance_numbers.values().copied().collect();
+            let number = next_instance_number(&used);
+            self.vrchat_instance_numbers.insert(id, number);
+        }
+    }
+
+    /// The name one VRChat instance's log lines carry: "VRChat"
+    /// plus its number, so a line can be matched to the
+    /// instance's panel row and to the process the owner sees in
+    /// a terminal. An id holding no number — not a launched
+    /// instance — keeps the plain name.
+    fn vrchat_display_name(&self, id: u64) -> String {
+        match self.vrchat_instance_numbers.get(&id) {
+            Some(number) => format!("VRChat #{number}"),
+            None => "VRChat".to_string(),
+        }
+    }
+
+    /// The tracked VRChat instances, in launch order, as the
+    /// panel lists them: one row per instance, with the facts
+    /// its row shows and the id its Stop acts on. Instance-order
+    /// entries whose instance is gone (not yet pruned) are
+    /// skipped.
+    pub fn vrchat_instances(&self) -> Vec<VrchatInstanceInfo> {
+        self.vrchat_instance_order
+            .iter()
+            .filter_map(|&id| {
+                let adoption_pending = self.vrchat_adoptions.iter().any(|a| a.id == id);
+                let proc = self.processes.get(&id);
+                if proc.is_none() && !adoption_pending {
+                    return None;
+                }
+                let bootstrapper = self.vrchat_bootstrappers.contains_key(&id);
+                let state = if self.vrchat_graceful_stops.iter().any(|s| s.id == id) {
+                    VrchatInstanceState::Stopping
+                } else if adoption_pending || bootstrapper {
+                    VrchatInstanceState::Starting
+                } else {
+                    VrchatInstanceState::Running
+                };
+                // The game process id exists only once the game
+                // itself is tracked: while the bootstrapper is
+                // tracked, or its adoption is still waiting, the
+                // tracked process is not the game, and naming its
+                // id would point at the wrong process.
+                let pid = match proc {
+                    Some(proc) if !bootstrapper && !adoption_pending => Some(proc.pid()),
+                    _ => None,
+                };
+                Some(VrchatInstanceInfo {
+                    id,
+                    number: self.vrchat_instance_numbers.get(&id).copied().unwrap_or(0),
+                    pid,
+                    ports: self.vrchat_instance_ports.get(&id).copied(),
+                    origin: self
+                        .vrchat_instance_origins
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or(VrchatLaunchOrigin::Default),
+                    state,
+                })
+            })
+            .collect()
     }
 
     pub fn has_running(&self) -> bool {
@@ -851,13 +1004,18 @@ impl Launcher {
         used
     }
 
-    /// Drops the port records of a tracking id whose process is
-    /// gone for good, so its ports can be assigned again. Called
-    /// wherever a tracked process leaves the map without coming
-    /// back; a bootstrapper turning into an adoption does not
-    /// call this, because its launch continues under the same id.
-    fn forget_tracked_ports(&mut self, id: u64) {
+    /// Drops the per-instance records of a tracking id whose
+    /// process is gone for good: its port pair (so its block can
+    /// be assigned again), its number (so the number is free
+    /// again) and its launch origin, plus a tracked app
+    /// instance's start-time port. Called wherever a tracked
+    /// process leaves the map without coming back; a
+    /// bootstrapper turning into an adoption does not call this,
+    /// because its launch continues under the same id.
+    fn forget_instance_records(&mut self, id: u64) {
         self.vrchat_instance_ports.remove(&id);
+        self.vrchat_instance_numbers.remove(&id);
+        self.vrchat_instance_origins.remove(&id);
         self.app_instance_ports.remove(&id);
     }
 
@@ -938,7 +1096,7 @@ impl Launcher {
             // line above is the process's own exit line, with its
             // real exit code, as the stop intended.
             self.vrchat_entries.remove(&id);
-            self.forget_tracked_ports(id);
+            self.forget_instance_records(id);
         }
 
         // Adoptions, oldest first. A process one adoption claims
@@ -960,16 +1118,20 @@ impl Launcher {
             match decision {
                 AdoptionDecision::Adopt(pid) => {
                     let adoption = self.vrchat_adoptions.remove(idx);
+                    // The instance keeps its number across the
+                    // adoption, so the game process is tracked and
+                    // logged under the same name as its launch.
+                    let display_name = self.vrchat_display_name(adoption.id);
                     match self.adopt_existing(
                         adoption.id,
                         pid,
-                        "VRChat".to_string(),
+                        display_name.clone(),
                         adoption.game_exe.clone(),
                         None,
                     ) {
                         Ok(()) => logger.push(i18n::tf(
                             "log.launcher.vrchat_adopted",
-                            &[("name", "VRChat"), ("pid", &pid.to_string())],
+                            &[("name", &display_name), ("pid", &pid.to_string())],
                         )),
                         // The reported process is already gone (or
                         // cannot be opened): put it back and move
@@ -983,7 +1145,7 @@ impl Launcher {
                 AdoptionDecision::Expire => {
                     let adoption = self.vrchat_adoptions.remove(idx);
                     self.vrchat_entries.remove(&adoption.id);
-                    self.forget_tracked_ports(adoption.id);
+                    self.forget_instance_records(adoption.id);
                     logger.push(adoption.exit_message);
                 }
                 AdoptionDecision::Wait => idx += 1,
@@ -1045,6 +1207,7 @@ impl Launcher {
                         &launch.exe,
                         &launch.args,
                         &ports,
+                        launch.origin.clone(),
                         vrchat_game_pids,
                         logger,
                     );
@@ -1209,6 +1372,7 @@ impl Launcher {
         exe: &str,
         args: &VrchatArgs,
         ports: &VrchatPortContext,
+        origin: VrchatLaunchOrigin,
         game_pids: &[u32],
         launcher_busy: bool,
         logger: &Logger,
@@ -1229,6 +1393,7 @@ impl Launcher {
                 args: args.clone(),
                 avoid_in_conflict: ports.avoid_in_conflict,
                 avoid_out_conflict: ports.avoid_out_conflict,
+                origin,
                 deadline: Instant::now() + VRCHAT_LAUNCH_DEFER_WINDOW,
             });
             logger.push(i18n::tf(
@@ -1237,7 +1402,7 @@ impl Launcher {
             ));
             return;
         }
-        self.launch_vrchat_tracked(entry_id, exe, args, ports, game_pids, logger);
+        self.launch_vrchat_tracked(entry_id, exe, args, ports, origin, game_pids, logger);
     }
 
     /// Spawns one VRChat instance and tracks it. The tracking id
@@ -1258,12 +1423,20 @@ impl Launcher {
     /// arguments win there and an offset could not take effect.
     /// The pair the instance launches with is recorded under its
     /// tracking id, so its block stays taken while it runs.
+    ///
+    /// The instance also takes its number here — the smallest
+    /// number no live instance holds — and its launch origin;
+    /// both are recorded under the tracking id on a successful
+    /// spawn. The process is tracked under the name "VRChat #N",
+    /// so its start, adoption, exit and stop lines carry the
+    /// number its panel row shows.
     fn launch_vrchat_tracked(
         &mut self,
         entry_id: u64,
         exe: &str,
         args: &VrchatArgs,
         ports: &VrchatPortContext,
+        origin: VrchatLaunchOrigin,
         game_pids: &[u32],
         logger: &Logger,
     ) {
@@ -1303,9 +1476,15 @@ impl Launcher {
         let launched_pair = (effective.osc_in_port, effective.osc_out_port);
         let arg_vec = crate::vrchat::build_vrchat_args(&effective);
         let working_dir = default_working_dir(exe);
+        // The number is chosen before the spawn because the
+        // process carries it in its tracked name; a failed spawn
+        // records nothing, so the number stays free.
+        let used_numbers: Vec<u64> = self.vrchat_instance_numbers.values().copied().collect();
+        let number = next_instance_number(&used_numbers);
+        let display_name = format!("VRChat #{number}");
         self.spawn_direct(
             tracking_id,
-            "VRChat",
+            &display_name,
             exe,
             &arg_vec,
             working_dir.as_deref(),
@@ -1313,7 +1492,15 @@ impl Launcher {
         );
         if self.processes.contains_key(&tracking_id) {
             self.vrchat_instance_ports.insert(tracking_id, launched_pair);
+            self.vrchat_instance_numbers.insert(tracking_id, number);
+            self.vrchat_instance_origins.insert(tracking_id, origin);
             self.vrchat_entries.insert(tracking_id);
+            // The order names each live instance once, newest
+            // last: a relaunched entry id (its earlier instance
+            // stopped, leaving the id in the list) moves to the
+            // end instead of appearing twice.
+            self.vrchat_instance_order
+                .retain(|&existing| existing != tracking_id);
             self.vrchat_instance_order.push(tracking_id);
             if is_bootstrapper_path(exe) {
                 self.vrchat_bootstrappers
@@ -1566,14 +1753,7 @@ impl Launcher {
             self.vrchat_adoptions.iter().position(|a| a.id == id)
         };
         if let Some(idx) = adoption_idx {
-            let adoption = self.vrchat_adoptions.remove(idx);
-            self.vrchat_entries.remove(&adoption.id);
-            self.forget_tracked_ports(adoption.id);
-            logger.push(i18n::tf(
-                "log.launcher.stopped",
-                &[("name", name), ("path", &adoption.game_exe)],
-            ));
-            return true;
+            return self.cancel_adoption(idx, logger);
         }
 
         // The panel's one stop acts on the newest instance; the
@@ -1583,10 +1763,63 @@ impl Launcher {
         } else {
             id
         };
+        // A VRChat instance's stop lines name the instance, like
+        // its start line did; the caller's name is only the
+        // fallback for an id that is not a tracked instance.
+        let vrchat_name;
+        let name = if self.vrchat_entries.contains(&target) {
+            vrchat_name = self.vrchat_display_name(target);
+            vrchat_name.as_str()
+        } else {
+            name
+        };
+        self.stop_instance_process(target, name, logger)
+    }
 
-        // A VRChat instance is asked to close first, so its exit
-        // reads as a normal quit to other tools instead of a crash.
-        // Every other entry stops the hard way at once, as before.
+    /// Stops exactly the VRChat instance tracked under `id` —
+    /// the per-instance Stop on its panel row. Unlike the
+    /// entry's stop, this never resolves to another instance:
+    /// the entry's own id is also the first instance's tracking
+    /// id, and stopping it here stops that instance, not the
+    /// newest one. A pending adoption under the id is cancelled;
+    /// a tracked process goes through the graceful stop like the
+    /// entry's. Returns false when nothing is tracked under the
+    /// id.
+    pub fn stop_vrchat_instance(&mut self, id: u64, logger: &Logger) -> bool {
+        if let Some(idx) = self.vrchat_adoptions.iter().position(|a| a.id == id) {
+            return self.cancel_adoption(idx, logger);
+        }
+        if !self.processes.contains_key(&id) {
+            return false;
+        }
+        let name = self.vrchat_display_name(id);
+        self.stop_instance_process(id, &name, logger)
+    }
+
+    /// Cancels the pending adoption at `idx`: the launch is
+    /// over, and a game process that still appears afterwards is
+    /// untracked, like a launch through the Steam protocol. The
+    /// cancelled launch already holds its number, so its line
+    /// names the instance like its start did.
+    fn cancel_adoption(&mut self, idx: usize, logger: &Logger) -> bool {
+        let display_name = self.vrchat_display_name(self.vrchat_adoptions[idx].id);
+        let adoption = self.vrchat_adoptions.remove(idx);
+        self.vrchat_entries.remove(&adoption.id);
+        self.forget_instance_records(adoption.id);
+        logger.push(i18n::tf(
+            "log.launcher.stopped",
+            &[("name", &display_name), ("path", &adoption.game_exe)],
+        ));
+        true
+    }
+
+    /// Stops the process tracked under `target`: a VRChat
+    /// instance is asked to close first, so its exit reads as a
+    /// normal quit to other tools instead of a crash; every other
+    /// entry stops the hard way at once, as before. A graceful
+    /// stop this call begins counts as stopped (the exit poll
+    /// finishes it, with the hard stop at the deadline).
+    fn stop_instance_process(&mut self, target: u64, name: &str, logger: &Logger) -> bool {
         if self.vrchat_entries.contains(&target) && self.processes.contains_key(&target) {
             if self.vrchat_graceful_stops.iter().any(|s| s.id == target) {
                 // Stop pressed again during the wait: force the
@@ -1614,7 +1847,7 @@ impl Launcher {
         if let Some(status) = proc.exited_status() {
             self.processes.remove(&id);
             self.vrchat_entries.remove(&id);
-            self.forget_tracked_ports(id);
+            self.forget_instance_records(id);
             logger.push(i18n::tf(
                 "log.launcher.already_exited",
                 &[("name", name), ("status", &status)],
@@ -1667,7 +1900,7 @@ impl Launcher {
                     self.processes.remove(&id);
                     self.vrchat_graceful_stops.retain(|s| s.id != id);
                     self.vrchat_entries.remove(&id);
-                    self.forget_tracked_ports(id);
+                    self.forget_instance_records(id);
                     logger.push(exit_log_message(&name, result));
                     return true;
                 }
@@ -1731,7 +1964,7 @@ impl Launcher {
             self.vrchat_bootstrappers.remove(&id);
             self.vrchat_entries.remove(&id);
             self.vrchat_graceful_stops.retain(|s| s.id != id);
-            self.forget_tracked_ports(id);
+            self.forget_instance_records(id);
         }
         stopped
     }
@@ -2367,8 +2600,26 @@ mod tests {
         // The first launch takes the entry's own id; the second,
         // made while the first still runs, takes a synthetic one.
         // Neither is skipped.
-        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
-        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            false,
+            &logger,
+        );
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            false,
+            &logger,
+        );
         assert_eq!(launcher.running_ids().len(), 2);
         assert!(launcher.vrchat_tracked());
 
@@ -2391,7 +2642,16 @@ mod tests {
         // stop can cancel the wait.
         let args = VrchatArgs::default();
         let ports = VrchatPortContext::default();
-        launcher.start_vrchat(7, "/no/such/launch.exe", &args, &ports, &[], true, &logger);
+        launcher.start_vrchat(
+            7,
+            "/no/such/launch.exe",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            true,
+            &logger,
+        );
         assert!(launcher.running_ids().is_empty());
         assert!(launcher.vrchat_tracked());
         // Still busy at the next poll: still waiting.
@@ -2411,7 +2671,16 @@ mod tests {
         let mut launcher = Launcher::default();
         let args = VrchatArgs::default();
         let ports = VrchatPortContext::default();
-        launcher.start_vrchat(7, "/no/such/launch.exe", &args, &ports, &[], true, &logger);
+        launcher.start_vrchat(
+            7,
+            "/no/such/launch.exe",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            true,
+            &logger,
+        );
         assert!(launcher.vrchat_tracked());
         // The bootstrapper is gone, but a game process is still
         // inside its startup window: the launch keeps waiting.
@@ -2431,7 +2700,16 @@ mod tests {
         let mut launcher = Launcher::default();
         let args = VrchatArgs::default();
         let ports = VrchatPortContext::default();
-        launcher.start_vrchat(7, "/no/such/launch.exe", &args, &ports, &[], true, &logger);
+        launcher.start_vrchat(
+            7,
+            "/no/such/launch.exe",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            true,
+            &logger,
+        );
         assert!(launcher.stop(7, "VRChat", &logger));
         assert!(!launcher.vrchat_tracked());
         // Nothing fires for the cancelled launch afterwards.
@@ -2458,8 +2736,26 @@ mod tests {
         // takes block 1. (sleep rejects the --osc argument and
         // exits; the records are written at spawn, before any exit
         // is polled, so they can be read right away.)
-        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
-        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            false,
+            &logger,
+        );
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            false,
+            &logger,
+        );
         let mut pairs: Vec<(u16, u16)> =
             launcher.vrchat_instance_ports.values().copied().collect();
         pairs.sort();
@@ -2468,12 +2764,223 @@ mod tests {
         // Stopping the newest instance frees its block, and the
         // next launch reuses it instead of stepping further.
         assert!(launcher.stop(7, "VRChat", &logger));
-        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            false,
+            &logger,
+        );
         let mut pairs: Vec<(u16, u16)> =
             launcher.vrchat_instance_ports.values().copied().collect();
         pairs.sort();
         assert_eq!(pairs, vec![(9000, 9001), (9100, 9101)]);
         launcher.stop_all(&logger);
+    }
+
+    #[test]
+    fn instance_numbers_take_the_smallest_free_number() {
+        assert_eq!(next_instance_number(&[]), 1);
+        assert_eq!(next_instance_number(&[1]), 2);
+        assert_eq!(next_instance_number(&[1, 2]), 3);
+        // A number is free again once its instance is gone.
+        assert_eq!(next_instance_number(&[2]), 1);
+        assert_eq!(next_instance_number(&[1, 3]), 2);
+        assert_eq!(next_instance_number(&[3, 2]), 1);
+    }
+
+    #[test]
+    fn launch_origin_names_the_preset_and_flags_custom_options() {
+        let defaults = VrchatArgs::default();
+        let custom = VrchatArgs {
+            desktop_mode: true,
+            ..VrchatArgs::default()
+        };
+        // A preset launch carries the preset's name, whatever its
+        // options are.
+        assert_eq!(
+            vrchat_launch_origin(Some("Evening"), &custom, &defaults),
+            VrchatLaunchOrigin::Preset("Evening".to_string())
+        );
+        assert_eq!(
+            vrchat_launch_origin(Some("Evening"), &defaults, &defaults),
+            VrchatLaunchOrigin::Preset("Evening".to_string())
+        );
+        // Without a preset, options differing from the saved
+        // settings are custom; the settings themselves are not.
+        assert_eq!(
+            vrchat_launch_origin(None, &custom, &defaults),
+            VrchatLaunchOrigin::Custom
+        );
+        assert_eq!(
+            vrchat_launch_origin(None, &defaults, &defaults),
+            VrchatLaunchOrigin::Default
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vrchat_instances_are_numbered_and_stop_individually() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        let args = VrchatArgs {
+            extra_args: "30".to_string(),
+            ..VrchatArgs::default()
+        };
+        let ports = VrchatPortContext::default();
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Preset("Alpha".to_string()),
+            &[],
+            false,
+            &logger,
+        );
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Custom,
+            &[],
+            false,
+            &logger,
+        );
+
+        // Both instances are listed in launch order, numbered,
+        // with their ports and origins recorded.
+        let instances = launcher.vrchat_instances();
+        assert_eq!(instances.len(), 2);
+        assert_eq!(instances[0].number, 1);
+        assert_eq!(instances[1].number, 2);
+        assert_eq!(instances[0].ports, Some((9000, 9001)));
+        assert_eq!(
+            instances[0].origin,
+            VrchatLaunchOrigin::Preset("Alpha".to_string())
+        );
+        assert_eq!(instances[1].origin, VrchatLaunchOrigin::Custom);
+        assert!(instances[0].pid.is_some());
+        // The start lines carry the numbers the rows show.
+        let log = logger.snapshot().join("\n");
+        assert!(log.contains("[VRChat #1]"), "log was: {log}");
+        assert!(log.contains("[VRChat #2]"), "log was: {log}");
+
+        // Stopping the first instance by its own id leaves the
+        // second one tracked under its number — even though the
+        // first instance holds the entry's id, whose aggregate
+        // stop would have acted on the newest instead.
+        let first_id = instances[0].id;
+        let second_id = instances[1].id;
+        assert!(launcher.stop_vrchat_instance(first_id, &logger));
+        assert!(!launcher.is_running(first_id));
+        assert!(launcher.is_running(second_id));
+        let instances = launcher.vrchat_instances();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].number, 2);
+
+        // A new launch takes the freed number, listed after the
+        // survivor in launch order.
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            false,
+            &logger,
+        );
+        let instances = launcher.vrchat_instances();
+        assert_eq!(instances.len(), 2);
+        assert_eq!(instances[0].number, 2);
+        assert_eq!(instances[1].number, 1);
+        assert_eq!(instances[1].origin, VrchatLaunchOrigin::Default);
+
+        // The entry's aggregate stop still acts on the newest
+        // instance: the one just launched, not the survivor.
+        assert!(launcher.stop(7, "VRChat", &logger));
+        let instances = launcher.vrchat_instances();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].number, 2);
+        launcher.stop_all(&logger);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vrchat_instance_keeps_its_number_while_its_adoption_waits() {
+        // A bootstrapper that exits at once: a copy of sleep
+        // under the bootstrapper's name (it rejects the launch
+        // arguments and exits immediately, which is all this
+        // test needs).
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("sleep must exist for the process tests");
+        let dir = std::env::temp_dir().join(format!(
+            "vrc-ignition-adoption-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bootstrapper_path = dir.join("launch.exe");
+        std::fs::copy(sleep, &bootstrapper_path).expect("copy sleep");
+        let bootstrapper = bootstrapper_path.to_string_lossy().to_string();
+
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        let args = VrchatArgs::default();
+        let ports = VrchatPortContext::default();
+        // The freshly copied file can refuse its first exec
+        // ("Text file busy") on this filesystem: retry the
+        // launch until one spawn is tracked. A failed spawn
+        // records nothing, so the successful one still takes #1.
+        let spawn_deadline = Instant::now() + Duration::from_secs(30);
+        while !launcher.is_running(7) && Instant::now() < spawn_deadline {
+            launcher.start_vrchat(
+                7,
+                &bootstrapper,
+                &args,
+                &ports,
+                VrchatLaunchOrigin::Default,
+                &[],
+                false,
+                &logger,
+            );
+            if !launcher.is_running(7) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        assert!(launcher.is_running(7), "log was: {:?}", logger.snapshot());
+        // Poll until the bootstrapper's exit opens the adoption
+        // window.
+        let adopt_deadline = Instant::now() + Duration::from_secs(30);
+        while launcher.vrchat_adoptions.len() != 1 && Instant::now() < adopt_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
+        }
+        assert_eq!(
+            launcher.vrchat_adoptions.len(),
+            1,
+            "log was: {:?}",
+            logger.snapshot()
+        );
+        let instances = launcher.vrchat_instances();
+        // The instance is still listed under its number, in the
+        // starting state, with no game process id yet.
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].number, 1);
+        assert_eq!(instances[0].state, VrchatInstanceState::Starting);
+        assert_eq!(instances[0].pid, None);
+
+        // Stopping the instance cancels its pending adoption and
+        // the listing empties.
+        assert!(launcher.stop_vrchat_instance(7, &logger));
+        assert!(launcher.vrchat_instances().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -2507,11 +3014,29 @@ mod tests {
             app_ports: vec![],
         };
         // One instance running with the configured pair.
-        launcher.start_vrchat(7, "sleep", &args, &ports, &[], false, &logger);
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            false,
+            &logger,
+        );
         assert_eq!(launcher.vrchat_instance_ports.len(), 1);
         // The bootstrapper is busy: the second launch waits, and
         // no ports are allocated for it yet.
-        launcher.start_vrchat(7, &bootstrapper, &args, &ports, &[], true, &logger);
+        launcher.start_vrchat(
+            7,
+            &bootstrapper,
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            true,
+            &logger,
+        );
         assert_eq!(launcher.vrchat_instance_ports.len(), 1);
         // The bootstrapper clears and the launch fires: its ports
         // are allocated now, against the running instance.

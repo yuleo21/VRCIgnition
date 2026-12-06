@@ -26,7 +26,7 @@ use crate::config::{
 };
 use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
-use crate::launcher::{Launcher, VrchatPortContext};
+use crate::launcher::{vrchat_launch_origin, Launcher, VrchatLaunchOrigin, VrchatPortContext};
 use crate::logger::Logger;
 use crate::model::{AutomationDraft, DestinationEntry};
 use crate::platform;
@@ -722,6 +722,12 @@ impl OscRelayApp {
     fn flush_config_save(&mut self) {
         if self.save_deadline.take().is_some() {
             self.save_current_config();
+            // The saved VRChat settings are the editor's now;
+            // keep the in-memory copy at what was saved, so the
+            // launch-origin comparison (launch_vrchat_with's
+            // callers) judges against the current saved settings,
+            // not the ones loaded at startup.
+            self.config.vrchat.args = self.vrchat_editor.args.clone();
         }
     }
 
@@ -917,8 +923,15 @@ impl OscRelayApp {
     /// while the EAC bootstrapper is busy (see launcher.rs). A
     /// tracked launch uses the detected exe; when no exe was
     /// found, the steam:// protocol is used and the launch is not
-    /// tracked.
-    fn launch_vrchat_with(&mut self, args: &VrchatArgs, context: &str) {
+    /// tracked. The origin records how the launch was set up —
+    /// the preset it came from, or how its options compare to the
+    /// saved settings — and is shown on the instance's panel row.
+    fn launch_vrchat_with(
+        &mut self,
+        args: &VrchatArgs,
+        origin: VrchatLaunchOrigin,
+        context: &str,
+    ) {
         // Redetect in case VRChat was installed or moved since the
         // last detection.
         self.refresh_vrchat_detection();
@@ -941,6 +954,7 @@ impl OscRelayApp {
                     &exe_str,
                     args,
                     &ports,
+                    origin,
                     &status.vrchat_pids,
                     status.bootstrapper_running || status.vrchat_starting,
                     &self.logger,
@@ -1027,7 +1041,10 @@ impl OscRelayApp {
                     .push_back((entry.config.id.clone(), context.clone()));
             }
         }
-        self.launch_vrchat_with(&args, &context);
+        // A preset launch is recorded under its preset's name, so
+        // the instance's panel row names the setup it runs with.
+        let origin = vrchat_launch_origin(Some(&profile.name), &args, &self.config.vrchat.args);
+        self.launch_vrchat_with(&args, origin, &context);
     }
 
     /// Starts the next queued preset app that is not already
@@ -1768,6 +1785,7 @@ impl eframe::App for OscRelayApp {
         let mut profile_actions: Vec<PendingProfileAction> = Vec::new();
         let mut launch_manual = false;
         let mut stop_vrchat = false;
+        let mut stop_vrchat_instance: Option<u64> = None;
         let mut launch_default_profile = false;
         let mut remove_idx: Option<usize> = None;
         let mut start_idx: Option<usize> = None;
@@ -1815,6 +1833,7 @@ impl eframe::App for OscRelayApp {
                         &mut profile_actions,
                         &mut launch_manual,
                         &mut stop_vrchat,
+                        &mut stop_vrchat_instance,
                         &mut launch_default_profile,
                     );
                     ui.horizontal(|ui| {
@@ -2206,10 +2225,18 @@ impl eframe::App for OscRelayApp {
         if launch_manual {
             let args = self.vrchat_editor.args.clone();
             let context = i18n::t("ctx.vrchat_launch").to_string();
-            self.launch_vrchat_with(&args, &context);
+            // The panel launch runs with the editor's options;
+            // against the saved settings that is the default
+            // launch, or a custom one while the editor holds
+            // unsaved changes.
+            let origin = vrchat_launch_origin(None, &args, &self.config.vrchat.args);
+            self.launch_vrchat_with(&args, origin, &context);
         }
         if stop_vrchat {
             self.launcher.stop(VRCHAT_ENTRY_ID, "VRChat", &self.logger);
+        }
+        if let Some(id) = stop_vrchat_instance {
+            self.launcher.stop_vrchat_instance(id, &self.logger);
         }
         if launch_default_profile {
             match self.config.vrchat_profiles.iter().position(|p| p.is_default) {
