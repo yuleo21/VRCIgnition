@@ -1343,16 +1343,14 @@ impl OscRelayApp {
             .iter()
             .map(|d| (d.id, &d.config))
             .collect();
-        crate::automation::apply_trigger_action(
-            &mut self.trigger_scheduler,
-            &mut self.launcher,
-            &self.logger,
-            self.config.listen_port,
-            &entries,
-            entry_id,
-            action,
-            context,
-        );
+        let mut env = crate::automation::AutomationEnv {
+            scheduler: &mut self.trigger_scheduler,
+            launcher: &mut self.launcher,
+            logger: &self.logger,
+            listen_port: self.config.listen_port,
+            entries: &entries,
+        };
+        crate::automation::apply_trigger_action(&mut env, entry_id, action, context);
     }
 
     /// The scheduler's clock: time since this app started, passed
@@ -1408,13 +1406,16 @@ impl OscRelayApp {
             .iter()
             .map(|d| (d.id, &d.config))
             .collect();
+        let mut env = crate::automation::AutomationEnv {
+            scheduler: &mut self.trigger_scheduler,
+            launcher: &mut self.launcher,
+            logger: &self.logger,
+            listen_port: self.config.listen_port,
+            entries: &entries,
+        };
         if any_transition {
             crate::automation::handle_trigger_transition(
-                &mut self.trigger_scheduler,
-                &mut self.launcher,
-                &self.logger,
-                self.config.listen_port,
-                &entries,
+                &mut env,
                 TriggerSource::Hmd,
                 was_hmd,
                 status.hmd_connected,
@@ -1423,11 +1424,7 @@ impl OscRelayApp {
                 now,
             );
             crate::automation::handle_trigger_transition(
-                &mut self.trigger_scheduler,
-                &mut self.launcher,
-                &self.logger,
-                self.config.listen_port,
-                &entries,
+                &mut env,
                 TriggerSource::SteamVr,
                 was_steamvr,
                 status.steamvr_running,
@@ -1436,11 +1433,7 @@ impl OscRelayApp {
                 now,
             );
             crate::automation::handle_trigger_transition(
-                &mut self.trigger_scheduler,
-                &mut self.launcher,
-                &self.logger,
-                self.config.listen_port,
-                &entries,
+                &mut env,
                 TriggerSource::VrChat,
                 was_vrchat,
                 status.vrchat_running,
@@ -1450,42 +1443,11 @@ impl OscRelayApp {
             );
         }
         if has_rules {
-            crate::automation::evaluate_condition_rules(
-                &mut self.trigger_scheduler,
-                &mut self.launcher,
-                &self.logger,
-                self.config.listen_port,
-                &entries,
-                status.source_states(),
-                now,
-            );
+            crate::automation::evaluate_condition_rules(&mut env, status.source_states(), now);
         }
-        if self.trigger_scheduler.has_pending_actions() {
-            for item in self.trigger_scheduler.take_due(now) {
-                crate::automation::apply_trigger_action(
-                    &mut self.trigger_scheduler,
-                    &mut self.launcher,
-                    &self.logger,
-                    self.config.listen_port,
-                    &entries,
-                    item.entry_id,
-                    item.action,
-                    Some(&item.context),
-                );
-            }
-            for item in self.trigger_scheduler.take_due_rules(now) {
-                crate::automation::apply_trigger_action(
-                    &mut self.trigger_scheduler,
-                    &mut self.launcher,
-                    &self.logger,
-                    self.config.listen_port,
-                    &entries,
-                    item.entry_id,
-                    item.action,
-                    Some(&item.context),
-                );
-            }
-            if let Some(delay) = self.trigger_scheduler.next_delay(now) {
+        if env.scheduler.has_pending_actions() {
+            crate::automation::fire_due(&mut env, now);
+            if let Some(delay) = env.scheduler.next_delay(now) {
                 ctx.request_repaint_after(delay);
             }
         }

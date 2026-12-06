@@ -329,12 +329,15 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         );
         let now = started_at.elapsed();
 
+        let mut env = crate::automation::AutomationEnv {
+            scheduler: &mut scheduler,
+            launcher: &mut launcher,
+            logger: &logger,
+            listen_port: settings.listen_port,
+            entries: &entries,
+        };
         crate::automation::handle_trigger_transition(
-            &mut scheduler,
-            &mut launcher,
-            &logger,
-            settings.listen_port,
-            &entries,
+            &mut env,
             TriggerSource::Hmd,
             previous.hmd,
             status.hmd_connected,
@@ -343,11 +346,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             now,
         );
         crate::automation::handle_trigger_transition(
-            &mut scheduler,
-            &mut launcher,
-            &logger,
-            settings.listen_port,
-            &entries,
+            &mut env,
             TriggerSource::SteamVr,
             previous.steamvr,
             status.steamvr_running,
@@ -356,11 +355,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             now,
         );
         crate::automation::handle_trigger_transition(
-            &mut scheduler,
-            &mut launcher,
-            &logger,
-            settings.listen_port,
-            &entries,
+            &mut env,
             TriggerSource::VrChat,
             previous.vrchat,
             status.vrchat_running,
@@ -370,40 +365,9 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         );
         previous = status.source_states();
 
-        crate::automation::evaluate_condition_rules(
-            &mut scheduler,
-            &mut launcher,
-            &logger,
-            settings.listen_port,
-            &entries,
-            status.source_states(),
-            now,
-        );
+        crate::automation::evaluate_condition_rules(&mut env, status.source_states(), now);
 
-        for item in scheduler.take_due(now) {
-            crate::automation::apply_trigger_action(
-                &mut scheduler,
-                &mut launcher,
-                &logger,
-                settings.listen_port,
-                &entries,
-                item.entry_id,
-                item.action,
-                Some(&item.context),
-            );
-        }
-        for item in scheduler.take_due_rules(now) {
-            crate::automation::apply_trigger_action(
-                &mut scheduler,
-                &mut launcher,
-                &logger,
-                settings.listen_port,
-                &entries,
-                item.entry_id,
-                item.action,
-                Some(&item.context),
-            );
-        }
+        crate::automation::fire_due(&mut env, now);
 
         update_no_packet_hint(
             &mut relay,
