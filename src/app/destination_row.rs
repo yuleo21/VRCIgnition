@@ -70,7 +70,14 @@ pub(super) fn show_destination(
         ui.horizontal(|ui| {
             let use_osc = entry.config.use_osc;
             ui.checkbox(&mut entry.selected, "")
-                .on_hover_text(i18n::t("row.select_hover"));
+                .on_hover_text(i18n::t("row.select_hover"))
+                .widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Checkbox,
+                        true,
+                        i18n::t("row.select_hover"),
+                    )
+                });
 
             ui.label(i18n::t("row.name"));
 
