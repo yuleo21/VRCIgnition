@@ -169,7 +169,7 @@ pub struct OscRelayApp {
     // renders from this copy rather than polling the watcher
     // again, so a painted frame shows exactly the state its
     // trigger evaluation acted on.
-    frame_hmd_status: HmdStatus,
+    frame_hmd_status: Arc<HmdStatus>,
     // The registered apps' ports, rebuilt only when a port or the
     // app set changes (refresh_cached_app_ports checks). Poll and
     // launch paths read this instead of rebuilding the list.
@@ -450,7 +450,7 @@ impl OscRelayApp {
             relay,
             launcher: Launcher::default(),
             watcher,
-            frame_hmd_status: HmdStatus::default(),
+            frame_hmd_status: Arc::new(HmdStatus::default()),
             cached_app_ports,
             last_poll_exits_at: None,
             last_hmd_connected,
@@ -1647,7 +1647,7 @@ impl eframe::App for OscRelayApp {
         // handling below, the process poll, the trigger decisions
         // and the frame ui() paints all work from it.
         let status = self.watcher.status();
-        self.frame_hmd_status = status.clone();
+        self.frame_hmd_status = Arc::clone(&status);
 
         // With minimize-to-tray on, a window close hands the runtime
         // to the lightweight process. If a delayed action is pending

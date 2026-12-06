@@ -116,7 +116,7 @@ impl HmdStatus {
 }
 
 pub struct HmdWatcher {
-    status: Arc<Mutex<HmdStatus>>,
+    status: Arc<Mutex<Arc<HmdStatus>>>,
     first_poll_complete: Arc<AtomicBool>,
     stop_tx: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<()>>,
@@ -125,7 +125,7 @@ pub struct HmdWatcher {
 impl HmdWatcher {
     pub fn start(interval_ms: u64, logger: Logger, repaint_ctx: Option<egui::Context>) -> Self {
         let interval = Duration::from_millis(interval_ms.max(100));
-        let status = Arc::new(Mutex::new(HmdStatus::default()));
+        let status = Arc::new(Mutex::new(Arc::new(HmdStatus::default())));
         let shared_status = Arc::clone(&status);
         let first_poll_complete = Arc::new(AtomicBool::new(false));
         let shared_first_poll_complete = Arc::clone(&first_poll_complete);
@@ -153,11 +153,11 @@ impl HmdWatcher {
         }
     }
 
-    pub fn status(&self) -> HmdStatus {
+    pub fn status(&self) -> Arc<HmdStatus> {
         self.status
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|_| Arc::new(HmdStatus::default()))
     }
 
     /// Waits briefly for the first OS process/device poll. Runtime
@@ -189,7 +189,7 @@ impl Drop for HmdWatcher {
 fn watch_loop(
     interval: Duration,
     stop_rx: mpsc::Receiver<()>,
-    shared_status: Arc<Mutex<HmdStatus>>,
+    shared_status: Arc<Mutex<Arc<HmdStatus>>>,
     first_poll_complete: Arc<AtomicBool>,
     logger: Logger,
     repaint_ctx: Option<egui::Context>,
@@ -207,7 +207,7 @@ fn watch_loop(
 
         if next != prev {
             if let Ok(mut guard) = shared_status.lock() {
-                *guard = next.clone();
+                *guard = Arc::new(next.clone());
             }
 
             if !prev.hmd_connected && next.hmd_connected {
