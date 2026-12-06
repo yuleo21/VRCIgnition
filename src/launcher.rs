@@ -100,6 +100,18 @@ struct ManagedProcess {
     elevated: bool,
 }
 
+/// The log line for a process that exited, from its poll result:
+/// the exit line carrying its status, or the bare error text.
+fn exit_log_message(name: &str, result: Result<String, String>) -> String {
+    match result {
+        Ok(status) => i18n::tf(
+            "log.launcher.exited",
+            &[("name", name), ("status", &status)],
+        ),
+        Err(err) => format!("[{name}] {err}"),
+    }
+}
+
 /// The localized exit-status text both process backends report:
 /// the code in the locale's words, or the unknown word when the
 /// code could not be read (the process has still exited; naming
@@ -406,6 +418,134 @@ struct VrchatAdoption {
     deadline: Instant,
 }
 
+/// How long Stop waits for VRChat to exit on its own after its
+/// window was asked to close, before the hard stop takes over.
+/// VRChat's own shutdown (world unload, log flush, SteamVR
+/// teardown) takes seconds, not tens of seconds.
+const VRCHAT_GRACEFUL_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// The facts the main-window choice judges, gathered from one of
+/// a process's top-level windows by the thin Win32 layer. Kept as
+/// plain data so the choice itself is a pure function with tests.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct WindowCandidate {
+    /// The window handle, as usize like the other handle stores.
+    hwnd: usize,
+    /// IsWindowVisible.
+    visible: bool,
+    /// GetWindow(GW_OWNER) is non-null: a dialog or popup owned by
+    /// another window. Closing one of those does not end the app.
+    owned: bool,
+}
+
+/// Chooses the window a graceful close is posted to: the first
+/// visible unowned window, else the first unowned window, else
+/// none. A process with no unowned top-level window cannot be
+/// asked to close and is stopped the hard way at once.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pick_main_window(candidates: &[WindowCandidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .find(|w| w.visible && !w.owned)
+        .or_else(|| candidates.iter().find(|w| !w.owned))
+        .map(|w| w.hwnd)
+}
+
+/// What one graceful-stop poll does, decided from the deadline,
+/// the time, and whether the process is still tracked. An exit
+/// wins over the deadline: a process that is gone when the poll
+/// runs is finished, even if the wait has just run out.
+#[derive(Debug, PartialEq, Eq)]
+enum GracefulStopDecision {
+    Finish,
+    ForceStop,
+    Wait,
+}
+
+fn graceful_stop_decision(
+    deadline: Instant,
+    now: Instant,
+    still_tracked: bool,
+) -> GracefulStopDecision {
+    match (still_tracked, now >= deadline) {
+        (false, _) => GracefulStopDecision::Finish,
+        (true, true) => GracefulStopDecision::ForceStop,
+        (true, false) => GracefulStopDecision::Wait,
+    }
+}
+
+/// How beginning a graceful stop went.
+enum GracefulBegin {
+    /// The process had already exited on its own; its line is
+    /// logged and the entry is cleared, exactly as the hard stop
+    /// reports that case.
+    AlreadyExited,
+    /// The close was posted; the wait runs to its deadline.
+    Waiting,
+    /// No window to ask, or the ask failed: stop the hard way.
+    Unavailable,
+}
+
+/// A VRChat stop that asked the game window to close and is
+/// waiting for the process to exit on its own. The process stays
+/// tracked while the wait runs; the exit poll finishes the stop,
+/// and the hard stop takes over at the deadline.
+struct VrchatGracefulStop {
+    id: u64,
+    deadline: Instant,
+}
+
+/// Asks a process's main window to close (WM_CLOSE) and reports
+/// whether the ask was posted. False when the process has no
+/// window to ask: the caller then stops it the hard way.
+#[cfg(windows)]
+fn post_close_request(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
+        WM_CLOSE,
+    };
+
+    struct EnumState {
+        pid: u32,
+        windows: Vec<WindowCandidate>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut EnumState);
+        let mut window_pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut window_pid) };
+        if window_pid == state.pid {
+            state.windows.push(WindowCandidate {
+                hwnd: hwnd as usize,
+                visible: unsafe { IsWindowVisible(hwnd) } != 0,
+                owned: !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null(),
+            });
+        }
+        1
+    }
+
+    let mut state = EnumState {
+        pid,
+        windows: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_proc),
+            &mut state as *mut EnumState as LPARAM,
+        )
+    };
+    let Some(hwnd) = pick_main_window(&state.windows) else {
+        return false;
+    };
+    (unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) }) != 0
+}
+
+#[cfg(not(windows))]
+fn post_close_request(_pid: u32) -> bool {
+    false
+}
+
 #[derive(Default)]
 pub struct Launcher {
     processes: HashMap<u64, ManagedProcess>,
@@ -417,12 +557,35 @@ pub struct Launcher {
     /// A VRChat launch waiting for its game process (see
     /// VrchatAdoption). At most one launch can be in this state.
     vrchat_adoption: Option<VrchatAdoption>,
+    /// The entry started as VRChat (through start_vrchat, or
+    /// reattached after a handoff and marked): its stop is the
+    /// graceful one. Cleared when the entry leaves tracking.
+    vrchat_entry: Option<u64>,
+    /// A graceful stop in progress for the VRChat entry (see
+    /// VrchatGracefulStop). At most one stop can be in this state.
+    vrchat_graceful_stop: Option<VrchatGracefulStop>,
 }
 
 impl Launcher {
     pub fn is_running(&self, id: u64) -> bool {
         self.processes.contains_key(&id)
             || self.vrchat_adoption.as_ref().is_some_and(|a| a.id == id)
+    }
+
+    /// Whether a graceful stop is in progress for the entry: its
+    /// window was asked to close and its exit is still pending.
+    pub fn is_stopping(&self, id: u64) -> bool {
+        self.vrchat_graceful_stop
+            .as_ref()
+            .is_some_and(|s| s.id == id)
+    }
+
+    /// Marks a reattached entry as the VRChat entry, so its stop
+    /// is the graceful one like a launch through start_vrchat.
+    /// Called by the handoff restore paths for the process they
+    /// adopted as VRChat.
+    pub fn mark_vrchat_entry(&mut self, id: u64) {
+        self.vrchat_entry = Some(id);
     }
 
     pub fn has_running(&self) -> bool {
@@ -437,14 +600,7 @@ impl Launcher {
         let mut finished = Vec::new();
         for (&id, proc) in &mut self.processes {
             if let Some(result) = proc.poll_exit() {
-                let msg = match result {
-                    Ok(status) => i18n::tf(
-                        "log.launcher.exited",
-                        &[("name", &proc.name), ("status", &status)],
-                    ),
-                    Err(err) => format!("[{}] {err}", proc.name),
-                };
-                finished.push((id, msg));
+                finished.push((id, exit_log_message(&proc.name, result)));
             }
         }
         for (id, msg) in finished {
@@ -462,6 +618,16 @@ impl Launcher {
                 continue;
             }
             logger.push(msg);
+            // The entry is gone: its VRChat markers go with it. A
+            // graceful stop waiting on this exit is finished by it
+            // — the line above is the process's own exit line,
+            // with its real exit code, as the stop intended.
+            if self.vrchat_entry == Some(id) {
+                self.vrchat_entry = None;
+            }
+            if self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id) {
+                self.vrchat_graceful_stop = None;
+            }
         }
 
         if let Some(adoption) = self.vrchat_adoption.take() {
@@ -488,6 +654,34 @@ impl Launcher {
                 AdoptionDecision::Wait => self.vrchat_adoption = Some(adoption),
             }
         }
+
+        if let Some(pending) = self.vrchat_graceful_stop.take() {
+            let still_tracked = self.processes.contains_key(&pending.id);
+            match graceful_stop_decision(pending.deadline, Instant::now(), still_tracked) {
+                // The exit above already logged the process's own
+                // exit line; the stop is done.
+                GracefulStopDecision::Finish => {}
+                // The wait ran out with the process still running:
+                // the hard stop takes over, exactly as a stop
+                // before the graceful path existed.
+                GracefulStopDecision::ForceStop => {
+                    let name = self.tracked_name(pending.id);
+                    self.stop_hard(pending.id, &name, logger);
+                }
+                GracefulStopDecision::Wait => self.vrchat_graceful_stop = Some(pending),
+            }
+        }
+    }
+
+    /// The tracked name of an entry, for log lines written where
+    /// the caller did not supply one. Only the VRChat entry can
+    /// need this (the graceful stop's fallback), so an untracked
+    /// id falls back to its name.
+    fn tracked_name(&self, id: u64) -> String {
+        self.processes
+            .get(&id)
+            .map(|proc| proc.name.clone())
+            .unwrap_or_else(|| "VRChat".to_string())
     }
 
     pub fn start(&mut self, id: u64, cfg: &DestinationConfig, listen_port: u16, logger: &Logger) {
@@ -586,10 +780,11 @@ impl Launcher {
     }
 
     /// Starts VRChat.exe directly with a prebuilt argument list. The
-    /// process is tracked under `id` like any launched app, so Stop
-    /// uses the same job-object tree kill. When the target is the
-    /// EAC bootstrapper (launch.exe), the entry is marked: the
-    /// bootstrapper exits as soon as it has started the game, and
+    /// process is tracked under `id` like any launched app, and the
+    /// entry is marked as the VRChat entry: its Stop is the graceful
+    /// one (see stop). When the target is the EAC bootstrapper
+    /// (launch.exe), the entry is also marked as the bootstrapper:
+    /// the bootstrapper exits as soon as it has started the game, and
     /// that exit opens the adoption window (see poll_exits) instead
     /// of ending the launch.
     pub fn start_vrchat(&mut self, id: u64, exe: &str, args: &[String], logger: &Logger) {
@@ -602,8 +797,11 @@ impl Launcher {
         }
         let working_dir = default_working_dir(exe);
         self.spawn_direct(id, "VRChat", exe, args, working_dir.as_deref(), logger);
-        if self.processes.contains_key(&id) && is_bootstrapper_path(exe) {
-            self.vrchat_bootstrapper = Some(id);
+        if self.processes.contains_key(&id) {
+            self.vrchat_entry = Some(id);
+            if is_bootstrapper_path(exe) {
+                self.vrchat_bootstrapper = Some(id);
+            }
         }
     }
 
@@ -782,9 +980,21 @@ impl Launcher {
 
     /// Stops every process this launcher started and still tracks.
     pub fn stop_all(&mut self, logger: &Logger) {
+        // The VRChat entry stops through its graceful path even
+        // here: stop_all runs on the way out (app exit, headless
+        // shutdown), where no exit poll runs again, so its wait is
+        // finished synchronously instead of being left pending.
+        let vrchat = self.vrchat_entry.filter(|&id| {
+            self.processes.contains_key(&id)
+                || self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id)
+        });
+        if let Some(id) = vrchat {
+            self.stop_vrchat(id, logger);
+        }
         let targets: Vec<(u64, String)> = self
             .running_ids()
             .into_iter()
+            .filter(|&id| Some(id) != self.vrchat_entry)
             .filter_map(|id| self.processes.get(&id).map(|proc| (id, proc.name.clone())))
             .collect();
         for (id, name) in targets {
@@ -794,10 +1004,12 @@ impl Launcher {
 
     /// Stops one tracked process. Returns true when the app ended
     /// up stopped: terminated by this call, or already exited on
-    /// its own. Returns false when the app was not tracked, and
-    /// when the stop failed — in that case the process stays
-    /// tracked, so it is not counted as stopped anywhere and Stop
-    /// can be retried.
+    /// its own. For the VRChat entry, a graceful stop this call
+    /// begins also counts (see below): the exit poll finishes it,
+    /// with the hard stop at the deadline. Returns false when the
+    /// app was not tracked, and when the stop failed — in that
+    /// case the process stays tracked, so it is not counted as
+    /// stopped anywhere and Stop can be retried.
     pub fn stop(&mut self, id: u64, name: &str, logger: &Logger) -> bool {
         // A VRChat launch still waiting for its game process has no
         // process to terminate yet: stopping cancels the adoption.
@@ -805,6 +1017,9 @@ impl Launcher {
         // like a launch through the Steam protocol.
         if self.vrchat_adoption.as_ref().is_some_and(|a| a.id == id) {
             let adoption = self.vrchat_adoption.take().expect("checked above");
+            if self.vrchat_entry == Some(id) {
+                self.vrchat_entry = None;
+            }
             logger.push(i18n::tf(
                 "log.launcher.stopped",
                 &[("name", name), ("path", &adoption.game_exe)],
@@ -812,6 +1027,111 @@ impl Launcher {
             return true;
         }
 
+        // The VRChat entry is asked to close first, so its exit
+        // reads as a normal quit to other tools instead of a crash.
+        // Every other entry stops the hard way at once, as before.
+        if self.vrchat_entry == Some(id) && self.processes.contains_key(&id) {
+            if self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id) {
+                // Stop pressed again during the wait: force the
+                // hard stop now instead of waiting out the deadline.
+                self.vrchat_graceful_stop = None;
+            } else {
+                match self.begin_graceful_stop(id, name, logger) {
+                    GracefulBegin::AlreadyExited | GracefulBegin::Waiting => return true,
+                    GracefulBegin::Unavailable => {}
+                }
+            }
+        }
+        self.stop_hard(id, name, logger)
+    }
+
+    /// Begins the VRChat entry's graceful stop: asks the game
+    /// process's main window to close and starts the wait the exit
+    /// poll finishes (see poll_exits). A process that already
+    /// exited on its own is reported the same way the hard stop
+    /// reports that case.
+    fn begin_graceful_stop(&mut self, id: u64, name: &str, logger: &Logger) -> GracefulBegin {
+        let Some(proc) = self.processes.get_mut(&id) else {
+            return GracefulBegin::Unavailable;
+        };
+        if let Some(status) = proc.exited_status() {
+            self.processes.remove(&id);
+            if self.vrchat_entry == Some(id) {
+                self.vrchat_entry = None;
+            }
+            logger.push(i18n::tf(
+                "log.launcher.already_exited",
+                &[("name", name), ("status", &status)],
+            ));
+            return GracefulBegin::AlreadyExited;
+        }
+        let pid = proc.pid();
+        if !post_close_request(pid) {
+            return GracefulBegin::Unavailable;
+        }
+        self.vrchat_graceful_stop = Some(VrchatGracefulStop {
+            id,
+            deadline: Instant::now() + VRCHAT_GRACEFUL_STOP_WAIT,
+        });
+        logger.push(i18n::tf(
+            "log.launcher.close_requested",
+            &[("name", name)],
+        ));
+        GracefulBegin::Waiting
+    }
+
+    /// Stops the VRChat entry completely, waiting out the graceful
+    /// window on the spot: used by stop_all, whose callers are on
+    /// their way out, so no exit poll will run again to finish a
+    /// wait begun here. The wait is the same one stop begins,
+    /// polled in short sleeps; the hard stop follows if the
+    /// process outlives it.
+    fn stop_vrchat(&mut self, id: u64, logger: &Logger) -> bool {
+        let name = self.tracked_name(id);
+        if !self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id) {
+            match self.begin_graceful_stop(id, &name, logger) {
+                GracefulBegin::AlreadyExited => return true,
+                GracefulBegin::Waiting => {}
+                GracefulBegin::Unavailable => return self.stop_hard(id, &name, logger),
+            }
+        }
+        let deadline = self
+            .vrchat_graceful_stop
+            .as_ref()
+            .map(|s| s.deadline)
+            .expect("the wait is in progress");
+        loop {
+            let result = self
+                .processes
+                .get_mut(&id)
+                .and_then(|proc| proc.poll_exit());
+            match result {
+                Some(result) => {
+                    self.processes.remove(&id);
+                    self.vrchat_graceful_stop = None;
+                    if self.vrchat_entry == Some(id) {
+                        self.vrchat_entry = None;
+                    }
+                    logger.push(exit_log_message(&name, result));
+                    return true;
+                }
+                None => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        self.vrchat_graceful_stop = None;
+        self.stop_hard(id, &name, logger)
+    }
+
+    /// The hard stop every entry except VRChat gets, and VRChat's
+    /// fallback: terminate the tracked process (its whole job tree
+    /// where it has one) and log the outcome. A failed stop puts
+    /// the process back under tracking.
+    fn stop_hard(&mut self, id: u64, name: &str, logger: &Logger) -> bool {
         let Some(mut proc) = self.processes.remove(&id) else {
             return false;
         };
@@ -848,11 +1168,19 @@ impl Launcher {
                 }
             }
         };
-        // The entry is gone for good: a bootstrapper marker left
-        // behind would misread the next launch under the same id.
-        // A failed stop reinserts the process and keeps the marker.
-        if stopped && self.vrchat_bootstrapper == Some(id) {
-            self.vrchat_bootstrapper = None;
+        // The entry is gone for good: markers left behind would
+        // misread the next launch under the same id. A failed stop
+        // reinserts the process and keeps the markers.
+        if stopped {
+            if self.vrchat_bootstrapper == Some(id) {
+                self.vrchat_bootstrapper = None;
+            }
+            if self.vrchat_entry == Some(id) {
+                self.vrchat_entry = None;
+            }
+            if self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id) {
+                self.vrchat_graceful_stop = None;
+            }
         }
         stopped
     }
@@ -1218,6 +1546,78 @@ mod tests {
         assert_eq!(
             adoption_decision(now - Duration::from_secs(1), now, None),
             AdoptionDecision::Expire
+        );
+    }
+
+    fn window(hwnd: usize, visible: bool, owned: bool) -> WindowCandidate {
+        WindowCandidate {
+            hwnd,
+            visible,
+            owned,
+        }
+    }
+
+    #[test]
+    fn main_window_choice_prefers_a_visible_unowned_window() {
+        // The visible main window wins over an invisible unowned
+        // one listed before it, and over owned popups.
+        let candidates = [
+            window(10, false, false),
+            window(11, true, true),
+            window(12, true, false),
+        ];
+        assert_eq!(pick_main_window(&candidates), Some(12));
+        // The first visible unowned window wins when several fit.
+        let candidates = [window(20, true, false), window(21, true, false)];
+        assert_eq!(pick_main_window(&candidates), Some(20));
+    }
+
+    #[test]
+    fn main_window_choice_falls_back_to_an_unowned_window() {
+        // Nothing visible: an unowned window still takes the close
+        // (a minimized main window is invisible but unowned).
+        let candidates = [window(10, false, true), window(11, false, false)];
+        assert_eq!(pick_main_window(&candidates), Some(11));
+    }
+
+    #[test]
+    fn main_window_choice_skips_owned_windows() {
+        // Owned windows alone cannot be asked to close the app.
+        let candidates = [window(10, true, true), window(11, false, true)];
+        assert_eq!(pick_main_window(&candidates), None);
+        assert_eq!(pick_main_window(&[]), None);
+    }
+
+    #[test]
+    fn graceful_stop_finishes_when_the_process_exits() {
+        let now = Instant::now();
+        // Exited inside the wait.
+        assert_eq!(
+            graceful_stop_decision(now + VRCHAT_GRACEFUL_STOP_WAIT, now, false),
+            GracefulStopDecision::Finish
+        );
+        // An exit noticed as the wait runs out still finishes the
+        // stop: the process is gone, so there is nothing to force.
+        assert_eq!(
+            graceful_stop_decision(now, now, false),
+            GracefulStopDecision::Finish
+        );
+    }
+
+    #[test]
+    fn graceful_stop_waits_then_forces_the_hard_stop() {
+        let now = Instant::now();
+        assert_eq!(
+            graceful_stop_decision(now + VRCHAT_GRACEFUL_STOP_WAIT, now, true),
+            GracefulStopDecision::Wait
+        );
+        assert_eq!(
+            graceful_stop_decision(now, now, true),
+            GracefulStopDecision::ForceStop
+        );
+        assert_eq!(
+            graceful_stop_decision(now - Duration::from_secs(1), now, true),
+            GracefulStopDecision::ForceStop
         );
     }
 

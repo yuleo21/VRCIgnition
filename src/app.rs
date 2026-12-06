@@ -588,14 +588,21 @@ impl OscRelayApp {
                 }
             };
 
-            if let Err(error) =
-                self.launcher
-                    .adopt_existing(runtime_id, *pid, name, exe_path, job_name.clone())
+            match self
+                .launcher
+                .adopt_existing(runtime_id, *pid, name, exe_path, job_name.clone())
             {
-                self.logger.push(i18n::tf(
-                    "log.launcher.handoff_adopt_failed",
-                    &[("pid", &pid.to_string()), ("error", &error)],
-                ));
+                Ok(()) => {
+                    if matches!(id, HandoffEntryId::VrChat) {
+                        self.launcher.mark_vrchat_entry(runtime_id);
+                    }
+                }
+                Err(error) => {
+                    self.logger.push(i18n::tf(
+                        "log.launcher.handoff_adopt_failed",
+                        &[("pid", &pid.to_string()), ("error", &error)],
+                    ));
+                }
             }
         }
     }

@@ -19,9 +19,15 @@ impl OscRelayApp {
         launch_default_profile: &mut bool,
     ) {
         let tracked = self.launcher.is_running(VRCHAT_ENTRY_ID);
+        let stopping = self.launcher.is_stopping(VRCHAT_ENTRY_ID);
         ui.horizontal(|ui| {
             ui.strong("VRChat");
-            if hmd_status.vrchat_running {
+            if stopping {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 170, 60),
+                    i18n::t("common.stopping"),
+                );
+            } else if hmd_status.vrchat_running {
                 ui.colored_label(
                     egui::Color32::from_rgb(80, 200, 120),
                     i18n::t("common.running"),

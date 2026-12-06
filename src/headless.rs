@@ -153,13 +153,18 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
                     (destination.name.clone(), destination.exe_path.clone())
                 }
             };
-            if let Err(error) =
-                launcher.adopt_existing(runtime_id, *pid, name, exe_path, job_name.clone())
-            {
-                logger.push(i18n::tf(
-                    "log.launcher.handoff_adopt_failed",
-                    &[("pid", &pid.to_string()), ("error", &error)],
-                ));
+            match launcher.adopt_existing(runtime_id, *pid, name, exe_path, job_name.clone()) {
+                Ok(()) => {
+                    if matches!(entry_id, HandoffEntryId::VrChat) {
+                        launcher.mark_vrchat_entry(runtime_id);
+                    }
+                }
+                Err(error) => {
+                    logger.push(i18n::tf(
+                        "log.launcher.handoff_adopt_failed",
+                        &[("pid", &pid.to_string()), ("error", &error)],
+                    ));
+                }
             }
         }
     }
