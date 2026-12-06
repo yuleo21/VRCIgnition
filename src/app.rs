@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 mod destination_row;
+mod theme;
 mod top_panel;
 mod update_flow;
 mod vrchat_panel;
 
 use self::destination_row::{section_drop, show_destination};
+use self::theme::{status_color, status_label, Status};
 use self::update_flow::{UpdateEvent, UpdateState};
 use crate::fonts::setup_fonts;
 

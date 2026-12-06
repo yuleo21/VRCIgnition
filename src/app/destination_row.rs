@@ -112,15 +112,12 @@ pub(super) fn show_destination(
                     if ui.button(i18n::t("common.stop")).clicked() {
                         actions.stop = true;
                     }
-                    ui.colored_label(
-                        egui::Color32::from_rgb(80, 200, 120),
-                        i18n::t("common.running"),
-                    );
+                    status_label(ui, Status::Running, i18n::t("common.running"));
                 } else {
                     if ui.button(i18n::t("common.start")).clicked() {
                         actions.start = true;
                     }
-                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.stopped"));
+                    status_label(ui, Status::Stopped, i18n::t("common.stopped"));
                 }
 
                 ui.separator();

@@ -43,8 +43,9 @@ impl OscRelayApp {
                             .fallback_ephemeral_port
                             .map(|p| p.to_string())
                             .unwrap_or_else(|| "?".to_string());
-                        ui.colored_label(
-                            egui::Color32::from_rgb(80, 200, 120),
+                        status_label(
+                            ui,
+                            Status::Running,
                             i18n::tf("top.running_fallback", &[("port", &ephemeral)]),
                         );
                         if let Some(stage) = discovery_stage {
@@ -56,16 +57,13 @@ impl OscRelayApp {
                             self.start_relay_flow();
                         }
                     } else {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(80, 200, 120),
-                            i18n::t("common.running"),
-                        );
+                        status_label(ui, Status::Running, i18n::t("common.running"));
                     }
                 } else {
                     if ui.button(i18n::t("top.start_relay")).clicked() {
                         self.start_relay_flow();
                     }
-                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.stopped"));
+                    status_label(ui, Status::Stopped, i18n::t("common.stopped"));
                 }
 
                 ui.separator();
@@ -87,31 +85,25 @@ impl OscRelayApp {
                         }
                         None => i18n::t("common.connected").to_string(),
                     };
-                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), text);
+                    status_label(ui, Status::Connected, text);
                 } else {
-                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_connected"));
+                    status_label(ui, Status::NotConnected, i18n::t("common.not_connected"));
                 }
 
                 ui.separator();
                 ui.label("SteamVR");
                 if hmd_status.steamvr_running {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(80, 200, 120),
-                        i18n::t("common.running"),
-                    );
+                    status_label(ui, Status::Running, i18n::t("common.running"));
                 } else {
-                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
+                    status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
                 }
 
                 ui.separator();
                 ui.label("VRChat");
                 if hmd_status.vrchat_running {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(80, 200, 120),
-                        i18n::t("common.running"),
-                    );
+                    status_label(ui, Status::Running, i18n::t("common.running"));
                 } else {
-                    ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
+                    status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
                 }
             });
 
@@ -391,8 +383,9 @@ impl OscRelayApp {
             match banner {
                 UpdateBanner::Available(version) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(80, 200, 120),
+                        status_label(
+                            ui,
+                            Status::Running,
                             i18n::tf("update.available", &[("version", &version)]),
                         );
                         if ui.button(i18n::t("update.now")).clicked() {

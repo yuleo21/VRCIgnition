@@ -25,20 +25,14 @@ impl OscRelayApp {
         ui.horizontal(|ui| {
             ui.strong("VRChat");
             if stopping {
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 170, 60),
-                    i18n::t("common.stopping"),
-                );
+                status_label(ui, Status::Stopping, i18n::t("common.stopping"));
             } else if hmd_status.vrchat_running {
-                ui.colored_label(
-                    egui::Color32::from_rgb(80, 200, 120),
-                    i18n::t("common.running"),
-                );
+                status_label(ui, Status::Running, i18n::t("common.running"));
                 if !tracked {
                     ui.label(egui::RichText::new(i18n::t("vrchat.not_tracked")).weak());
                 }
             } else {
-                ui.colored_label(egui::Color32::GRAY, i18n::t("common.not_running"));
+                status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
             }
             if ui
                 .button(i18n::t("vrchat.launch"))
@@ -77,10 +71,7 @@ impl OscRelayApp {
                 ui.strong(format!("VRChat #{}", instance.number));
                 match instance.state {
                     crate::launcher::VrchatInstanceState::Running => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(80, 200, 120),
-                            i18n::t("common.running"),
-                        );
+                        status_label(ui, Status::Running, i18n::t("common.running"));
                         if let Some(pid) = instance.pid {
                             ui.label(i18n::tf(
                                 "vrchat.instance_pid",
@@ -92,10 +83,7 @@ impl OscRelayApp {
                         ui.label(i18n::t("vrchat.instance_starting"));
                     }
                     crate::launcher::VrchatInstanceState::Stopping => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(230, 170, 60),
-                            i18n::t("common.stopping"),
-                        );
+                        status_label(ui, Status::Stopping, i18n::t("common.stopping"));
                     }
                 }
                 if let Some((in_port, out_port)) = instance.ports {
@@ -586,7 +574,7 @@ pub(super) fn show_vrchat_args_editor(
                 || !crate::relay::is_local_host(out_ip, local_ip)
             {
                 ui.colored_label(
-                    egui::Color32::from_rgb(230, 170, 60),
+                    status_color(ui, Status::Warning),
                     i18n::tf(
                         "args.osc_mismatch",
                         &[
