@@ -893,7 +893,7 @@ impl OscRelayApp {
     /// register it (canceling adds nothing); elsewhere, add a blank entry
     /// as before.
     fn add_app_from_dialog(&mut self) {
-        if let Some(path) = pick_file_dialog() {
+        if let Some(path) = pick_file_dialog(self.tray_channel.main_hwnd.load(Ordering::SeqCst)) {
             let cfg = destination_from_file(&path, self.next_available_port());
             self.add_destination(cfg);
             return;
@@ -1285,6 +1285,7 @@ impl OscRelayApp {
             // Reorder acts on the whole list, not the visible section.
             let can_move_up = idx > 0;
             let can_move_down = idx + 1 < self.destinations.len();
+            let owner_hwnd = self.tray_channel.main_hwnd.load(Ordering::SeqCst);
             let entry = &mut self.destinations[idx];
             let actions = show_destination(
                 ui,
@@ -1293,6 +1294,7 @@ impl OscRelayApp {
                 is_proc_running,
                 can_move_up,
                 can_move_down,
+                owner_hwnd,
             );
             row_rects.push((entry_id, actions.rect));
             if actions.changed {
@@ -2835,9 +2837,12 @@ fn destination_from_file(path: &Path, port: u16) -> DestinationConfig {
 }
 
 /// Native open-file dialog (all files). Windows only; returns None on
-/// other platforms and when the user cancels.
+/// other platforms and when the user cancels. `owner_hwnd` is the main
+/// window handle, so the dialog stays in front of it and the main
+/// window is disabled while it is open; 0 (not known yet) leaves the
+/// dialog unowned.
 #[cfg(windows)]
-fn pick_file_dialog() -> Option<PathBuf> {
+fn pick_file_dialog(owner_hwnd: usize) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
         OPENFILENAMEW,
@@ -2847,6 +2852,7 @@ fn pick_file_dialog() -> Option<PathBuf> {
     let filter: Vec<u16> = "All Files (*.*)\0*.*\0\0".encode_utf16().collect();
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner_hwnd as windows_sys::Win32::Foundation::HWND;
     ofn.lpstrFilter = filter.as_ptr();
     ofn.lpstrFile = buffer.as_mut_ptr();
     ofn.nMaxFile = buffer.len() as u32;
@@ -2859,6 +2865,6 @@ fn pick_file_dialog() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn pick_file_dialog() -> Option<PathBuf> {
+fn pick_file_dialog(_owner_hwnd: usize) -> Option<PathBuf> {
     None
 }

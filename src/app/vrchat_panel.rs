@@ -135,7 +135,9 @@ impl OscRelayApp {
                 self.refresh_vrchat_detection();
             }
             if ui.button(i18n::t("common.browse")).clicked() {
-                if let Some(path) = pick_file_dialog() {
+                if let Some(path) =
+                    pick_file_dialog(self.tray_channel.main_hwnd.load(Ordering::SeqCst))
+                {
                     self.config.vrchat.exe_path_override = path.to_string_lossy().to_string();
                     self.refresh_vrchat_detection();
                     *config_dirty = true;

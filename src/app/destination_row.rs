@@ -58,6 +58,7 @@ pub(super) fn show_destination(
     is_proc_running: bool,
     can_move_up: bool,
     can_move_down: bool,
+    owner_hwnd: usize,
 ) -> DestinationUiActions {
     let mut actions = DestinationUiActions::default();
 
@@ -245,7 +246,7 @@ pub(super) fn show_destination(
                     .on_hover_text(i18n::t("row.browse_hover"))
                     .clicked()
                 {
-                    if let Some(path) = pick_file_dialog() {
+                    if let Some(path) = pick_file_dialog(owner_hwnd) {
                         retarget_entry_file(entry, &path);
                         actions.changed = true;
                     }
