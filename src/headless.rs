@@ -54,7 +54,9 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     // The event is manual-reset, so a Setup request arriving just before
     // this thread begins waiting remains available to the watcher.
     let stop_requested = Arc::new(AtomicBool::new(false));
-    if !instance::spawn_headless_exit_request_watcher(Arc::clone(&stop_requested)) {
+    let exit_watcher_active =
+        instance::spawn_headless_exit_request_watcher(Arc::clone(&stop_requested));
+    if !exit_watcher_active {
         logger.push(i18n::t("log.instance.exit_event_failed"));
     }
 
@@ -101,7 +103,10 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         return Err(message);
     }
     if handoff.is_none()
-        && decide_headless_flow(exit_request_pending(&stop_requested), false) == HeadlessFlow::Stop
+        && decide_headless_flow(
+            exit_request_pending(&stop_requested, exit_watcher_active),
+            false,
+        ) == HeadlessFlow::Stop
     {
         logger.push(i18n::t("log.headless.stopped"));
         return Ok(());
@@ -175,7 +180,11 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
 
     // Keep startup ordering aligned with the GUI: the relay comes up
     // before any app that may read its OSC ports from launch arguments.
-    if decide_headless_flow(exit_request_pending(&stop_requested), false) != HeadlessFlow::Stop {
+    if decide_headless_flow(
+        exit_request_pending(&stop_requested, exit_watcher_active),
+        false,
+    ) != HeadlessFlow::Stop
+    {
         match handoff.as_ref() {
             Some(state) => match state.relay_mode {
                 Some(RelayMode::Fixed) => start_relay_on_launch(&settings, &mut relay, &logger),
@@ -190,8 +199,10 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     }
     if handoff.is_none() {
         for (index, destination) in settings.destinations.iter().enumerate() {
-            if decide_headless_flow(exit_request_pending(&stop_requested), false)
-                == HeadlessFlow::Stop
+            if decide_headless_flow(
+                exit_request_pending(&stop_requested, exit_watcher_active),
+                false,
+            ) == HeadlessFlow::Stop
             {
                 break;
             }
@@ -244,7 +255,10 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         .collect();
 
     loop {
-        if decide_headless_flow(exit_request_pending(&stop_requested), false) == HeadlessFlow::Stop
+        if decide_headless_flow(
+            exit_request_pending(&stop_requested, exit_watcher_active),
+            false,
+        ) == HeadlessFlow::Stop
         {
             break;
         }
@@ -256,8 +270,10 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             gui_wait_logged = true;
         }
         if gui_request_pending && !scheduler.has_pending_actions() {
-            if decide_headless_flow(exit_request_pending(&stop_requested), true)
-                == HeadlessFlow::Stop
+            if decide_headless_flow(
+                exit_request_pending(&stop_requested, exit_watcher_active),
+                true,
+            ) == HeadlessFlow::Stop
             {
                 break;
             }
@@ -282,8 +298,10 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             };
             match instance::spawn_after_current_exit(false, &state) {
                 Ok(()) => {
-                    if decide_headless_flow(exit_request_pending(&stop_requested), true)
-                        == HeadlessFlow::Stop
+                    if decide_headless_flow(
+                        exit_request_pending(&stop_requested, exit_watcher_active),
+                        true,
+                    ) == HeadlessFlow::Stop
                     {
                         stop_requested.store(true, Ordering::SeqCst);
                     } else {
@@ -409,7 +427,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     // A request may arrive just after the child was spawned. Keep the
     // normal shutdown path in that case; the child also opened the same
     // latched event before waiting for this process to exit.
-    if exit_request_pending(&stop_requested) {
+    if exit_request_pending(&stop_requested, exit_watcher_active) {
         transition_to_gui = false;
     }
     if settings.stop_apps_on_exit && !transition_to_gui {
@@ -475,8 +493,13 @@ fn runtime_entry_id(index: usize) -> u64 {
     index as u64 + 1
 }
 
-fn exit_request_pending(stop_requested: &AtomicBool) -> bool {
-    if stop_requested.load(Ordering::SeqCst) || instance::exit_request_is_signaled() {
+fn exit_request_pending(stop_requested: &AtomicBool, exit_watcher_active: bool) -> bool {
+    // The watcher thread sets stop_requested when the event fires, so
+    // the event itself is only polled directly when that thread could
+    // not be started.
+    if stop_requested.load(Ordering::SeqCst)
+        || (!exit_watcher_active && instance::exit_request_is_signaled())
+    {
         stop_requested.store(true, Ordering::SeqCst);
         true
     } else {
