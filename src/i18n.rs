@@ -186,12 +186,11 @@ pub fn tf(key: &'static str, args: &[(&str, &str)]) -> String {
     out
 }
 
-/// Every key the code may look up, in the locale file's order.
 /// Every key the code can look up, in one list. A unit test checks
 /// that the shipped locale contains all of them (and no extras),
 /// so a renamed or dropped key fails the test suite instead of
 /// silently showing the raw key in the UI. Used by the tests.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const KEYS: &[&str] = &[
     "apps.add",
     "apps.clear_selection",
