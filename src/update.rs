@@ -372,17 +372,24 @@ fn http_open(url: &str) -> Result<HttpRequest, String> {
     if session.is_null() {
         return Err(last_error("WinHttpOpen"));
     }
+    // The request struct owns the handles from here on (its Drop
+    // skips null handles), so a failed step just returns and lets
+    // the drop close whatever was opened.
+    let mut opened = HttpRequest {
+        session,
+        connection: std::ptr::null_mut(),
+        request: std::ptr::null_mut(),
+    };
     let host_w = wide(&host);
-    let connection = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
-    if connection.is_null() {
-        unsafe { windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(session) };
+    opened.connection = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
+    if opened.connection.is_null() {
         return Err(last_error("WinHttpConnect"));
     }
     let verb = wide("GET");
     let path_w = wide(&path);
-    let request = unsafe {
+    opened.request = unsafe {
         WinHttpOpenRequest(
-            connection,
+            opened.connection,
             verb.as_ptr(),
             path_w.as_ptr(),
             std::ptr::null(),
@@ -391,18 +398,9 @@ fn http_open(url: &str) -> Result<HttpRequest, String> {
             WINHTTP_FLAG_SECURE,
         )
     };
-    if request.is_null() {
-        unsafe {
-            windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(connection);
-            windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(session);
-        }
+    if opened.request.is_null() {
         return Err(last_error("WinHttpOpenRequest"));
     }
-    let opened = HttpRequest {
-        session,
-        connection,
-        request,
-    };
     if unsafe {
         WinHttpSendRequest(
             opened.request,
@@ -484,13 +482,10 @@ fn http_open_download(
     let request = http_open(url)?;
     let status = query_number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
     let total = query_number(&request, WINHTTP_QUERY_CONTENT_LENGTH).map(u64::from);
-    // The reader borrows the request; leak the request into the
-    // closure's owner by moving it in.
-    let request = Some(request);
-    let reader = move || -> Result<Vec<u8>, String> {
-        let req = request.as_ref().expect("request alive");
-        read_chunk(req)
-    };
+    // The reader owns the request: moving it into the closure
+    // keeps the handles alive for exactly the download's lifetime,
+    // and its drop closes them when the reader goes away.
+    let reader = move || read_chunk(&request);
     Ok((status, total, Box::new(reader)))
 }
 
