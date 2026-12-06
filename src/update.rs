@@ -187,20 +187,51 @@ fn parse_release(release: &serde_json::Value, current_version: &str) -> Option<R
 /// names. This is a truncation/corruption check, not a signature
 /// verification.
 pub fn verify_installer(path: &Path, expected_size: Option<u64>) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
+    let len = metadata.len();
     if let Some(expected) = expected_size {
-        if bytes.len() as u64 != expected {
+        if len != expected {
             return false;
         }
     }
-    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+    if len < 0x40 {
         return false;
     }
-    let pe_offset =
-        u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
-    bytes.len() >= pe_offset + 4 && &bytes[pe_offset..pe_offset + 4] == b"PE\0\0"
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 0x40];
+    if file.read_exact(&mut header).is_err() || &header[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as u64;
+    if len < pe_offset + 4 || file.seek(SeekFrom::Start(pe_offset)).is_err() {
+        return false;
+    }
+    let mut signature = [0u8; 4];
+    file.read_exact(&mut signature).is_ok() && &signature == b"PE\0\0"
+}
+
+/// The largest release response body `read_body` accepts. The
+/// release list is a few kilobytes; the cap only stops a broken
+/// or hostile response from growing the buffer without limit.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Appends one chunk to a response body, rejecting the body once
+/// it would pass `MAX_BODY_BYTES`. Split out of `read_body` so the
+/// cap is testable without a Windows request handle.
+pub fn append_body_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), String> {
+    if body.len() + chunk.len() > MAX_BODY_BYTES {
+        return Err(format!(
+            "response body exceeds the {MAX_BODY_BYTES} byte limit"
+        ));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Fetches the release list over HTTPS. Blocking; call from a
@@ -499,7 +530,7 @@ fn read_body(request: &HttpRequest) -> Result<Vec<u8>, String> {
         if chunk.is_empty() {
             break;
         }
-        body.extend_from_slice(&chunk);
+        append_body_chunk(&mut body, &chunk)?;
     }
     Ok(body)
 }
@@ -710,5 +741,20 @@ mod tests {
         std::fs::write(&path, b"hello").expect("rewrite");
         assert!(!verify_installer(&path, None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_accumulation_enforces_the_size_cap() {
+        let mut body = Vec::new();
+        let chunk = vec![0u8; MAX_BODY_BYTES / 2];
+        append_body_chunk(&mut body, &chunk).expect("first half fits");
+        append_body_chunk(&mut body, &chunk).expect("second half reaches the cap exactly");
+        assert_eq!(body.len(), MAX_BODY_BYTES);
+        // One more byte is over the cap, and the body is unchanged.
+        assert!(append_body_chunk(&mut body, &[0]).is_err());
+        assert_eq!(body.len(), MAX_BODY_BYTES);
+        // A single chunk larger than the cap is rejected outright.
+        let oversized = vec![0u8; MAX_BODY_BYTES + 1];
+        assert!(append_body_chunk(&mut Vec::new(), &oversized).is_err());
     }
 }
