@@ -25,21 +25,25 @@
 //! import, would escape the scan, so do not write those.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 struct Locale {
     code: &'static str,
     json: &'static str,
+    table: OnceLock<HashMap<&'static str, &'static str>>,
 }
 
-const LOCALES: &[Locale] = &[
+static LOCALES: [Locale; 2] = [
     Locale {
         code: "en",
         json: include_str!("../locales/en.json"),
+        table: OnceLock::new(),
     },
     Locale {
         code: "ja",
         json: include_str!("../locales/ja.json"),
+        table: OnceLock::new(),
     },
 ];
 
@@ -47,32 +51,39 @@ const LOCALES: &[Locale] = &[
 /// language resolution returns it when nothing else decides.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
-static TABLES: OnceLock<std::sync::Mutex<HashMap<&'static str, &'static HashMap<String, String>>>> =
-    OnceLock::new();
-static ACTIVE_LANGUAGE: RwLock<&'static str> = RwLock::new(DEFAULT_LANGUAGE);
+/// Index into LOCALES of the default language.
+const DEFAULT_INDEX: usize = 0;
+
+/// Index into LOCALES of the active language. A plain atomic,
+/// so a lookup reads it without taking any lock.
+static ACTIVE_LANGUAGE: AtomicUsize = AtomicUsize::new(DEFAULT_INDEX);
+
+fn language_index(code: &str) -> Option<usize> {
+    LOCALES.iter().position(|locale| locale.code == code)
+}
 
 /// One locale's parsed table, parsed on first use and kept for
-/// the process's life (the parsed map is leaked to give it a
-/// 'static lifetime). Only the languages actually looked up are
-/// ever parsed: a run that stays in one language never pays the
-/// parse or the memory for the other.
-fn table(code: &str) -> &'static HashMap<String, String> {
-    static EMPTY: OnceLock<HashMap<String, String>> = OnceLock::new();
-    let tables = TABLES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Ok(guard) = tables.lock() {
-        if let Some(table) = guard.get(code) {
-            return table;
-        }
-    }
+/// the process's life (the parsed strings are leaked to give
+/// them a 'static lifetime). Only the languages actually looked
+/// up are ever parsed: a run that stays in one language never
+/// pays the parse or the memory for the other.
+fn table(code: &str) -> &'static HashMap<&'static str, &'static str> {
+    static EMPTY: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     let Some(locale) = LOCALES.iter().find(|locale| locale.code == code) else {
         return EMPTY.get_or_init(HashMap::new);
     };
-    let parsed: HashMap<String, String> = serde_json::from_str(locale.json).unwrap_or_default();
-    let leaked: &'static HashMap<String, String> = Box::leak(Box::new(parsed));
-    if let Ok(mut guard) = tables.lock() {
-        guard.insert(locale.code, leaked);
-    }
-    leaked
+    locale.table.get_or_init(|| {
+        let parsed: HashMap<String, String> = serde_json::from_str(locale.json).unwrap_or_default();
+        parsed
+            .into_iter()
+            .map(|(key, text)| {
+                (
+                    &*Box::leak(key.into_boxed_str()),
+                    &*Box::leak(text.into_boxed_str()),
+                )
+            })
+            .collect()
+    })
 }
 
 /// Decides the active language (SPEC 2.12). An explicit "en" or
@@ -115,21 +126,15 @@ pub fn init(language: &str) {
 /// init and at runtime by the Settings selector, whose change
 /// takes effect immediately.
 pub fn set_language(language: &str) {
-    let code = LOCALES
-        .iter()
-        .find(|locale| locale.code == language)
-        .map(|locale| locale.code)
-        .unwrap_or(DEFAULT_LANGUAGE);
-    if let Ok(mut active) = ACTIVE_LANGUAGE.write() {
-        *active = code;
-    }
+    let index = language_index(language).unwrap_or(DEFAULT_INDEX);
+    ACTIVE_LANGUAGE.store(index, Ordering::Relaxed);
 }
 
 /// The currently active language code.
 pub fn active_language() -> &'static str {
-    ACTIVE_LANGUAGE
-        .read()
-        .map(|active| *active)
+    LOCALES
+        .get(ACTIVE_LANGUAGE.load(Ordering::Relaxed))
+        .map(|locale| locale.code)
         .unwrap_or(DEFAULT_LANGUAGE)
 }
 
@@ -140,7 +145,7 @@ pub fn t(key: &'static str) -> &'static str {
     if let Some(text) = table(active).get(key) {
         return text;
     }
-    for locale in LOCALES {
+    for locale in &LOCALES {
         if locale.code == active {
             continue;
         }
@@ -151,12 +156,33 @@ pub fn t(key: &'static str) -> &'static str {
     key
 }
 
-/// `t` plus `{name}` placeholder replacement.
+/// `t` plus `{name}` placeholder replacement. The result is
+/// built in one scan of the text; a placeholder with no matching
+/// argument is left as it is.
 pub fn tf(key: &'static str, args: &[(&str, &str)]) -> String {
-    let mut out = t(key).to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    let template = t(key);
+    if args.is_empty() {
+        return template.to_string();
     }
+    let extra: usize = args.iter().map(|(_, value)| value.len()).sum();
+    let mut out = String::with_capacity(template.len() + extra);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        let name = &after[..close];
+        match args.iter().find(|(arg, _)| *arg == name) {
+            Some((_, value)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(value);
+            }
+            None => out.push_str(&rest[..open + 1 + close + 1]),
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -554,7 +580,7 @@ mod tests {
 
     #[test]
     fn locale_file_parses_and_covers_every_key() {
-        for locale in LOCALES {
+        for locale in &LOCALES {
             let table: HashMap<String, String> = serde_json::from_str(locale.json)
                 .unwrap_or_else(|err| panic!("locale {} must parse: {err}", locale.code));
             for key in KEYS {
