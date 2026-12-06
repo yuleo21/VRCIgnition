@@ -6,7 +6,7 @@ Its main design goal is minimal overhead.
 
 ## Status
 
-In development. The specification is [SPEC.md](SPEC.md). 
+In development. The specification is [SPEC.md](SPEC.md).
 
 ## Install
 
