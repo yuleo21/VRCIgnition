@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 #[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,10 +10,56 @@ use eframe::egui;
 
 const MAX_LOG_LINES: usize = 500;
 
+/// The size a log file may reach before it rotates to a ".old" file.
+pub(crate) const LOG_FILE_CAP_BYTES: u64 = 1 << 20;
+
 #[derive(Clone, Default)]
 pub struct Logger {
     inner: Arc<Mutex<LoggerInner>>,
-    file: Arc<Mutex<Option<File>>>,
+    file: Arc<Mutex<Option<LogFile>>>,
+}
+
+struct LogFile {
+    file: Option<File>,
+    path: PathBuf,
+    bytes_written: u64,
+    limit: u64,
+}
+
+impl LogFile {
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        file.write_all(line.as_bytes())?;
+        self.bytes_written = self.bytes_written.saturating_add(line.len() as u64);
+        if self.bytes_written >= self.limit {
+            self.rotate()?;
+        }
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.file = None;
+        rotate_log_file(&self.path)?;
+        self.file = Some(open_log_file(&self.path)?);
+        self.bytes_written = 0;
+        Ok(())
+    }
+}
+
+fn open_log_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    PathBuf::from(name)
+}
+
+fn rotate_log_file(path: &Path) -> io::Result<()> {
+    std::fs::rename(path, rotated_path(path))
 }
 
 struct LoggerInner {
@@ -55,17 +101,24 @@ impl Logger {
     /// Appends every subsequent log line to `path`. Used by headless
     /// mode, where there is no log panel to display the in-memory lines.
     pub fn set_log_file(&self, path: &Path) -> io::Result<()> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let bytes_written = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let file = open_log_file(path)?;
         let mut guard = self
             .file
             .lock()
             .map_err(|_| io::Error::other("logger lock poisoned"))?;
-        *guard = Some(file);
+        *guard = Some(LogFile {
+            file: Some(file),
+            path: path.to_path_buf(),
+            bytes_written,
+            limit: LOG_FILE_CAP_BYTES,
+        });
         Ok(())
     }
 
     pub fn push(&self, message: impl AsRef<str>) {
-        let line = format!("[{}] {}", current_timestamp(), message.as_ref());
+        let (time, datetime) = current_timestamps();
+        let line = format!("[{}] {}", time, message.as_ref());
         let ctx = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
@@ -78,12 +131,12 @@ impl Logger {
             }
             guard.ctx.clone()
         };
-        let file_line = format!("{line}\n");
+        let file_line = format!("[{}] {}\n", datetime, message.as_ref());
         let file_error = match self.file.lock() {
             Ok(mut guard) => {
                 let error = guard
                     .as_mut()
-                    .and_then(|file| file.write_all(file_line.as_bytes()).err());
+                    .and_then(|state| state.write_line(&file_line).err());
                 if error.is_some() {
                     *guard = None;
                 }
@@ -147,8 +200,9 @@ impl Logger {
     }
 }
 
+/// Returns the time as "HH:MM:SS" and as "YYYY-MM-DD HH:MM:SS".
 #[cfg(windows)]
-fn current_timestamp() -> String {
+fn current_timestamps() -> (String, String) {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
@@ -163,22 +217,46 @@ fn current_timestamp() -> String {
         wMilliseconds: 0,
     };
     unsafe { GetLocalTime(&mut time) };
-    format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
+    let time_text = format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond);
+    let datetime_text = format!(
+        "{:04}-{:02}-{:02} {}",
+        time.wYear, time.wMonth, time.wDay, time_text
+    );
+    (time_text, datetime_text)
 }
 
+/// Returns the time as "HH:MM:SS" and as "YYYY-MM-DD HH:MM:SS".
 #[cfg(not(windows))]
-fn current_timestamp() -> String {
+fn current_timestamps() -> (String, String) {
     // Fallback for development builds only; the app ships on Windows,
-    // where the local time above is used.
+    // where the local time above is used. This path uses UTC.
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
     let day_secs = secs % 86_400;
     let hours = day_secs / 3_600;
     let minutes = (day_secs % 3_600) / 60;
     let seconds = day_secs % 60;
-    format!("{hours:02}:{minutes:02}:{seconds:02}")
+    let (year, month, day) = civil_from_days(days);
+    let time_text = format!("{hours:02}:{minutes:02}:{seconds:02}");
+    let datetime_text = format!("{year:04}-{month:02}-{day:02} {time_text}");
+    (time_text, datetime_text)
+}
+
+#[cfg(not(windows))]
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 #[cfg(test)]
@@ -221,6 +299,76 @@ mod tests {
         let contents = std::fs::read_to_string(&path).expect("read log file");
         assert!(contents.contains("headless line"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_lines_carry_a_date_but_in_memory_lines_do_not() {
+        let path = std::env::temp_dir().join(format!(
+            "vrc_ignition_logger_date_test_{}.log",
+            std::process::id()
+        ));
+        let logger = Logger::new();
+        logger.set_log_file(&path).expect("open log file");
+        logger.push("dated line");
+
+        let memory_line = logger.snapshot()[0].clone();
+        drop(logger);
+
+        let contents = std::fs::read_to_string(&path).expect("read log file");
+        let file_line = contents.lines().next().expect("file line");
+        // File: "[YYYY-MM-DD HH:MM:SS] dated line"
+        assert!(file_line[1..5].chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(&file_line[5..6], "-");
+        assert_eq!(&file_line[8..9], "-");
+        assert!(file_line.contains("dated line"));
+        // In memory: "[HH:MM:SS] dated line", with no date.
+        assert!(!memory_line.contains('-'));
+        assert!(memory_line.contains("dated line"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rotate_log_file_renames_to_old_and_opens_fresh() {
+        let path = std::env::temp_dir().join(format!(
+            "vrc_ignition_logger_rotate_test_{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, "previous contents\n").expect("write log file");
+        rotate_log_file(&path).expect("rotate log file");
+        let old_path = rotated_path(&path);
+        assert_eq!(
+            std::fs::read_to_string(&old_path).expect("read old log"),
+            "previous contents\n"
+        );
+        assert!(!path.exists());
+        let _ = std::fs::remove_file(old_path);
+    }
+
+    #[test]
+    fn file_log_rotates_when_the_limit_is_reached() {
+        let path = std::env::temp_dir().join(format!(
+            "vrc_ignition_logger_limit_test_{}.log",
+            std::process::id()
+        ));
+        let logger = Logger::new();
+        logger.set_log_file(&path).expect("open log file");
+        if let Ok(mut guard) = logger.file.lock() {
+            if let Some(state) = guard.as_mut() {
+                state.limit = 40;
+            }
+        }
+        logger.push("first line that fills the file past the small limit");
+        logger.push("second line");
+        drop(logger);
+
+        let old_path = rotated_path(&path);
+        let old_contents = std::fs::read_to_string(&old_path).expect("read old log");
+        assert!(old_contents.contains("first line"));
+        let contents = std::fs::read_to_string(&path).expect("read log file");
+        assert!(contents.contains("second line"));
+        assert!(!contents.contains("first line"));
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(old_path);
     }
 
     #[test]

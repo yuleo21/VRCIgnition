@@ -422,7 +422,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
 }
 
 /// The size headless.log may reach before it rotates.
-const HEADLESS_LOG_CAP_BYTES: u64 = 1 << 20;
+const HEADLESS_LOG_CAP_BYTES: u64 = crate::logger::LOG_FILE_CAP_BYTES;
 
 /// Keeps one previous log: when headless.log has grown past the
 /// cap it is renamed to headless.log.old (replacing the older
