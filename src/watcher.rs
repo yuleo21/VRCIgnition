@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -68,19 +69,40 @@ pub struct HmdStatus {
     // named launch.exe would also hold launches back, until the
     // deferral bound drops them.
     pub bootstrapper_running: bool,
-    // A VRChat.exe process is still inside its startup window
-    // (VRCHAT_STARTUP_WINDOW from its creation): the game is
-    // loading EAC on its splash screen, after the bootstrapper
-    // has already exited, and the EAC single-instance restriction
-    // covers that phase too, so the launch deferral treats it as
-    // busy the same way as the bootstrapper (see launcher.rs). A
-    // game that has been running longer than the window does not
-    // set this.
-    pub vrchat_starting: bool,
+    // The newest VRChat.exe process id (the one created last),
+    // None while no client process is present. The launch
+    // deferral's busy signal works on the newest process: it is
+    // the one whose loading can still conflict with a new
+    // launch.
+    pub vrchat_newest_pid: Option<u32>,
+    // The newest VRChat.exe process's main window size in
+    // pixels, when it has a main window at all. The game has a
+    // main window from early in its loading on, so the size is
+    // the only part of the window state the busy signal can
+    // work on; it is also what the busy diagnostics report (see
+    // watch_loop).
+    pub vrchat_main_window_size: Option<(u32, u32)>,
+    // The newest VRChat.exe process's main window is up: it
+    // exists and is at least the qualifying size (see
+    // main_window_qualifies). The EAC single-instance
+    // restriction covers the game while it loads EAC on its
+    // splash screen, after the bootstrapper has already exited,
+    // so the launch deferral treats a game without a qualifying
+    // main window as busy the same way as the bootstrapper (see
+    // launcher.rs). A game whose main window is up clears this
+    // side of the busy state for good.
+    pub vrchat_main_window_ready: bool,
     pub method: Option<DetectionMethod>,
 }
 
 impl HmdStatus {
+    /// Whether the VRChat launch path is busy for the launch
+    /// deferral: a bootstrapper is running, or a game process
+    /// is present whose main window is not up yet.
+    pub fn vrchat_launch_busy(&self) -> bool {
+        self.bootstrapper_running || (self.vrchat_running && !self.vrchat_main_window_ready)
+    }
+
     /// The trigger sources' states this snapshot stands for, the
     /// form condition evaluation and the transition bookkeeping
     /// work on.
@@ -175,6 +197,10 @@ fn watch_loop(
     let mut sys = System::new();
     let mut pico_tailer = PicoLogTailer::default();
     let mut prev = HmdStatus::default();
+    // Game processes whose first observed main-window size has
+    // been logged (see below); entries leave the set when the
+    // process does, so a reused process id can log again.
+    let mut window_size_logged: HashSet<u32> = HashSet::new();
 
     loop {
         let next = poll_once(&mut sys, &mut pico_tailer);
@@ -203,6 +229,47 @@ fn watch_loop(
             } else if prev.vrchat_running && !next.vrchat_running {
                 logger.push(i18n::t("log.watcher.vrchat_exited").to_string());
             }
+
+            // Launch-path diagnostics, one line each: the reason
+            // the path stopped being busy, and the first main
+            // window size observed for a game process, whatever
+            // it is — during the splash phase the game already
+            // has a main window, so whether its size differs
+            // from the loaded game's is what the threshold is
+            // calibrated from.
+            match busy_cleared_reason(&prev, &next) {
+                Some(BusyCleared::MainWindowAppeared(width, height)) => {
+                    logger.push(i18n::tf(
+                        "log.watcher.vrchat_busy_cleared_window",
+                        &[
+                            ("width", &width.to_string()),
+                            ("height", &height.to_string()),
+                        ],
+                    ));
+                }
+                Some(BusyCleared::BootstrapperGone) => {
+                    logger
+                        .push(i18n::t("log.watcher.vrchat_busy_cleared_bootstrapper").to_string());
+                }
+                Some(BusyCleared::ProcessGone) => {
+                    logger.push(i18n::t("log.watcher.vrchat_busy_cleared_process").to_string());
+                }
+                None => {}
+            }
+            if let (Some(pid), Some(size)) = (next.vrchat_newest_pid, next.vrchat_main_window_size)
+            {
+                if window_size_logged.insert(pid) {
+                    logger.push(i18n::tf(
+                        "log.watcher.vrchat_window_size_first",
+                        &[
+                            ("pid", &pid.to_string()),
+                            ("width", &size.0.to_string()),
+                            ("height", &size.1.to_string()),
+                        ],
+                    ));
+                }
+            }
+            window_size_logged.retain(|pid| next.vrchat_pids.contains(pid));
 
             if let Some(ref ctx) = repaint_ctx {
                 ctx.request_repaint();
@@ -239,7 +306,7 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
     let mut oculus = false;
     let mut steamvr_running = false;
     let mut vrchat_pids = Vec::new();
-    let mut vrchat_newest_start: Option<u64> = None;
+    let mut vrchat_newest: Option<(u64, u32)> = None;
     let mut bootstrapper_running = false;
     let mut vd_pids = Vec::new();
 
@@ -252,13 +319,19 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
             steamvr_running = true;
         }
         if is_vrchat_process(name) {
-            vrchat_pids.push(pid.as_u32());
+            let pid_u32 = pid.as_u32();
+            vrchat_pids.push(pid_u32);
             // The creation time rides along on the same process
-            // refresh; only the newest one decides the startup
-            // window, so the rest are not kept.
+            // refresh; only the newest game process decides the
+            // launch path's busy signal, so the rest are not kept.
             let start = proc_info.start_time();
-            vrchat_newest_start =
-                Some(vrchat_newest_start.map_or(start, |newest| newest.max(start)));
+            let is_newest = match vrchat_newest {
+                Some((newest_start, _)) => start >= newest_start,
+                None => true,
+            };
+            if is_newest {
+                vrchat_newest = Some((start, pid_u32));
+            }
         }
         if is_bootstrapper_process(name) {
             bootstrapper_running = true;
@@ -289,10 +362,11 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         None
     };
 
-    let now_secs = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let vrchat_newest_pid = vrchat_newest.map(|(_, pid)| pid);
+    // The newest game process's main window, read in the same
+    // poll: its size decides whether that game is still loading
+    // (see the field docs on HmdStatus).
+    let vrchat_main_window_size = vrchat_newest_pid.and_then(crate::launcher::main_window_size);
 
     HmdStatus {
         hmd_connected: method.is_some(),
@@ -301,34 +375,69 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         vrchat_pid,
         vrchat_pids,
         bootstrapper_running,
-        vrchat_starting: vrchat_starting(vrchat_newest_start, now_secs),
+        vrchat_newest_pid,
+        vrchat_main_window_size,
+        vrchat_main_window_ready: main_window_qualifies(vrchat_main_window_size),
         method,
     }
 }
 
-/// How long after a VRChat.exe process is created it still
-/// counts as starting. The EAC single-instance restriction
-/// covers the game while it loads EAC on its splash screen,
-/// after the bootstrapper has already exited, so the launch
-/// deferral holds launches back for this long past a game
-/// process's appearance. The bound is a chosen constant
-/// covering that loading, not a measured EAC signal.
-const VRCHAT_STARTUP_WINDOW: Duration = Duration::from_secs(30);
+/// The smallest main window, in pixels, that counts as the
+/// game being up rather than still on its splash screen. A
+/// first value, to be corrected from real-machine log data:
+/// the watcher logs the first main-window size it sees for a
+/// game process, and the launcher logs the size again at
+/// adoption, so the splash phase's size and the loaded game's
+/// size can be compared (see watch_loop).
+const VRCHAT_MAIN_WINDOW_MIN_WIDTH: u32 = 640;
+const VRCHAT_MAIN_WINDOW_MIN_HEIGHT: u32 = 480;
 
-/// Whether the newest VRChat process (created at
-/// `newest_start_time`, seconds since the epoch, None while no
-/// game process is present) is still inside its startup window
-/// at `now` (same scale). A creation time in the future counts
-/// as inside: the two clock readings cannot be reconciled, and
-/// holding a launch back is the safe side. A creation time of 0
-/// (the platform could not report one) reads as long past the
-/// window, so an unmeasurable process never holds launches back
-/// for good.
-fn vrchat_starting(newest_start_time: Option<u64>, now: u64) -> bool {
-    match newest_start_time {
-        Some(start) => now.saturating_sub(start) < VRCHAT_STARTUP_WINDOW.as_secs(),
+/// Whether a main window of this size (None: the process has
+/// no main window) counts as the game being up.
+fn main_window_qualifies(size: Option<(u32, u32)>) -> bool {
+    match size {
+        Some((width, height)) => {
+            width >= VRCHAT_MAIN_WINDOW_MIN_WIDTH && height >= VRCHAT_MAIN_WINDOW_MIN_HEIGHT
+        }
         None => false,
     }
+}
+
+/// Why the VRChat launch path stopped being busy between two
+/// polls, for the one diagnostic line the watcher logs then.
+#[derive(Debug, PartialEq, Eq)]
+enum BusyCleared {
+    /// The newest game process's main window appeared, at this
+    /// pixel size.
+    MainWindowAppeared(u32, u32),
+    /// The bootstrapper exited, and nothing else held the path.
+    BootstrapperGone,
+    /// The game process that was loading exited.
+    ProcessGone,
+}
+
+/// The reason the launch path cleared between `prev` and
+/// `next`, or None when it did not clear (it was not busy, or
+/// it still is). The main window appearing is named first: it
+/// is the normal end of a load. A game process that vanished
+/// while loading is named next; what remains is the
+/// bootstrapper having been the only thing holding the path.
+fn busy_cleared_reason(prev: &HmdStatus, next: &HmdStatus) -> Option<BusyCleared> {
+    if !prev.vrchat_launch_busy() || next.vrchat_launch_busy() {
+        return None;
+    }
+    if !prev.vrchat_main_window_ready
+        && next.vrchat_main_window_ready
+        && next.vrchat_newest_pid.is_some()
+        && prev.vrchat_newest_pid == next.vrchat_newest_pid
+    {
+        let (width, height) = next.vrchat_main_window_size.unwrap_or((0, 0));
+        return Some(BusyCleared::MainWindowAppeared(width, height));
+    }
+    if prev.vrchat_running && !next.vrchat_running {
+        return Some(BusyCleared::ProcessGone);
+    }
+    Some(BusyCleared::BootstrapperGone)
 }
 
 /// Whether a process name is the VRChat client itself. The install
@@ -651,23 +760,68 @@ mod tests {
     }
 
     #[test]
-    fn vrchat_starting_inside_the_window() {
-        // Created 10 seconds ago: still loading.
-        assert!(vrchat_starting(Some(1_000), 1_010));
-        // Created in the future (clock readings disagree): the
-        // safe side is to treat it as inside.
-        assert!(vrchat_starting(Some(2_000), 1_000));
+    fn main_window_qualifies_at_the_bound() {
+        assert!(main_window_qualifies(Some((640, 480))));
+        assert!(main_window_qualifies(Some((1920, 1080))));
+        // A splash-sized window does not qualify, in either
+        // dimension, and neither does no window at all.
+        assert!(!main_window_qualifies(Some((639, 480))));
+        assert!(!main_window_qualifies(Some((640, 479))));
+        assert!(!main_window_qualifies(Some((400, 300))));
+        assert!(!main_window_qualifies(None));
+    }
+
+    fn status_with(bootstrapper: bool, pids: &[u32], size: Option<(u32, u32)>) -> HmdStatus {
+        HmdStatus {
+            vrchat_running: !pids.is_empty(),
+            vrchat_pid: pids.first().copied(),
+            vrchat_pids: pids.to_vec(),
+            vrchat_newest_pid: pids.last().copied(),
+            vrchat_main_window_size: size,
+            vrchat_main_window_ready: main_window_qualifies(size),
+            bootstrapper_running: bootstrapper,
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn vrchat_starting_after_the_window() {
-        // At the bound the window is over.
-        assert!(!vrchat_starting(Some(1_000), 1_030));
-        // A game started minutes ago never holds launches back.
-        assert!(!vrchat_starting(Some(1_000), 4_600));
-        // No game process, and an unmeasurable creation time.
-        assert!(!vrchat_starting(None, 1_000));
-        assert!(!vrchat_starting(Some(0), 1_700_000_000));
+    fn launch_busy_follows_the_bootstrapper_and_the_main_window() {
+        // No game, no bootstrapper: clear.
+        assert!(!status_with(false, &[], None).vrchat_launch_busy());
+        // A bootstrapper alone holds the path.
+        assert!(status_with(true, &[], None).vrchat_launch_busy());
+        // A game with no window yet, or only a splash window,
+        // holds it too.
+        assert!(status_with(false, &[10], None).vrchat_launch_busy());
+        assert!(status_with(false, &[10], Some((400, 300))).vrchat_launch_busy());
+        // A game whose main window is up does not.
+        assert!(!status_with(false, &[10], Some((1920, 1080))).vrchat_launch_busy());
+    }
+
+    #[test]
+    fn busy_cleared_reason_names_what_cleared() {
+        let loading = status_with(false, &[10], Some((400, 300)));
+        let up = status_with(false, &[10], Some((1920, 1080)));
+        // The normal end of a load: the main window appeared.
+        assert_eq!(
+            busy_cleared_reason(&loading, &up),
+            Some(BusyCleared::MainWindowAppeared(1920, 1080))
+        );
+        // Still busy, and never busy: no reason.
+        assert_eq!(busy_cleared_reason(&loading, &loading), None);
+        assert_eq!(busy_cleared_reason(&up, &up), None);
+        // The loading process exited instead.
+        let gone = status_with(false, &[], None);
+        assert_eq!(
+            busy_cleared_reason(&loading, &gone),
+            Some(BusyCleared::ProcessGone)
+        );
+        // The bootstrapper was the only hold on the path.
+        let held = status_with(true, &[10], Some((1920, 1080)));
+        assert_eq!(
+            busy_cleared_reason(&held, &up),
+            Some(BusyCleared::BootstrapperGone)
+        );
     }
 
     #[test]

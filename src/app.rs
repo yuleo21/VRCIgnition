@@ -1022,7 +1022,7 @@ impl OscRelayApp {
                     &ports,
                     origin,
                     &status.vrchat_pids,
-                    status.bootstrapper_running || status.vrchat_starting,
+                    status.vrchat_launch_busy(),
                     &self.logger,
                 );
             }
@@ -1645,8 +1645,7 @@ impl eframe::App for OscRelayApp {
                     self.launcher.poll_exits(
                         &self.logger,
                         &status.vrchat_pids,
-                        status.bootstrapper_running,
-                        status.vrchat_starting,
+                        status.vrchat_launch_busy(),
                         self.config.listen_port,
                         &self.registered_app_ports(),
                     );
@@ -1729,8 +1728,7 @@ impl eframe::App for OscRelayApp {
         self.launcher.poll_exits(
             &self.logger,
             &status.vrchat_pids,
-            status.bootstrapper_running,
-            status.vrchat_starting,
+            status.vrchat_launch_busy(),
             self.config.listen_port,
             &self.registered_app_ports(),
         );

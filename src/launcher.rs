@@ -446,8 +446,8 @@ const VRCHAT_LAUNCH_DEFER_WINDOW: Duration = Duration::from_secs(120);
 /// restriction to clear. Only a bootstrapper target can
 /// conflict: the restriction is single-instance, so starting a
 /// bootstrapper while the watcher reports the launch path busy —
-/// another bootstrapper running, or a game process still inside
-/// its startup window (see watcher.rs) — or while one of this
+/// another bootstrapper running, or a game process whose main
+/// window is not up yet (see watcher.rs) — or while one of this
 /// launcher's own bootstrappers is running, or while an earlier
 /// launch is already waiting, fails. A direct VRChat.exe target
 /// has no bootstrapper and always starts.
@@ -499,7 +499,7 @@ fn deferred_decision(
 /// A VRChat launch waiting for the EAC restriction to clear. The
 /// launch fires from the exit poll once the watcher reports the
 /// launch path clear — no bootstrapper, and no game process
-/// inside its startup window — and none of this launcher's own
+/// without its main window up — and none of this launcher's own
 /// bootstrappers is tracked; past the deadline it is dropped
 /// instead. The baseline of pre-existing
 /// game processes is taken when the launch actually starts, not
@@ -780,6 +780,37 @@ fn find_main_window(pid: u32) -> Option<usize> {
 
 #[cfg(not(windows))]
 fn find_main_window(_pid: u32) -> Option<usize> {
+    None
+}
+
+/// The pixel size of a process's main window — the window
+/// find_main_window picks — read from its window rectangle.
+/// None when the process has no main window, or its rectangle
+/// cannot be read. The watcher works on this to tell a game
+/// that is still loading from one whose main window is up
+/// (see watcher.rs).
+#[cfg(windows)]
+pub(crate) fn main_window_size(pid: u32) -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let hwnd = find_main_window(pid)? as HWND;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let width = rect.right.saturating_sub(rect.left).max(0) as u32;
+    let height = rect.bottom.saturating_sub(rect.top).max(0) as u32;
+    Some((width, height))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn main_window_size(_pid: u32) -> Option<(u32, u32)> {
     None
 }
 
@@ -1152,20 +1183,18 @@ impl Launcher {
     /// launch state: bootstrapper adoptions, graceful-stop waits,
     /// and deferred launches. `vrchat_game_pids` is every game
     /// process the watcher currently reports (its VRChat.exe
-    /// detection), `bootstrapper_running` is its launch.exe
-    /// presence, and `vrchat_starting` is a game process still
-    /// inside its startup window; the last two together are the
-    /// launch path's busy state for deferred launches.
+    /// detection), and `launcher_busy` is the launch path's busy
+    /// state from the same watcher — a bootstrapper running, or
+    /// a game process whose main window is not up yet; deferred
+    /// launches wait while it holds.
     pub fn poll_exits(
         &mut self,
         logger: &Logger,
         vrchat_game_pids: &[u32],
-        bootstrapper_running: bool,
-        vrchat_starting: bool,
+        launcher_busy: bool,
         listen_port: u16,
         app_ports: &[u16],
     ) {
-        let launcher_busy = bootstrapper_running || vrchat_starting;
         let mut finished = Vec::new();
         for (&id, proc) in &mut self.processes {
             if let Some(result) = proc.poll_exit() {
@@ -1226,10 +1255,26 @@ impl Launcher {
                         adoption.game_exe.clone(),
                         None,
                     ) {
-                        Ok(()) => logger.push(i18n::tf(
-                            "log.launcher.vrchat_adopted",
-                            &[("name", &display_name), ("pid", &pid.to_string())],
-                        )),
+                        Ok(()) => {
+                            logger.push(i18n::tf(
+                                "log.launcher.vrchat_adopted",
+                                &[("name", &display_name), ("pid", &pid.to_string())],
+                            ));
+                            // The adopted game's main window size,
+                            // logged with the adoption: with the
+                            // watcher's first-seen size it brackets
+                            // the loading phase, which is what the
+                            // launch deferral's qualifying window
+                            // size is calibrated from.
+                            let size = match main_window_size(pid) {
+                                Some((width, height)) => format!("{width} x {height}"),
+                                None => i18n::t("log.watcher.unknown").to_string(),
+                            };
+                            logger.push(i18n::tf(
+                                "log.launcher.vrchat_adopted_window",
+                                &[("name", &display_name), ("size", &size)],
+                            ));
+                        }
                         // The reported process is already gone (or
                         // cannot be opened): put it back and move
                         // on; the deadline still ends the window.
@@ -1276,7 +1321,7 @@ impl Launcher {
         // Deferred launches, in request order. Firing one starts
         // its bootstrapper, which the own-bootstrapper check then
         // holds the rest of the queue against until it exits and
-        // its game leaves the startup window.
+        // its game shows its main window.
         loop {
             let Some(front) = self.vrchat_deferred.front() else {
                 break;
@@ -1455,8 +1500,8 @@ impl Launcher {
     ///
     /// When the target is the EAC bootstrapper (launch.exe) and
     /// the launch path is busy — `launcher_busy` from the watcher
-    /// (a bootstrapper running, or a game process still inside
-    /// its startup window), one of this launcher's own
+    /// (a bootstrapper running, or a game process whose main
+    /// window is not up yet), one of this launcher's own
     /// bootstrappers, or an earlier deferred launch waiting —
     /// the launch is deferred instead: the EAC restriction is
     /// single-instance and a second start while it applies
@@ -2752,18 +2797,18 @@ mod tests {
         assert!(launcher.running_ids().is_empty());
         assert!(launcher.vrchat_tracked());
         // Still busy at the next poll: still waiting.
-        launcher.poll_exits(&logger, &[], true, false, 9001, &[]);
+        launcher.poll_exits(&logger, &[], true, 9001, &[]);
         assert!(launcher.vrchat_tracked());
         // The bootstrapper cleared: the launch fires. Its target
         // does not exist here, so the start fails and the queue
         // drains instead of retrying.
-        launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
+        launcher.poll_exits(&logger, &[], false, 9001, &[]);
         assert!(!launcher.vrchat_tracked());
     }
 
     #[cfg(unix)]
     #[test]
-    fn vrchat_launch_waits_out_the_startup_window() {
+    fn vrchat_launch_waits_for_the_main_window() {
         let logger = Logger::new();
         let mut launcher = Launcher::default();
         let args = VrchatArgs::default();
@@ -2779,14 +2824,14 @@ mod tests {
             &logger,
         );
         assert!(launcher.vrchat_tracked());
-        // The bootstrapper is gone, but a game process is still
-        // inside its startup window: the launch keeps waiting.
-        launcher.poll_exits(&logger, &[], false, true, 9001, &[]);
+        // The bootstrapper is gone, but a game process still
+        // has no main window up: the launch keeps waiting.
+        launcher.poll_exits(&logger, &[], true, 9001, &[]);
         assert!(launcher.vrchat_tracked());
         assert!(launcher.running_ids().is_empty());
-        // The window passed too: the launch fires (and fails on
-        // the missing target, draining the queue).
-        launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
+        // The main window is up too: the launch fires (and
+        // fails on the missing target, draining the queue).
+        launcher.poll_exits(&logger, &[], false, 9001, &[]);
         assert!(!launcher.vrchat_tracked());
     }
 
@@ -2810,7 +2855,7 @@ mod tests {
         assert!(launcher.stop(7, "VRChat", &logger));
         assert!(!launcher.vrchat_tracked());
         // Nothing fires for the cancelled launch afterwards.
-        launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
+        launcher.poll_exits(&logger, &[], false, 9001, &[]);
         assert!(launcher.running_ids().is_empty());
     }
 
@@ -3110,7 +3155,7 @@ mod tests {
         let adopt_deadline = Instant::now() + Duration::from_secs(30);
         while launcher.vrchat_adoptions.len() != 1 && Instant::now() < adopt_deadline {
             std::thread::sleep(Duration::from_millis(10));
-            launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
+            launcher.poll_exits(&logger, &[], false, 9001, &[]);
         }
         assert_eq!(
             launcher.vrchat_adoptions.len(),
@@ -3190,7 +3235,7 @@ mod tests {
         assert_eq!(launcher.vrchat_instance_ports.len(), 1);
         // The bootstrapper clears and the launch fires: its ports
         // are allocated now, against the running instance.
-        launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
+        launcher.poll_exits(&logger, &[], false, 9001, &[]);
         assert_eq!(launcher.vrchat_instance_ports.len(), 2);
         assert!(launcher
             .vrchat_instance_ports
