@@ -799,7 +799,8 @@ async fn relay_loop(
                             }
 
                             if blocked_skip {
-                                if warned_blocked.insert(target.name.clone()) {
+                                if !warned_blocked.contains(target.name.as_str()) {
+                                    warned_blocked.insert(target.name.clone());
                                     logger.push(i18n::tf(
                                         "log.relay.skip_blocked",
                                         &[
