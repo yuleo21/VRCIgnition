@@ -741,6 +741,11 @@ fn send_decisions(
         .collect()
 }
 
+/// How often the relay asks for a repaint while packets are
+/// arriving, so the received count stays current. Once per second
+/// is enough for a counter display.
+const TRAFFIC_REPAINT_INTERVAL: Duration = Duration::from_secs(1);
+
 #[allow(clippy::too_many_arguments)]
 async fn relay_loop(
     recv_socket: UdpSocket,
@@ -757,7 +762,7 @@ async fn relay_loop(
     let mut buf = vec![0u8; 65_535];
     let mut cached_targets = targets_rx.borrow_and_update().clone();
     let mut decisions = send_decisions(&cached_targets, blocked);
-    let mut last_repaint = Instant::now() - Duration::from_secs(1);
+    let mut last_repaint = Instant::now() - TRAFFIC_REPAINT_INTERVAL;
     // Send/resolve error log throttle, per destination, by index
     // into the cached targets.
     let mut last_err_log: Vec<Option<Instant>> = vec![None; cached_targets.len()];
@@ -860,7 +865,7 @@ async fn relay_loop(
                         }
 
                         if let Some(ref ctx) = repaint_ctx {
-                            if last_repaint.elapsed() >= Duration::from_millis(250) {
+                            if last_repaint.elapsed() >= TRAFFIC_REPAINT_INTERVAL {
                                 last_repaint = Instant::now();
                                 ctx.request_repaint();
                             }
