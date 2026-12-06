@@ -18,8 +18,8 @@ impl OscRelayApp {
         stop_vrchat: &mut bool,
         launch_default_profile: &mut bool,
     ) {
-        let tracked = self.launcher.is_running(VRCHAT_ENTRY_ID);
-        let stopping = self.launcher.is_stopping(VRCHAT_ENTRY_ID);
+        let tracked = self.launcher.vrchat_tracked();
+        let stopping = self.launcher.vrchat_stopping();
         ui.horizontal(|ui| {
             ui.strong("VRChat");
             if stopping {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -402,6 +402,20 @@ fn adoption_decision(
     }
 }
 
+/// The game process an adoption may take: the first process the
+/// watcher currently reports that is neither in the launch's
+/// baseline (the VRChat processes already present when the launch
+/// started, which belong to someone else's session) nor already
+/// tracked by this launcher (an earlier instance's game, or one
+/// another pending adoption in the same poll just claimed). None
+/// when every reported process is spoken for.
+fn adoption_candidate(current_pids: &[u32], baseline: &[u32], tracked: &[u32]) -> Option<u32> {
+    current_pids
+        .iter()
+        .copied()
+        .find(|pid| !baseline.contains(pid) && !tracked.contains(pid))
+}
+
 /// A VRChat launch whose bootstrapper has exited while the game
 /// process has not been adopted yet. The bootstrapper exiting is
 /// its normal hand-off to VRChat.exe, not the end of the launch, so
@@ -415,6 +429,81 @@ struct VrchatAdoption {
     /// The game exe next to the bootstrapper, named by the adopted
     /// entry and its stop log.
     game_exe: String,
+    /// The VRChat processes present when the launch started. They
+    /// are never adopted: they are not the game this launch
+    /// started, however long they stay around.
+    baseline_pids: Vec<u32>,
+    deadline: Instant,
+}
+
+/// How long a VRChat launch waits for a busy bootstrapper before
+/// it is dropped. The bootstrapper normally exits within seconds
+/// of starting its game; the bound only has to cover a slow
+/// anti-cheat start or a launch the user started elsewhere.
+const VRCHAT_LAUNCH_DEFER_WINDOW: Duration = Duration::from_secs(120);
+
+/// Whether a VRChat launch starts now or waits for the
+/// bootstrapper. Only a bootstrapper target can conflict: the
+/// bootstrapper is single-instance, so starting one while another
+/// (this launcher's, or one the watcher reports) is running, or
+/// while an earlier launch is already waiting, fails. A direct
+/// VRChat.exe target has no bootstrapper and always starts.
+#[derive(Debug, PartialEq, Eq)]
+enum VrchatLaunchDecision {
+    Start,
+    Defer,
+}
+
+fn vrchat_launch_decision(
+    bootstrapper_target: bool,
+    bootstrapper_busy: bool,
+    own_bootstrapper_running: bool,
+    queue_nonempty: bool,
+) -> VrchatLaunchDecision {
+    if bootstrapper_target && (bootstrapper_busy || own_bootstrapper_running || queue_nonempty) {
+        VrchatLaunchDecision::Defer
+    } else {
+        VrchatLaunchDecision::Start
+    }
+}
+
+/// What one deferred-launch poll does, decided from the deadline,
+/// the time, and whether a bootstrapper is still up. Expiry wins
+/// over the busy state: a request whose bound ran out while the
+/// bootstrapper stayed busy is dropped, not held longer.
+#[derive(Debug, PartialEq, Eq)]
+enum DeferredDecision {
+    Fire,
+    Drop,
+    Wait,
+}
+
+fn deferred_decision(
+    deadline: Instant,
+    now: Instant,
+    bootstrapper_busy: bool,
+    own_bootstrapper_running: bool,
+) -> DeferredDecision {
+    if now >= deadline {
+        DeferredDecision::Drop
+    } else if bootstrapper_busy || own_bootstrapper_running {
+        DeferredDecision::Wait
+    } else {
+        DeferredDecision::Fire
+    }
+}
+
+/// A VRChat launch waiting for the EAC bootstrapper to clear. The
+/// launch fires from the exit poll once no bootstrapper is
+/// reported and none of this launcher's own is tracked; past the
+/// deadline it is dropped instead. The baseline of pre-existing
+/// game processes is taken when the launch actually starts, not
+/// when it was requested, so instances that appeared during the
+/// wait are not adopted by it either.
+struct VrchatDeferredLaunch {
+    entry_id: u64,
+    exe: String,
+    args: Vec<String>,
     deadline: Instant,
 }
 
@@ -546,57 +635,153 @@ fn post_close_request(_pid: u32) -> bool {
     false
 }
 
-#[derive(Default)]
 pub struct Launcher {
     processes: HashMap<u64, ManagedProcess>,
-    /// The entry whose tracked process is the VRChat bootstrapper:
-    /// its exit opens the adoption window instead of ending the
-    /// launch. Set by start_vrchat, cleared when the entry leaves
-    /// tracking any other way.
-    vrchat_bootstrapper: Option<u64>,
-    /// A VRChat launch waiting for its game process (see
-    /// VrchatAdoption). At most one launch can be in this state.
-    vrchat_adoption: Option<VrchatAdoption>,
-    /// The entry started as VRChat (through start_vrchat, or
-    /// reattached after a handoff and marked): its stop is the
-    /// graceful one. Cleared when the entry leaves tracking.
-    vrchat_entry: Option<u64>,
-    /// A graceful stop in progress for the VRChat entry (see
-    /// VrchatGracefulStop). At most one stop can be in this state.
-    vrchat_graceful_stop: Option<VrchatGracefulStop>,
+    /// The tracked processes that are the VRChat bootstrapper,
+    /// keyed by tracking id, with the game processes that were
+    /// present when each launch started (its adoption baseline).
+    /// A bootstrapper's exit opens its adoption window instead of
+    /// ending the launch. The launch deferral keeps at most one
+    /// bootstrapper running at a time, but the tracking does not
+    /// rely on that.
+    vrchat_bootstrappers: HashMap<u64, Vec<u32>>,
+    /// VRChat launches waiting for their game process (see
+    /// VrchatAdoption). Several launches can wait at once — one
+    /// per instance — and each adopts only a process outside its
+    /// own baseline.
+    vrchat_adoptions: Vec<VrchatAdoption>,
+    /// The entries started as VRChat (through start_vrchat, or
+    /// reattached after a handoff and marked): their stop is the
+    /// graceful one. Entries leave the set when their instance
+    /// leaves tracking.
+    vrchat_entries: HashSet<u64>,
+    /// The entry id VRChat launches are requested under (the
+    /// panel's entry). Stopping it stops the newest instance,
+    /// because the panel has the one Stop for all of them.
+    vrchat_primary: Option<u64>,
+    /// The tracking ids of the VRChat instances, in launch order:
+    /// the primary entry's own id for the instance that took it,
+    /// synthetic ids for the rest. Entries are pruned lazily, when
+    /// a reader finds the instance gone.
+    vrchat_instance_order: Vec<u64>,
+    /// Graceful stops in progress (see VrchatGracefulStop), one
+    /// per instance being stopped.
+    vrchat_graceful_stops: Vec<VrchatGracefulStop>,
+    /// VRChat launches deferred while the bootstrapper is busy,
+    /// in request order. Driven by the exit poll.
+    vrchat_deferred: VecDeque<VrchatDeferredLaunch>,
+    /// The next synthetic tracking id for a VRChat instance whose
+    /// launch found the primary entry busy. Counts down from just
+    /// below the primary entry's id (u64::MAX in the app), so it
+    /// cannot collide with a registered app's runtime id.
+    next_vrchat_instance_id: u64,
+}
+
+impl Default for Launcher {
+    fn default() -> Self {
+        Self {
+            processes: HashMap::new(),
+            vrchat_bootstrappers: HashMap::new(),
+            vrchat_adoptions: Vec::new(),
+            vrchat_entries: HashSet::new(),
+            vrchat_primary: None,
+            vrchat_instance_order: Vec::new(),
+            vrchat_graceful_stops: Vec::new(),
+            vrchat_deferred: VecDeque::new(),
+            next_vrchat_instance_id: u64::MAX - 1,
+        }
+    }
 }
 
 impl Launcher {
     pub fn is_running(&self, id: u64) -> bool {
         self.processes.contains_key(&id)
-            || self.vrchat_adoption.as_ref().is_some_and(|a| a.id == id)
+            || self.vrchat_adoptions.iter().any(|a| a.id == id)
     }
 
-    /// Whether a graceful stop is in progress for the entry: its
-    /// window was asked to close and its exit is still pending.
-    pub fn is_stopping(&self, id: u64) -> bool {
-        self.vrchat_graceful_stop
-            .as_ref()
-            .is_some_and(|s| s.id == id)
+    /// Whether anything VRChat is tracked or pending under the
+    /// primary entry: an instance process, an adoption window, or
+    /// a deferred launch. The panel's tracked state reads this, so
+    /// it covers every instance, not just the one holding the
+    /// entry's own id.
+    pub fn vrchat_tracked(&self) -> bool {
+        !self.vrchat_deferred.is_empty()
+            || !self.vrchat_adoptions.is_empty()
+            || self
+                .vrchat_instance_order
+                .iter()
+                .any(|id| self.processes.contains_key(id))
     }
 
-    /// Marks a reattached entry as the VRChat entry, so its stop
+    /// Whether a graceful stop is in progress for any VRChat
+    /// instance: its window was asked to close and its exit is
+    /// still pending.
+    pub fn vrchat_stopping(&self) -> bool {
+        !self.vrchat_graceful_stops.is_empty()
+    }
+
+    /// Marks a reattached entry as a VRChat entry, so its stop
     /// is the graceful one like a launch through start_vrchat.
     /// Called by the handoff restore paths for the process they
     /// adopted as VRChat.
     pub fn mark_vrchat_entry(&mut self, id: u64) {
-        self.vrchat_entry = Some(id);
+        self.vrchat_entries.insert(id);
+        if self.vrchat_primary.is_none() {
+            self.vrchat_primary = Some(id);
+        }
+        if !self.vrchat_instance_order.contains(&id) {
+            self.vrchat_instance_order.push(id);
+        }
     }
 
     pub fn has_running(&self) -> bool {
-        !self.processes.is_empty() || self.vrchat_adoption.is_some()
+        !self.processes.is_empty() || !self.vrchat_adoptions.is_empty()
+    }
+
+    /// Drops instance-order entries whose instance is gone (its
+    /// process exited and was removed, or its adoption ended
+    /// without one), keeping the launch order of the rest.
+    fn prune_vrchat_instances(&mut self) {
+        let processes = &self.processes;
+        let adoptions = &self.vrchat_adoptions;
+        self.vrchat_instance_order.retain(|id| {
+            processes.contains_key(id) || adoptions.iter().any(|a| a.id == *id)
+        });
+    }
+
+    /// The newest tracked VRChat instance: the one a stop of the
+    /// primary entry acts on. None when no instance is tracked (a
+    /// pending adoption is not an instance yet).
+    fn newest_vrchat_instance(&mut self) -> Option<u64> {
+        self.prune_vrchat_instances();
+        self.vrchat_instance_order
+            .iter()
+            .rev()
+            .find(|id| self.processes.contains_key(id))
+            .copied()
+    }
+
+    /// Whether one of this launcher's own bootstrapper processes
+    /// is still tracked as running. The watcher reports it too,
+    /// but only on its own poll cadence; this check has no lag.
+    fn own_bootstrapper_running(&self) -> bool {
+        self.vrchat_bootstrappers
+            .keys()
+            .any(|id| self.processes.contains_key(id))
     }
 
     /// Polls tracked processes for exits and drives the VRChat
-    /// bootstrapper adoption. `vrchat_game_pid` is the game process
-    /// the watcher currently reports (its VRChat.exe detection), or
-    /// None while no game process is present.
-    pub fn poll_exits(&mut self, logger: &Logger, vrchat_game_pid: Option<u32>) {
+    /// launch state: bootstrapper adoptions, graceful-stop waits,
+    /// and deferred launches. `vrchat_game_pids` is every game
+    /// process the watcher currently reports (its VRChat.exe
+    /// detection), and `bootstrapper_running` is its launch.exe
+    /// presence.
+    pub fn poll_exits(
+        &mut self,
+        logger: &Logger,
+        vrchat_game_pids: &[u32],
+        bootstrapper_running: bool,
+    ) {
         let mut finished = Vec::new();
         for (&id, proc) in &mut self.processes {
             if let Some(result) = proc.poll_exit() {
@@ -607,32 +792,44 @@ impl Launcher {
             let Some(proc) = self.processes.remove(&id) else {
                 continue;
             };
-            if self.vrchat_bootstrapper == Some(id) {
-                self.vrchat_bootstrapper = None;
-                self.vrchat_adoption = Some(VrchatAdoption {
+            if let Some(baseline_pids) = self.vrchat_bootstrappers.remove(&id) {
+                self.vrchat_adoptions.push(VrchatAdoption {
                     id,
                     exit_message: msg,
                     game_exe: vrchat_game_exe_path(&proc.exe_path),
+                    baseline_pids,
                     deadline: Instant::now() + VRCHAT_ADOPTION_WINDOW,
                 });
                 continue;
             }
             logger.push(msg);
-            // The entry is gone: its VRChat markers go with it. A
+            // The entry is gone: its VRChat marker goes with it. A
             // graceful stop waiting on this exit is finished by it
-            // — the line above is the process's own exit line,
-            // with its real exit code, as the stop intended.
-            if self.vrchat_entry == Some(id) {
-                self.vrchat_entry = None;
-            }
-            if self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id) {
-                self.vrchat_graceful_stop = None;
-            }
+            // (the stop driver below sees the process gone) — the
+            // line above is the process's own exit line, with its
+            // real exit code, as the stop intended.
+            self.vrchat_entries.remove(&id);
         }
 
-        if let Some(adoption) = self.vrchat_adoption.take() {
-            match adoption_decision(adoption.deadline, Instant::now(), vrchat_game_pid) {
+        // Adoptions, oldest first. A process one adoption claims
+        // is tracked from then on, so the next adoption in the
+        // same poll cannot claim it too.
+        let mut idx = 0;
+        while idx < self.vrchat_adoptions.len() {
+            let tracked: Vec<u32> = self.processes.values().map(|proc| proc.pid()).collect();
+            let candidate = adoption_candidate(
+                vrchat_game_pids,
+                &self.vrchat_adoptions[idx].baseline_pids,
+                &tracked,
+            );
+            let decision = adoption_decision(
+                self.vrchat_adoptions[idx].deadline,
+                Instant::now(),
+                candidate,
+            );
+            match decision {
                 AdoptionDecision::Adopt(pid) => {
+                    let adoption = self.vrchat_adoptions.remove(idx);
                     match self.adopt_existing(
                         adoption.id,
                         pid,
@@ -645,30 +842,78 @@ impl Launcher {
                             &[("name", "VRChat"), ("pid", &pid.to_string())],
                         )),
                         // The reported process is already gone (or
-                        // cannot be opened): keep waiting; the
-                        // deadline still ends the window.
-                        Err(_) => self.vrchat_adoption = Some(adoption),
+                        // cannot be opened): put it back and move
+                        // on; the deadline still ends the window.
+                        Err(_) => {
+                            self.vrchat_adoptions.insert(idx, adoption);
+                            idx += 1;
+                        }
                     }
                 }
-                AdoptionDecision::Expire => logger.push(adoption.exit_message),
-                AdoptionDecision::Wait => self.vrchat_adoption = Some(adoption),
+                AdoptionDecision::Expire => {
+                    let adoption = self.vrchat_adoptions.remove(idx);
+                    self.vrchat_entries.remove(&adoption.id);
+                    logger.push(adoption.exit_message);
+                }
+                AdoptionDecision::Wait => idx += 1,
             }
         }
 
-        if let Some(pending) = self.vrchat_graceful_stop.take() {
+        // Graceful stops: each wait is driven against its own
+        // instance's tracked state.
+        let mut idx = 0;
+        while idx < self.vrchat_graceful_stops.len() {
+            let pending = &self.vrchat_graceful_stops[idx];
             let still_tracked = self.processes.contains_key(&pending.id);
             match graceful_stop_decision(pending.deadline, Instant::now(), still_tracked) {
                 // The exit above already logged the process's own
                 // exit line; the stop is done.
-                GracefulStopDecision::Finish => {}
+                GracefulStopDecision::Finish => {
+                    self.vrchat_graceful_stops.remove(idx);
+                }
                 // The wait ran out with the process still running:
                 // the hard stop takes over, exactly as a stop
                 // before the graceful path existed.
                 GracefulStopDecision::ForceStop => {
+                    let pending = self.vrchat_graceful_stops.remove(idx);
                     let name = self.tracked_name(pending.id);
                     self.stop_hard(pending.id, &name, logger);
                 }
-                GracefulStopDecision::Wait => self.vrchat_graceful_stop = Some(pending),
+                GracefulStopDecision::Wait => idx += 1,
+            }
+        }
+
+        // Deferred launches, in request order. Firing one starts
+        // its bootstrapper, which the own-bootstrapper check then
+        // holds the rest of the queue against until it exits.
+        loop {
+            let Some(front) = self.vrchat_deferred.front() else {
+                break;
+            };
+            match deferred_decision(
+                front.deadline,
+                Instant::now(),
+                bootstrapper_running,
+                self.own_bootstrapper_running(),
+            ) {
+                DeferredDecision::Fire => {
+                    let launch = self.vrchat_deferred.pop_front().expect("checked above");
+                    self.launch_vrchat_tracked(
+                        launch.entry_id,
+                        &launch.exe,
+                        &launch.args,
+                        vrchat_game_pids,
+                        logger,
+                    );
+                }
+                DeferredDecision::Drop => {
+                    self.vrchat_deferred.pop_front();
+                    logger.push(i18n::tf(
+                        "log.launcher.vrchat_launch_dropped",
+                        &[("name", "VRChat")],
+                    ));
+                }
+                DeferredDecision::Wait => break,
             }
         }
     }
@@ -779,28 +1024,106 @@ impl Launcher {
         }
     }
 
-    /// Starts VRChat.exe directly with a prebuilt argument list. The
-    /// process is tracked under `id` like any launched app, and the
-    /// entry is marked as the VRChat entry: its Stop is the graceful
-    /// one (see stop). When the target is the EAC bootstrapper
-    /// (launch.exe), the entry is also marked as the bootstrapper:
-    /// the bootstrapper exits as soon as it has started the game, and
-    /// that exit opens the adoption window (see poll_exits) instead
-    /// of ending the launch.
-    pub fn start_vrchat(&mut self, id: u64, exe: &str, args: &[String], logger: &Logger) {
-        if self.is_running(id) {
+    /// Starts VRChat with a prebuilt argument list, as one more
+    /// instance: a launch is never skipped for an instance already
+    /// running, whoever started it. The instance is tracked under
+    /// the entry id while that id is free, and under a synthetic
+    /// id once it is taken, so several instances are tracked side
+    /// by side; every one is a VRChat entry, with the graceful
+    /// stop (see stop). `game_pids` is the watcher's current set
+    /// of VRChat processes: it becomes the launch's adoption
+    /// baseline, so only a game process appearing after this
+    /// launch can be adopted as its own.
+    ///
+    /// When the target is the EAC bootstrapper (launch.exe) and a
+    /// bootstrapper is already running — `bootstrapper_busy` from
+    /// the watcher, one of this launcher's own, or an earlier
+    /// deferred launch waiting — the launch is deferred instead:
+    /// the bootstrapper is single-instance and a second start
+    /// while it is up fails. The exit poll fires the deferred
+    /// launch once the bootstrapper clears, or drops it at its
+    /// deadline (see poll_exits). A direct VRChat.exe target never
+    /// defers.
+    pub fn start_vrchat(
+        &mut self,
+        entry_id: u64,
+        exe: &str,
+        args: &[String],
+        game_pids: &[u32],
+        bootstrapper_busy: bool,
+        logger: &Logger,
+    ) {
+        if self.vrchat_primary.is_none() {
+            self.vrchat_primary = Some(entry_id);
+        }
+        let decision = vrchat_launch_decision(
+            is_bootstrapper_path(exe),
+            bootstrapper_busy,
+            self.own_bootstrapper_running(),
+            !self.vrchat_deferred.is_empty(),
+        );
+        if decision == VrchatLaunchDecision::Defer {
+            self.vrchat_deferred.push_back(VrchatDeferredLaunch {
+                entry_id,
+                exe: exe.to_string(),
+                args: args.to_vec(),
+                deadline: Instant::now() + VRCHAT_LAUNCH_DEFER_WINDOW,
+            });
             logger.push(i18n::tf(
-                "log.launcher.already_running",
+                "log.launcher.vrchat_launch_deferred",
                 &[("name", "VRChat")],
             ));
             return;
         }
+        self.launch_vrchat_tracked(entry_id, exe, args, game_pids, logger);
+    }
+
+    /// Spawns one VRChat instance and tracks it. The tracking id
+    /// is the entry id while it is free (no process tracked under
+    /// it, no adoption waiting for it), so the single-instance
+    /// case keeps the entry's own id — the handoff carries that
+    /// one — and a synthetic id once it is taken. A bootstrapper
+    /// spawn is marked with the launch's baseline: the
+    /// bootstrapper exits as soon as it has started the game, and
+    /// that exit opens the adoption window (see poll_exits)
+    /// instead of ending the launch.
+    fn launch_vrchat_tracked(
+        &mut self,
+        entry_id: u64,
+        exe: &str,
+        args: &[String],
+        game_pids: &[u32],
+        logger: &Logger,
+    ) {
+        let entry_free = !self.processes.contains_key(&entry_id)
+            && !self.vrchat_adoptions.iter().any(|a| a.id == entry_id);
+        let tracking_id = if entry_free {
+            entry_id
+        } else {
+            let mut candidate = self.next_vrchat_instance_id;
+            while self.processes.contains_key(&candidate)
+                || self.vrchat_adoptions.iter().any(|a| a.id == candidate)
+            {
+                candidate = candidate.wrapping_sub(1);
+            }
+            self.next_vrchat_instance_id = candidate.wrapping_sub(1);
+            candidate
+        };
         let working_dir = default_working_dir(exe);
-        self.spawn_direct(id, "VRChat", exe, args, working_dir.as_deref(), logger);
-        if self.processes.contains_key(&id) {
-            self.vrchat_entry = Some(id);
+        self.spawn_direct(
+            tracking_id,
+            "VRChat",
+            exe,
+            args,
+            working_dir.as_deref(),
+            logger,
+        );
+        if self.processes.contains_key(&tracking_id) {
+            self.vrchat_entries.insert(tracking_id);
+            self.vrchat_instance_order.push(tracking_id);
             if is_bootstrapper_path(exe) {
-                self.vrchat_bootstrapper = Some(id);
+                self.vrchat_bootstrappers
+                    .insert(tracking_id, game_pids.to_vec());
             }
         }
     }
@@ -896,11 +1219,11 @@ impl Launcher {
     }
 
     /// Ids of all processes this launcher started and still tracks.
-    /// A VRChat launch waiting for its game process is included, so
-    /// a stop-all also cancels the pending adoption.
+    /// VRChat launches waiting for their game process are included,
+    /// so a stop-all also cancels the pending adoptions.
     pub fn running_ids(&self) -> Vec<u64> {
         let mut ids: Vec<u64> = self.processes.keys().copied().collect();
-        if let Some(adoption) = &self.vrchat_adoption {
+        for adoption in &self.vrchat_adoptions {
             ids.push(adoption.id);
         }
         ids
@@ -936,9 +1259,7 @@ impl Launcher {
         }
         // The adopted process is tracked directly; a bootstrapper
         // marker for the same id must not outlive it.
-        if self.vrchat_bootstrapper == Some(id) {
-            self.vrchat_bootstrapper = None;
-        }
+        self.vrchat_bootstrappers.remove(&id);
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Threading::{
@@ -980,21 +1301,32 @@ impl Launcher {
 
     /// Stops every process this launcher started and still tracks.
     pub fn stop_all(&mut self, logger: &Logger) {
-        // The VRChat entry stops through its graceful path even
-        // here: stop_all runs on the way out (app exit, headless
-        // shutdown), where no exit poll runs again, so its wait is
-        // finished synchronously instead of being left pending.
-        let vrchat = self.vrchat_entry.filter(|&id| {
-            self.processes.contains_key(&id)
-                || self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id)
-        });
-        if let Some(id) = vrchat {
+        // Deferred launches have no process to stop; they are
+        // dropped with the runtime, like pending adoptions are.
+        self.vrchat_deferred.clear();
+        // Every VRChat instance stops through its graceful path
+        // even here: stop_all runs on the way out (app exit,
+        // headless shutdown), where no exit poll runs again, so
+        // each wait is finished synchronously instead of being
+        // left pending. Newest first, like the entry's own stop.
+        self.prune_vrchat_instances();
+        let vrchat_ids: Vec<u64> = self
+            .vrchat_instance_order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|id| {
+                self.processes.contains_key(id)
+                    || self.vrchat_graceful_stops.iter().any(|s| s.id == *id)
+            })
+            .collect();
+        for id in vrchat_ids {
             self.stop_vrchat(id, logger);
         }
         let targets: Vec<(u64, String)> = self
             .running_ids()
             .into_iter()
-            .filter(|&id| Some(id) != self.vrchat_entry)
+            .filter(|id| !self.vrchat_entries.contains(id))
             .filter_map(|id| self.processes.get(&id).map(|proc| (id, proc.name.clone())))
             .collect();
         for (id, name) in targets {
@@ -1011,15 +1343,37 @@ impl Launcher {
     /// case the process stays tracked, so it is not counted as
     /// stopped anywhere and Stop can be retried.
     pub fn stop(&mut self, id: u64, name: &str, logger: &Logger) -> bool {
+        // The primary VRChat entry's stop works on the newest
+        // thing it has pending, in the order the launch went out:
+        // deferred launches first (nothing has started yet), then
+        // an adoption still waiting for its game process, then the
+        // newest tracked instance. Other ids act on exactly the
+        // entry they name.
+        if self.vrchat_primary == Some(id) && !self.vrchat_deferred.is_empty() {
+            // Launches still waiting for the bootstrapper have no
+            // process to terminate: stopping cancels them, each
+            // with the line a cancelled adoption gets.
+            while let Some(launch) = self.vrchat_deferred.pop_front() {
+                logger.push(i18n::tf(
+                    "log.launcher.stopped",
+                    &[("name", name), ("path", &launch.exe)],
+                ));
+            }
+            return true;
+        }
+
         // A VRChat launch still waiting for its game process has no
         // process to terminate yet: stopping cancels the adoption.
         // The game may still appear afterwards; it is then untracked,
         // like a launch through the Steam protocol.
-        if self.vrchat_adoption.as_ref().is_some_and(|a| a.id == id) {
-            let adoption = self.vrchat_adoption.take().expect("checked above");
-            if self.vrchat_entry == Some(id) {
-                self.vrchat_entry = None;
-            }
+        let adoption_idx = if self.vrchat_primary == Some(id) {
+            self.vrchat_adoptions.len().checked_sub(1)
+        } else {
+            self.vrchat_adoptions.iter().position(|a| a.id == id)
+        };
+        if let Some(idx) = adoption_idx {
+            let adoption = self.vrchat_adoptions.remove(idx);
+            self.vrchat_entries.remove(&adoption.id);
             logger.push(i18n::tf(
                 "log.launcher.stopped",
                 &[("name", name), ("path", &adoption.game_exe)],
@@ -1027,22 +1381,30 @@ impl Launcher {
             return true;
         }
 
-        // The VRChat entry is asked to close first, so its exit
+        // The panel's one stop acts on the newest instance; the
+        // entry's own id acts on the instance it names.
+        let target = if self.vrchat_primary == Some(id) {
+            self.newest_vrchat_instance().unwrap_or(id)
+        } else {
+            id
+        };
+
+        // A VRChat instance is asked to close first, so its exit
         // reads as a normal quit to other tools instead of a crash.
         // Every other entry stops the hard way at once, as before.
-        if self.vrchat_entry == Some(id) && self.processes.contains_key(&id) {
-            if self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id) {
+        if self.vrchat_entries.contains(&target) && self.processes.contains_key(&target) {
+            if self.vrchat_graceful_stops.iter().any(|s| s.id == target) {
                 // Stop pressed again during the wait: force the
                 // hard stop now instead of waiting out the deadline.
-                self.vrchat_graceful_stop = None;
+                self.vrchat_graceful_stops.retain(|s| s.id != target);
             } else {
-                match self.begin_graceful_stop(id, name, logger) {
+                match self.begin_graceful_stop(target, name, logger) {
                     GracefulBegin::AlreadyExited | GracefulBegin::Waiting => return true,
                     GracefulBegin::Unavailable => {}
                 }
             }
         }
-        self.stop_hard(id, name, logger)
+        self.stop_hard(target, name, logger)
     }
 
     /// Begins the VRChat entry's graceful stop: asks the game
@@ -1056,9 +1418,7 @@ impl Launcher {
         };
         if let Some(status) = proc.exited_status() {
             self.processes.remove(&id);
-            if self.vrchat_entry == Some(id) {
-                self.vrchat_entry = None;
-            }
+            self.vrchat_entries.remove(&id);
             logger.push(i18n::tf(
                 "log.launcher.already_exited",
                 &[("name", name), ("status", &status)],
@@ -1069,7 +1429,7 @@ impl Launcher {
         if !post_close_request(pid) {
             return GracefulBegin::Unavailable;
         }
-        self.vrchat_graceful_stop = Some(VrchatGracefulStop {
+        self.vrchat_graceful_stops.push(VrchatGracefulStop {
             id,
             deadline: Instant::now() + VRCHAT_GRACEFUL_STOP_WAIT,
         });
@@ -1088,7 +1448,7 @@ impl Launcher {
     /// process outlives it.
     fn stop_vrchat(&mut self, id: u64, logger: &Logger) -> bool {
         let name = self.tracked_name(id);
-        if !self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id) {
+        if !self.vrchat_graceful_stops.iter().any(|s| s.id == id) {
             match self.begin_graceful_stop(id, &name, logger) {
                 GracefulBegin::AlreadyExited => return true,
                 GracefulBegin::Waiting => {}
@@ -1096,8 +1456,9 @@ impl Launcher {
             }
         }
         let deadline = self
-            .vrchat_graceful_stop
-            .as_ref()
+            .vrchat_graceful_stops
+            .iter()
+            .find(|s| s.id == id)
             .map(|s| s.deadline)
             .expect("the wait is in progress");
         loop {
@@ -1108,10 +1469,8 @@ impl Launcher {
             match result {
                 Some(result) => {
                     self.processes.remove(&id);
-                    self.vrchat_graceful_stop = None;
-                    if self.vrchat_entry == Some(id) {
-                        self.vrchat_entry = None;
-                    }
+                    self.vrchat_graceful_stops.retain(|s| s.id != id);
+                    self.vrchat_entries.remove(&id);
                     logger.push(exit_log_message(&name, result));
                     return true;
                 }
@@ -1123,7 +1482,7 @@ impl Launcher {
                 }
             }
         }
-        self.vrchat_graceful_stop = None;
+        self.vrchat_graceful_stops.retain(|s| s.id != id);
         self.stop_hard(id, &name, logger)
     }
 
@@ -1172,15 +1531,9 @@ impl Launcher {
         // misread the next launch under the same id. A failed stop
         // reinserts the process and keeps the markers.
         if stopped {
-            if self.vrchat_bootstrapper == Some(id) {
-                self.vrchat_bootstrapper = None;
-            }
-            if self.vrchat_entry == Some(id) {
-                self.vrchat_entry = None;
-            }
-            if self.vrchat_graceful_stop.as_ref().is_some_and(|s| s.id == id) {
-                self.vrchat_graceful_stop = None;
-            }
+            self.vrchat_bootstrappers.remove(&id);
+            self.vrchat_entries.remove(&id);
+            self.vrchat_graceful_stops.retain(|s| s.id != id);
         }
         stopped
     }
@@ -1619,6 +1972,149 @@ mod tests {
             graceful_stop_decision(now - Duration::from_secs(1), now, true),
             GracefulStopDecision::ForceStop
         );
+    }
+
+    #[test]
+    fn adoption_candidate_takes_the_first_unclaimed_process() {
+        // 10 is in the launch's baseline (it was already running),
+        // 20 is already tracked as another instance's game: only
+        // 30 can be the game this launch started.
+        assert_eq!(adoption_candidate(&[10, 20, 30], &[10], &[20]), Some(30));
+        // Slice order decides when several qualify.
+        assert_eq!(adoption_candidate(&[20, 10], &[20], &[]), Some(10));
+    }
+
+    #[test]
+    fn adoption_candidate_skips_baseline_and_tracked_processes() {
+        // A process that was already running at launch time is
+        // never adopted, however long it stays around.
+        assert_eq!(adoption_candidate(&[10], &[10], &[]), None);
+        // Everything reported is already tracked (an earlier
+        // instance's game, or one just claimed in the same poll).
+        assert_eq!(adoption_candidate(&[10, 20], &[], &[10, 20]), None);
+        assert_eq!(adoption_candidate(&[], &[], &[]), None);
+    }
+
+    #[test]
+    fn launch_defers_only_for_a_bootstrapper_target() {
+        // A direct VRChat.exe target always starts, even with a
+        // bootstrapper up and launches waiting.
+        assert_eq!(
+            vrchat_launch_decision(false, true, true, true),
+            VrchatLaunchDecision::Start
+        );
+        // A bootstrapper target starts when nothing is busy.
+        assert_eq!(
+            vrchat_launch_decision(true, false, false, false),
+            VrchatLaunchDecision::Start
+        );
+    }
+
+    #[test]
+    fn launch_defers_while_the_bootstrapper_is_busy() {
+        // The watcher reports one running.
+        assert_eq!(
+            vrchat_launch_decision(true, true, false, false),
+            VrchatLaunchDecision::Defer
+        );
+        // This launcher's own bootstrapper is still tracked (the
+        // watcher has not necessarily seen it yet).
+        assert_eq!(
+            vrchat_launch_decision(true, false, true, false),
+            VrchatLaunchDecision::Defer
+        );
+        // An earlier launch is already waiting: keep request order.
+        assert_eq!(
+            vrchat_launch_decision(true, false, false, true),
+            VrchatLaunchDecision::Defer
+        );
+    }
+
+    #[test]
+    fn deferred_launch_fires_once_the_bootstrapper_clears() {
+        let now = Instant::now();
+        assert_eq!(
+            deferred_decision(now + VRCHAT_LAUNCH_DEFER_WINDOW, now, false, false),
+            DeferredDecision::Fire
+        );
+        assert_eq!(
+            deferred_decision(now + VRCHAT_LAUNCH_DEFER_WINDOW, now, true, false),
+            DeferredDecision::Wait
+        );
+        assert_eq!(
+            deferred_decision(now + VRCHAT_LAUNCH_DEFER_WINDOW, now, false, true),
+            DeferredDecision::Wait
+        );
+    }
+
+    #[test]
+    fn deferred_launch_drops_at_its_deadline_even_while_busy() {
+        let now = Instant::now();
+        assert_eq!(
+            deferred_decision(now, now, false, false),
+            DeferredDecision::Drop
+        );
+        assert_eq!(
+            deferred_decision(now - Duration::from_secs(1), now, true, true),
+            DeferredDecision::Drop
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vrchat_launches_track_several_instances() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        let args = vec!["30".to_string()];
+        // The first launch takes the entry's own id; the second,
+        // made while the first still runs, takes a synthetic one.
+        // Neither is skipped.
+        launcher.start_vrchat(7, "sleep", &args, &[], false, &logger);
+        launcher.start_vrchat(7, "sleep", &args, &[], false, &logger);
+        assert_eq!(launcher.running_ids().len(), 2);
+        assert!(launcher.vrchat_tracked());
+
+        // The entry's stop acts on the newest instance first.
+        assert!(launcher.stop(7, "VRChat", &logger));
+        assert_eq!(launcher.running_ids().len(), 1);
+        assert!(launcher.is_running(7));
+        // A second stop ends the remaining instance.
+        assert!(launcher.stop(7, "VRChat", &logger));
+        assert!(!launcher.vrchat_tracked());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vrchat_launch_waits_out_a_busy_bootstrapper() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        // The bootstrapper is reported busy: the launch is queued,
+        // nothing starts, and the entry reads as tracked so its
+        // stop can cancel the wait.
+        launcher.start_vrchat(7, "/no/such/launch.exe", &[], &[], true, &logger);
+        assert!(launcher.running_ids().is_empty());
+        assert!(launcher.vrchat_tracked());
+        // Still busy at the next poll: still waiting.
+        launcher.poll_exits(&logger, &[], true);
+        assert!(launcher.vrchat_tracked());
+        // The bootstrapper cleared: the launch fires. Its target
+        // does not exist here, so the start fails and the queue
+        // drains instead of retrying.
+        launcher.poll_exits(&logger, &[], false);
+        assert!(!launcher.vrchat_tracked());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vrchat_stop_cancels_a_deferred_launch() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        launcher.start_vrchat(7, "/no/such/launch.exe", &[], &[], true, &logger);
+        assert!(launcher.stop(7, "VRChat", &logger));
+        assert!(!launcher.vrchat_tracked());
+        // Nothing fires for the cancelled launch afterwards.
+        launcher.poll_exits(&logger, &[], false);
+        assert!(launcher.running_ids().is_empty());
     }
 
     #[test]

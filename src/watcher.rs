@@ -38,7 +38,7 @@ impl fmt::Display for DetectionMethod {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HmdStatus {
     pub hmd_connected: bool,
     pub steamvr_running: bool,
@@ -53,6 +53,21 @@ pub struct HmdStatus {
     // present. The launcher adopts this process after the EAC
     // bootstrapper hands off to it (see launcher.rs).
     pub vrchat_pid: Option<u32>,
+    // Every VRChat.exe process id, ascending. The adoption logic
+    // works on the full set: a launch takes the set at its start
+    // as the baseline of instances that are not its own, and only
+    // a process outside that set can be the game it started (see
+    // launcher.rs). vrchat_pid stays as the first element for the
+    // readers that only need one.
+    pub vrchat_pids: Vec<u32>,
+    // A process named launch.exe is present: the EAC bootstrapper
+    // is running (this launcher's own or another launcher's). The
+    // bootstrapper is single-instance, so a VRChat launch made
+    // while it is up is deferred until it exits (see launcher.rs).
+    // The match is by process name only; an unrelated program
+    // named launch.exe would also hold launches back, until the
+    // deferral bound drops them.
+    pub bootstrapper_running: bool,
     pub method: Option<DetectionMethod>,
 }
 
@@ -108,7 +123,10 @@ impl HmdWatcher {
     }
 
     pub fn status(&self) -> HmdStatus {
-        self.status.lock().map(|guard| *guard).unwrap_or_default()
+        self.status
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Waits briefly for the first OS process/device poll. Runtime
@@ -154,7 +172,7 @@ fn watch_loop(
 
         if next != prev {
             if let Ok(mut guard) = shared_status.lock() {
-                *guard = next;
+                *guard = next.clone();
             }
 
             if !prev.hmd_connected && next.hmd_connected {
@@ -211,7 +229,8 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
 
     let mut oculus = false;
     let mut steamvr_running = false;
-    let mut vrchat_pid = None;
+    let mut vrchat_pids = Vec::new();
+    let mut bootstrapper_running = false;
     let mut vd_pids = Vec::new();
 
     for (pid, proc_info) in sys.processes() {
@@ -222,13 +241,20 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         if process_matches(name, "vrcompositor") {
             steamvr_running = true;
         }
-        if is_vrchat_process(name) && vrchat_pid.is_none() {
-            vrchat_pid = Some(pid.as_u32());
+        if is_vrchat_process(name) {
+            vrchat_pids.push(pid.as_u32());
+        }
+        if is_bootstrapper_process(name) {
+            bootstrapper_running = true;
         }
         if process_matches(name, "VirtualDesktop.Streamer") {
             vd_pids.push(pid.as_u32());
         }
     }
+    // Ascending, so "the first match" is the same process on every
+    // poll instead of depending on the process table's order.
+    vrchat_pids.sort_unstable();
+    let vrchat_pid = vrchat_pids.first().copied();
 
     let virtual_desktop =
         !vd_pids.is_empty() && has_established_tcp_on_port(&vd_pids, VIRTUAL_DESKTOP_TCP_PORT);
@@ -252,6 +278,8 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         steamvr_running,
         vrchat_running: vrchat_pid.is_some(),
         vrchat_pid,
+        vrchat_pids,
+        bootstrapper_running,
         method,
     }
 }
@@ -261,6 +289,14 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
 /// different executables and do not match.
 fn is_vrchat_process(proc_name: &str) -> bool {
     process_matches(proc_name, "VRChat")
+}
+
+/// Whether a process name is the EAC bootstrapper, launch.exe.
+/// The name is generic, so this is a presence signal for the
+/// launch deferral (see HmdStatus::bootstrapper_running), not an
+/// identification of a specific install.
+fn is_bootstrapper_process(proc_name: &str) -> bool {
+    process_matches(proc_name, "launch")
 }
 
 fn process_matches(proc_name: &str, expected: &str) -> bool {
@@ -561,6 +597,18 @@ mod tests {
         assert!(!is_vrchat_process("VRChatHelper"));
         assert!(!is_vrchat_process("vrcompositor"));
         assert!(!is_vrchat_process(""));
+    }
+
+    #[test]
+    fn bootstrapper_process_name_matching() {
+        assert!(is_bootstrapper_process("launch"));
+        assert!(is_bootstrapper_process("launch.exe"));
+        assert!(is_bootstrapper_process("LAUNCH.EXE"));
+        // Longer names that merely start with the word do not match.
+        assert!(!is_bootstrapper_process("launcher.exe"));
+        assert!(!is_bootstrapper_process("LaunchPad.exe"));
+        assert!(!is_bootstrapper_process("VRChat.exe"));
+        assert!(!is_bootstrapper_process(""));
     }
 
     #[test]

@@ -910,19 +910,15 @@ impl OscRelayApp {
         self.vrchat_override_missing = !trimmed.is_empty() && !Path::new(trimmed).is_file();
     }
 
-    /// Launches VRChat with one argument setup. When VRChat is
-    /// already running (whoever started it), the launch is skipped:
-    /// options cannot be applied to a running instance. A tracked
-    /// launch uses the detected exe; when no exe was found, the
-    /// steam:// protocol is used and the launch is not tracked.
+    /// Launches VRChat with one argument setup, as one more
+    /// instance: a launch is never skipped for a VRChat already
+    /// running, whoever started it — each launch applies its own
+    /// options to its own instance. The launcher defers the launch
+    /// while the EAC bootstrapper is busy (see launcher.rs). A
+    /// tracked launch uses the detected exe; when no exe was
+    /// found, the steam:// protocol is used and the launch is not
+    /// tracked.
     fn launch_vrchat_with(&mut self, args: &VrchatArgs, context: &str) {
-        if self.watcher.status().vrchat_running {
-            self.logger.push(i18n::tf(
-                "log.app.vrchat_already_running",
-                &[("context", context)],
-            ));
-            return;
-        }
         let arg_vec = vrchat::build_vrchat_args(args);
         // Redetect in case VRChat was installed or moved since the
         // last detection.
@@ -930,8 +926,15 @@ impl OscRelayApp {
         match &self.detected_vrchat_exe {
             Some(exe) => {
                 let exe_str = exe.to_string_lossy().to_string();
-                self.launcher
-                    .start_vrchat(VRCHAT_ENTRY_ID, &exe_str, &arg_vec, &self.logger);
+                let status = self.watcher.status();
+                self.launcher.start_vrchat(
+                    VRCHAT_ENTRY_ID,
+                    &exe_str,
+                    &arg_vec,
+                    &status.vrchat_pids,
+                    status.bootstrapper_running,
+                    &self.logger,
+                );
             }
             None => {
                 let url = vrchat::steam_launch_url(&arg_vec);
@@ -1006,13 +1009,6 @@ impl OscRelayApp {
                 self.pending_profile_start_ids
                     .push_back((entry.config.id.clone(), context.clone()));
             }
-        }
-        if self.watcher.status().vrchat_running {
-            self.logger.push(i18n::tf(
-                "log.app.preset_apps_starting",
-                &[("context", &context)],
-            ));
-            return;
         }
         self.launch_vrchat_with(&args, &context);
     }
@@ -1545,8 +1541,12 @@ impl eframe::App for OscRelayApp {
                         .push(i18n::t("log.app.headless_handoff_deferred"));
                     fallback_to_tray = true;
                 } else {
-                    self.launcher
-                        .poll_exits(&self.logger, self.watcher.status().vrchat_pid);
+                    let status = self.watcher.status();
+                    self.launcher.poll_exits(
+                        &self.logger,
+                        &status.vrchat_pids,
+                        status.bootstrapper_running,
+                    );
                     let handoff = RuntimeHandoff {
                         relay_mode: if self.relay.is_running() {
                             self.relay.mode()
@@ -1622,8 +1622,9 @@ impl eframe::App for OscRelayApp {
             ctx.request_repaint();
         }
 
+        let status = self.watcher.status();
         self.launcher
-            .poll_exits(&self.logger, self.watcher.status().vrchat_pid);
+            .poll_exits(&self.logger, &status.vrchat_pids, status.bootstrapper_running);
 
         // Debounced config save: write once changes settle, and schedule
         // a frame so the write happens even when nothing else repaints.
@@ -1636,7 +1637,7 @@ impl eframe::App for OscRelayApp {
         }
 
         let hmd_status = self.watcher.status();
-        self.frame_hmd_status = hmd_status;
+        self.frame_hmd_status = hmd_status.clone();
 
         if self.handoff_trigger_seed_pending
             && self.watcher.wait_for_initial_poll(Duration::from_millis(0))
@@ -1732,8 +1733,8 @@ impl eframe::App for OscRelayApp {
                 .or_else(|| i.pointer.hover_pos())
                 .or_else(|| i.pointer.latest_pos())
         });
-        let hmd_status = self.frame_hmd_status;
-        self.show_top_panel(ui, hmd_status);
+        let hmd_status = self.frame_hmd_status.clone();
+        self.show_top_panel(ui, hmd_status.clone());
 
         self.show_log_panel(ui);
 
