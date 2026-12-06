@@ -11,9 +11,11 @@
 use std::cmp::Ordering;
 use std::path::Path;
 
-/// The release whose tag and files are the source of truth.
-pub const RELEASES_LATEST_URL: &str =
-    "https://api.github.com/repos/yuleo21/VRCIgnition/releases/latest";
+/// The release list whose tags and files are the source of truth.
+/// The list form (not releases/latest, which never returns a
+/// prerelease) so beta builds can see newer prereleases.
+pub const RELEASES_URL: &str =
+    "https://api.github.com/repos/yuleo21/VRCIgnition/releases?per_page=10";
 
 /// One published release that is newer than the running version.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,45 +115,70 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     compare_versions(candidate, current) == Ordering::Greater
 }
 
-/// Parses a `releases/latest` response body. Returns the release
-/// when its tag (a leading "v" is stripped) is strictly newer than
-/// `current_version` and it publishes the installer file for that
-/// version; Ok(None) when the release is not an update for this
-/// install (not newer, or no matching installer file).
+/// Parses a `releases` list response body and picks the best
+/// update for `current_version`: among the non-draft releases
+/// whose tag (a leading "v" is stripped) is strictly newer and
+/// which publish the installer file for their version, the
+/// greatest by `compare_versions`. Prereleases count as
+/// candidates only while `current_version` itself has a
+/// prerelease suffix; a stable install is never offered one.
+/// Ok(None) when no release in the list is an update.
 pub fn parse_latest_release(
     body: &str,
     current_version: &str,
 ) -> Result<Option<ReleaseInfo>, String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|err| format!("invalid release JSON: {err}"))?;
-    let tag = value
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .ok_or("release JSON has no tag_name")?;
+    let releases = value.as_array().ok_or("release JSON is not a list")?;
+    let mut best: Option<ReleaseInfo> = None;
+    for release in releases {
+        let Some(info) = parse_release(release, current_version) else {
+            continue;
+        };
+        let better = match &best {
+            None => true,
+            Some(current_best) => {
+                compare_versions(&info.version, &current_best.version) == Ordering::Greater
+            }
+        };
+        if better {
+            best = Some(info);
+        }
+    }
+    Ok(best)
+}
+
+/// One list entry as an update candidate, or None when it is a
+/// draft, not newer than `current_version`, a prerelease offered
+/// to a stable install, or publishes no installer file for its
+/// own version.
+fn parse_release(release: &serde_json::Value, current_version: &str) -> Option<ReleaseInfo> {
+    if release.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let tag = release.get("tag_name").and_then(|v| v.as_str())?;
     let version = tag.strip_prefix('v').unwrap_or(tag).trim().to_string();
+    let is_prerelease = release.get("prerelease").and_then(|v| v.as_bool()) == Some(true);
+    if is_prerelease && split_version(current_version).1.is_none() {
+        return None;
+    }
     if !is_newer(&version, current_version) {
-        return Ok(None);
+        return None;
     }
     let wanted = installer_file_name(&version);
-    let assets = value
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or("release JSON has no assets")?;
+    let assets = release.get("assets").and_then(|v| v.as_array())?;
     for asset in assets {
         if asset.get("name").and_then(|v| v.as_str()) == Some(wanted.as_str()) {
-            let url = asset
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .ok_or("installer file has no download URL")?;
-            return Ok(Some(ReleaseInfo {
+            let url = asset.get("browser_download_url").and_then(|v| v.as_str())?;
+            return Some(ReleaseInfo {
                 version: version.clone(),
                 installer_name: wanted,
                 installer_url: url.to_string(),
                 installer_size: asset.get("size").and_then(|v| v.as_u64()),
-            }));
+            });
         }
     }
-    Ok(None)
+    None
 }
 
 /// Sanity check for a downloaded installer: when the release named
@@ -176,12 +203,12 @@ pub fn verify_installer(path: &Path, expected_size: Option<u64>) -> bool {
     bytes.len() >= pe_offset + 4 && &bytes[pe_offset..pe_offset + 4] == b"PE\0\0"
 }
 
-/// Fetches the latest release over HTTPS. Blocking; call from a
+/// Fetches the release list over HTTPS. Blocking; call from a
 /// worker thread. Ok(None) means no update is available. The HTTP
 /// call itself is Windows-only (WinHTTP); elsewhere this returns
 /// an error, which the caller logs like any failed check.
 pub fn check_latest() -> Result<Option<ReleaseInfo>, String> {
-    let body = http_get(RELEASES_LATEST_URL)?;
+    let body = http_get(RELEASES_URL)?;
     let text = String::from_utf8_lossy(&body);
     parse_latest_release(&text, env!("CARGO_PKG_VERSION"))
 }
@@ -519,15 +546,37 @@ mod tests {
         assert!(is_newer("1.0.0-beta.2", "1.0.0-beta.1"));
     }
 
+    /// One release-list entry as JSON text. `installer` adds the
+    /// installer asset for the entry's own version.
+    fn release_entry(tag: &str, prerelease: bool, draft: bool, installer: bool) -> String {
+        let version = tag.strip_prefix('v').unwrap_or(tag);
+        let assets = if installer {
+            format!(
+                r#"[{{"name": "VRCIgnition-Setup-{version}.exe", "browser_download_url": "https://example.com/setup-{version}", "size": 12345}}]"#
+            )
+        } else {
+            "[]".to_string()
+        };
+        format!(
+            r#"{{"tag_name": "{tag}", "prerelease": {prerelease}, "draft": {draft}, "assets": {assets}}}"#
+        )
+    }
+
+    fn release_list(entries: &[String]) -> String {
+        format!("[{}]", entries.join(","))
+    }
+
     #[test]
     fn release_parse_finds_the_installer_for_a_newer_tag() {
-        let body = r#"{
+        let body = r#"[{
             "tag_name": "v1.2.0",
+            "prerelease": false,
+            "draft": false,
             "assets": [
                 {"name": "notes.txt", "browser_download_url": "https://example.com/notes", "size": 3},
                 {"name": "VRCIgnition-Setup-1.2.0.exe", "browser_download_url": "https://example.com/setup", "size": 12345}
             ]
-        }"#;
+        }]"#;
         let info = parse_latest_release(body, "1.0.0")
             .expect("parse")
             .expect("newer release is an update");
@@ -539,21 +588,101 @@ mod tests {
 
     #[test]
     fn release_parse_ignores_older_and_installerless_releases() {
-        let older = r#"{"tag_name": "0.9.0", "assets": []}"#;
-        assert_eq!(parse_latest_release(older, "1.0.0").expect("parse"), None);
-        let same = r#"{"tag_name": "1.0.0", "assets": []}"#;
-        assert_eq!(parse_latest_release(same, "1.0.0").expect("parse"), None);
+        let older = release_list(&[release_entry("0.9.0", false, false, true)]);
+        assert_eq!(parse_latest_release(&older, "1.0.0").expect("parse"), None);
+        let same = release_list(&[release_entry("1.0.0", false, false, true)]);
+        assert_eq!(parse_latest_release(&same, "1.0.0").expect("parse"), None);
         // Newer, but it publishes no installer for its own version.
-        let no_installer = r#"{
+        let no_installer = r#"[{
             "tag_name": "2.0.0",
             "assets": [{"name": "VRCIgnition-Setup-1.0.0.exe", "browser_download_url": "https://example.com/x", "size": 1}]
-        }"#;
+        }]"#;
         assert_eq!(
             parse_latest_release(no_installer, "1.0.0").expect("parse"),
             None
         );
         assert!(parse_latest_release("not json", "1.0.0").is_err());
         assert!(parse_latest_release("{}", "1.0.0").is_err());
+    }
+
+    #[test]
+    fn release_parse_offers_a_newer_prerelease_to_a_beta_install() {
+        let body = release_list(&[release_entry("v1.0.0-beta.2", true, false, true)]);
+        let info = parse_latest_release(&body, "1.0.0-beta.1")
+            .expect("parse")
+            .expect("newer prerelease is an update for a beta install");
+        assert_eq!(info.version, "1.0.0-beta.2");
+        assert_eq!(info.installer_name, "VRCIgnition-Setup-1.0.0-beta.2.exe");
+    }
+
+    #[test]
+    fn release_parse_prefers_the_stable_release_over_a_newer_beta() {
+        // The beta comes first in the list; the pick is by version,
+        // not by list position.
+        let body = release_list(&[
+            release_entry("v1.0.0-beta.2", true, false, true),
+            release_entry("v1.0.0", false, false, true),
+        ]);
+        let info = parse_latest_release(&body, "1.0.0-beta.1")
+            .expect("parse")
+            .expect("stable release is an update");
+        assert_eq!(info.version, "1.0.0");
+    }
+
+    #[test]
+    fn release_parse_excludes_prereleases_for_a_stable_install() {
+        let body = release_list(&[
+            release_entry("v1.1.0-beta.1", true, false, true),
+            release_entry("v1.0.1", false, false, true),
+        ]);
+        let info = parse_latest_release(&body, "1.0.0")
+            .expect("parse")
+            .expect("stable patch is an update");
+        assert_eq!(info.version, "1.0.1");
+        let only_beta = release_list(&[release_entry("v1.1.0-beta.1", true, false, true)]);
+        assert_eq!(
+            parse_latest_release(&only_beta, "1.0.0").expect("parse"),
+            None
+        );
+    }
+
+    #[test]
+    fn release_parse_skips_drafts() {
+        let body = release_list(&[
+            release_entry("v2.0.0", false, true, true),
+            release_entry("v1.5.0", false, false, true),
+        ]);
+        let info = parse_latest_release(&body, "1.0.0")
+            .expect("parse")
+            .expect("published release is an update");
+        assert_eq!(info.version, "1.5.0");
+        let only_draft = release_list(&[release_entry("v2.0.0", false, true, true)]);
+        assert_eq!(
+            parse_latest_release(&only_draft, "1.0.0").expect("parse"),
+            None
+        );
+    }
+
+    #[test]
+    fn release_parse_passes_over_an_installerless_newer_release() {
+        let body = release_list(&[
+            release_entry("v2.0.0", false, false, false),
+            release_entry("v1.5.0", false, false, true),
+        ]);
+        let info = parse_latest_release(&body, "1.0.0")
+            .expect("parse")
+            .expect("older valid release is an update");
+        assert_eq!(info.version, "1.5.0");
+    }
+
+    #[test]
+    fn release_parse_returns_none_when_nothing_is_newer() {
+        let body = release_list(&[
+            release_entry("v1.0.0", false, false, true),
+            release_entry("v0.9.0", false, false, true),
+        ]);
+        assert_eq!(parse_latest_release(&body, "1.0.0").expect("parse"), None);
+        assert_eq!(parse_latest_release("[]", "1.0.0").expect("parse"), None);
     }
 
     #[test]
