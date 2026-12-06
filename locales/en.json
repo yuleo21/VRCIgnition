@@ -10,6 +10,7 @@
   "apps.stop_selected": "Stop Selected",
   "apps.title": "Apps",
   "apps.undo_delete": "Undo Delete",
+  "apps.undo_delete_count": "Undo Delete ({count})",
   "apps.undo_delete_hover": "Restore the last deleted app",
   "apps.ungrouped": "Ungrouped",
   "common.browse": "Browse",

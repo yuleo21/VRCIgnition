@@ -10,6 +10,7 @@
   "apps.stop_selected": "選択中を停止",
   "apps.title": "アプリ",
   "apps.undo_delete": "削除を元に戻す",
+  "apps.undo_delete_count": "削除を元に戻す（{count}件）",
   "apps.undo_delete_hover": "最後に削除したアプリを復元します",
   "apps.ungrouped": "未分類",
   "common.browse": "参照",

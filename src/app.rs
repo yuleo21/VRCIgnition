@@ -19,8 +19,8 @@ use crate::fonts::setup_fonts;
 use crate::app_state::{
     display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
     index_after_removal, missing_preset_app_ids, move_destination, move_destination_next_to,
-    move_destination_to_folder, prune_profile_app_id, restore_deleted, selected_entry_ids,
-    start_on_launch_ids, toggle_profile_app_id,
+    move_destination_to_folder, prune_profile_app_id, push_deleted, restore_deleted,
+    selected_entry_ids, start_on_launch_ids, toggle_profile_app_id,
 };
 use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
@@ -220,9 +220,10 @@ pub struct OscRelayApp {
     // When set, the config is written once this time is reached. Every
     // change pushes the deadline out, so typing does not save per key.
     save_deadline: Option<Instant>,
-    // The most recently deleted app and its index, for "Undo delete".
+    // Recently deleted apps and their indexes, for "Undo delete":
+    // a stack, newest last, capped in app_state::push_deleted.
     // Runtime state only. Never saved to config.json.
-    deleted_snapshot: Option<(DestinationConfig, usize)>,
+    deleted_stack: Vec<(DestinationConfig, usize)>,
     launch_actions_pending: bool,
     // Start-on-launch apps still waiting to be started. Drained one per
     // frame so a slow launch cannot stall the UI for the rest of them.
@@ -461,7 +462,7 @@ impl OscRelayApp {
             renaming_folder: None,
             rename_buffer: String::new(),
             save_deadline: None,
-            deleted_snapshot: None,
+            deleted_stack: Vec::new(),
             launch_actions_pending: true,
             pending_launch_ids: std::collections::VecDeque::new(),
             runtime_handoff,
@@ -911,9 +912,10 @@ impl OscRelayApp {
         if cfg.id.trim().is_empty() {
             let mut existing: Vec<DestinationConfig> =
                 self.destinations.iter().map(|d| d.config.clone()).collect();
-            // The undo snapshot keeps its id; do not hand that id to
-            // a new app, or a later undo would restore a duplicate.
-            if let Some((snapshot, _)) = &self.deleted_snapshot {
+            // The undo stack keeps its ids; do not hand one of those
+            // ids to a new app, or a later undo would restore a
+            // duplicate.
+            for (snapshot, _) in &self.deleted_stack {
                 existing.push(snapshot.clone());
             }
             cfg.id = config::fresh_destination_id(&existing);
@@ -1049,19 +1051,18 @@ impl OscRelayApp {
             .collect();
         let missing = missing_preset_app_ids(&profile.app_ids, &existing_ids);
         if !missing.is_empty() {
-            // When a missing id is the app the undo snapshot holds,
-            // name it: the id alone cannot be traced back to an app
-            // that is no longer on screen.
-            let deleted = self
-                .deleted_snapshot
-                .as_ref()
-                .map(|(cfg, _)| (cfg.id.as_str(), cfg.name.as_str()));
+            // When a missing id is an app the undo stack holds, name
+            // it: the id alone cannot be traced back to an app that
+            // is no longer on screen.
             self.logger.push(i18n::tf(
                 "log.app.preset_missing",
                 &[
                     ("context", &context),
                     ("count", &missing.len().to_string()),
-                    ("ids", &format_missing_preset_ids(&missing, deleted)),
+                    (
+                        "ids",
+                        &format_missing_preset_ids(&missing, &self.deleted_stack),
+                    ),
                 ],
             ));
         }
@@ -1099,15 +1100,11 @@ impl OscRelayApp {
         } else {
             // The app was removed after the preset launch queued it
             // (the queue drains one app per frame). Say so instead of
-            // letting the start vanish silently; when the undo
-            // snapshot holds that app, name it as well. The rendering
-            // is shared with the missing start-set log through
+            // letting the start vanish silently; when the undo stack
+            // holds that app, name it as well. The rendering is
+            // shared with the missing start-set log through
             // format_preset_app_id.
-            let deleted = self
-                .deleted_snapshot
-                .as_ref()
-                .map(|(cfg, _)| (cfg.id.as_str(), cfg.name.as_str()));
-            let hint = format_preset_app_id(&app_id, deleted);
+            let hint = format_preset_app_id(&app_id, &self.deleted_stack);
             self.logger.push(i18n::tf(
                 "log.app.preset_removed_before_start",
                 &[("context", &context), ("id", &hint)],
@@ -1919,9 +1916,19 @@ impl eframe::App for OscRelayApp {
                         if ui.button(i18n::t("apps.add")).clicked() {
                             self.add_app_from_dialog();
                         }
-                        if self.deleted_snapshot.is_some() {
+                        if !self.deleted_stack.is_empty() {
+                            // With more than one deletion stacked, the
+                            // label carries the count still restorable.
+                            let undo_label = if self.deleted_stack.len() > 1 {
+                                i18n::tf(
+                                    "apps.undo_delete_count",
+                                    &[("count", &self.deleted_stack.len().to_string())],
+                                )
+                            } else {
+                                i18n::t("apps.undo_delete").to_string()
+                            };
                             if ui
-                                .button(i18n::t("apps.undo_delete"))
+                                .button(undo_label)
                                 .on_hover_text(i18n::t("apps.undo_delete_hover"))
                                 .clicked()
                             {
@@ -2363,22 +2370,24 @@ impl eframe::App for OscRelayApp {
                 self.launcher
                     .stop(entry.id, &entry.config.name, &self.logger);
             }
-            // Keep the deleted app so "Undo delete" can restore it. A
-            // second delete replaces the snapshot; the replaced app
-            // can no longer be restored, so its profile references
-            // end here, in the runtime lists too. Without this they
-            // would linger until the next save pruned them, and a
-            // new app handed the freed id in between would silently
-            // join the replaced app's presets.
-            if let Some((replaced, _)) = self.deleted_snapshot.replace((entry.config.clone(), idx))
+            // Keep the deleted app on the undo stack so "Undo delete"
+            // can restore it. The stack is capped; when a push drops
+            // the oldest entry, that app can no longer be restored,
+            // so its profile references end here, in the runtime
+            // lists too. Without this they would linger until the
+            // next save pruned them, and a new app handed the freed
+            // id in between would silently join the dropped app's
+            // presets.
+            if let Some((evicted, _)) =
+                push_deleted(&mut self.deleted_stack, (entry.config.clone(), idx))
             {
-                prune_profile_app_id(&mut self.config.vrchat_profiles, &replaced.id);
+                prune_profile_app_id(&mut self.config.vrchat_profiles, &evicted.id);
             }
             config_dirty = true;
         }
 
         if undo_delete {
-            if let Some((cfg, index)) = self.deleted_snapshot.take() {
+            if let Some((cfg, index)) = self.deleted_stack.pop() {
                 let id = self.alloc_id();
                 let name = cfg.name.clone();
                 restore_deleted(&mut self.destinations, cfg, index, id);

@@ -125,6 +125,38 @@ pub fn restore_deleted(
     let at = restore_index(index, destinations.len());
     destinations.insert(at, DestinationEntry::from_config(id, cfg));
 }
+
+/// How many deleted apps the undo stack keeps. A delete past the cap
+/// drops the oldest entry, which can no longer be restored.
+pub const DELETED_STACK_CAP: usize = 5;
+
+/// Pushes a deleted app onto the undo stack, newest last. When the
+/// push passes the cap, the oldest entry falls off and is returned:
+/// it can no longer be restored, so the caller prunes its profile
+/// references at that moment.
+pub fn push_deleted(
+    stack: &mut Vec<(DestinationConfig, usize)>,
+    entry: (DestinationConfig, usize),
+) -> Option<(DestinationConfig, usize)> {
+    stack.push(entry);
+    if stack.len() > DELETED_STACK_CAP {
+        Some(stack.remove(0))
+    } else {
+        None
+    }
+}
+
+/// The (id, name) of the undo stack entry holding `app_id`, for the
+/// preset logs that name a deleted app.
+pub fn deleted_stack_entry<'a>(
+    stack: &'a [(DestinationConfig, usize)],
+    app_id: &str,
+) -> Option<(&'a str, &'a str)> {
+    stack
+        .iter()
+        .find(|(cfg, _)| cfg.id == app_id)
+        .map(|(cfg, _)| (cfg.id.as_str(), cfg.name.as_str()))
+}
 pub fn selected_entry_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
     destinations
         .iter()
@@ -145,8 +177,8 @@ pub fn index_after_removal(index: Option<usize>, removed: usize) -> Option<usize
 }
 
 /// Removes one app id from every profile's start set. Used when a
-/// deleted app's undo snapshot is replaced by a newer delete: the
-/// replaced app can no longer be restored, so its profile
+/// deleted app falls off the undo stack: the app can no longer be
+/// restored, so its profile
 /// references end at that moment instead of lingering until a save
 /// prunes them (a new app could be handed the freed id in between
 /// and silently join the profiles). Returns how many references
@@ -210,22 +242,23 @@ pub fn display_advertised_ip(
 }
 
 /// Renders one start-set id for the preset logs. When the id is
-/// the app currently held by the delete undo snapshot, its name is
+/// an app currently held by the delete undo stack, its name is
 /// appended: the id alone cannot be traced back once the app is
 /// gone, but the just-deleted app is the usual suspect.
-pub fn format_preset_app_id(id: &str, deleted: Option<(&str, &str)>) -> String {
-    match deleted {
-        Some((deleted_id, name)) if deleted_id == id => {
-            crate::i18n::tf("app_state.deleted_app", &[("id", id), ("name", name)])
-        }
-        _ => id.to_string(),
+pub fn format_preset_app_id(id: &str, deleted: &[(DestinationConfig, usize)]) -> String {
+    match deleted_stack_entry(deleted, id) {
+        Some((_, name)) => crate::i18n::tf("app_state.deleted_app", &[("id", id), ("name", name)]),
+        None => id.to_string(),
     }
 }
 
 /// Renders the missing start-set ids for the preset launch log,
 /// through `format_preset_app_id` so both preset log sites render
 /// a deleted app's id the same way.
-pub fn format_missing_preset_ids(missing: &[String], deleted: Option<(&str, &str)>) -> String {
+pub fn format_missing_preset_ids(
+    missing: &[String],
+    deleted: &[(DestinationConfig, usize)],
+) -> String {
     missing
         .iter()
         .map(|id| format_preset_app_id(id, deleted))
@@ -464,6 +497,48 @@ mod tests {
     }
 
     #[test]
+    fn deleted_stack_pops_in_lifo_order() {
+        let mut stack: Vec<(DestinationConfig, usize)> = Vec::new();
+        for n in 1..=3 {
+            let mut cfg = DestinationConfig::default();
+            cfg.id = format!("app-{n}");
+            assert!(push_deleted(&mut stack, (cfg, n)).is_none());
+        }
+        let popped: Vec<String> = std::iter::from_fn(|| stack.pop())
+            .map(|(cfg, _)| cfg.id)
+            .collect();
+        assert_eq!(popped, vec!["app-3", "app-2", "app-1"]);
+    }
+
+    #[test]
+    fn deleted_stack_evicts_oldest_past_cap_and_prunes_its_profile_refs() {
+        let mut stack: Vec<(DestinationConfig, usize)> = Vec::new();
+        let mut evicted = None;
+        for n in 1..=(DELETED_STACK_CAP + 1) {
+            let mut cfg = DestinationConfig::default();
+            cfg.id = format!("app-{n}");
+            if let Some(old) = push_deleted(&mut stack, (cfg, 0)) {
+                evicted = Some(old);
+            }
+        }
+        assert_eq!(stack.len(), DELETED_STACK_CAP);
+        // The first delete fell off; the rest are still restorable.
+        let (evicted_cfg, _) = evicted.expect("one entry evicted past the cap");
+        assert_eq!(evicted_cfg.id, "app-1");
+        assert!(deleted_stack_entry(&stack, "app-1").is_none());
+        assert_eq!(deleted_stack_entry(&stack, "app-2"), Some(("app-2", "App")));
+        // Eviction is the moment the evicted app's profile references
+        // end; ids still on the stack keep theirs.
+        let mut profiles = vec![VrchatProfile {
+            name: "One".to_string(),
+            app_ids: vec!["app-1".to_string(), "app-2".to_string()],
+            ..Default::default()
+        }];
+        assert_eq!(prune_profile_app_id(&mut profiles, &evicted_cfg.id), 1);
+        assert_eq!(profiles[0].app_ids, vec!["app-2".to_string()]);
+    }
+
+    #[test]
     fn index_after_removal_shifts_only_later_indexes() {
         assert_eq!(index_after_removal(None, 1), None);
         assert_eq!(index_after_removal(Some(0), 1), Some(0));
@@ -554,35 +629,42 @@ mod tests {
         assert_eq!(display_advertised_ip("not-an-ip", cached), cached);
     }
 
+    fn deleted_entry(id: &str, name: &str) -> (DestinationConfig, usize) {
+        let mut cfg = DestinationConfig::default();
+        cfg.id = id.to_string();
+        cfg.name = name.to_string();
+        (cfg, 0)
+    }
+
     #[test]
     fn format_missing_preset_ids_names_the_just_deleted_app() {
         let missing = vec!["app-2".to_string(), "app-9".to_string()];
-        // No snapshot: plain ids.
-        assert_eq!(format_missing_preset_ids(&missing, None), "app-2, app-9");
-        // A snapshot for another app changes nothing.
+        // Empty stack: plain ids.
+        assert_eq!(format_missing_preset_ids(&missing, &[]), "app-2, app-9");
+        // A stack entry for another app changes nothing.
         assert_eq!(
-            format_missing_preset_ids(&missing, Some(("app-5", "Other"))),
+            format_missing_preset_ids(&missing, &[deleted_entry("app-5", "Other")]),
             "app-2, app-9"
         );
-        // The snapshot's own id gains its name as a hint. The
+        // A stacked app's own id gains its name as a hint. The
         // expected text is in the default locale (English): the
         // tests never init a language, so i18n resolves to the
         // fallback.
         assert_eq!(
-            format_missing_preset_ids(&missing, Some(("app-2", "Foo"))),
+            format_missing_preset_ids(&missing, &[deleted_entry("app-2", "Foo")]),
             "app-2 (deleted app \"Foo\"), app-9"
         );
     }
 
     #[test]
     fn format_preset_app_id_names_the_just_deleted_app() {
-        assert_eq!(format_preset_app_id("app-2", None), "app-2");
+        assert_eq!(format_preset_app_id("app-2", &[]), "app-2");
         assert_eq!(
-            format_preset_app_id("app-2", Some(("app-5", "Other"))),
+            format_preset_app_id("app-2", &[deleted_entry("app-5", "Other")]),
             "app-2"
         );
         assert_eq!(
-            format_preset_app_id("app-2", Some(("app-2", "Foo"))),
+            format_preset_app_id("app-2", &[deleted_entry("app-2", "Foo")]),
             "app-2 (deleted app \"Foo\")"
         );
     }

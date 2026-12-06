@@ -203,6 +203,7 @@ pub const KEYS: &[&str] = &[
     "apps.stop_selected",
     "apps.title",
     "apps.undo_delete",
+    "apps.undo_delete_count",
     "apps.undo_delete_hover",
     "apps.ungrouped",
     "common.browse",
