@@ -301,12 +301,33 @@ enum PendingFolderAction {
     StopAll(String),
 }
 
+/// Splits a loaded config for startup: the startup fix-ups run
+/// (profile app ids assigned, profile defaults normalized), the
+/// destinations move out for the app to own as entries, and the
+/// config itself is kept whole — every other field carries over
+/// unchanged, so a field added to AppConfig cannot be dropped here.
+/// The returned flag says whether the fix-ups changed anything
+/// (new() then saves once at startup).
+fn prepare_startup_config(mut config: AppConfig) -> (AppConfig, Vec<DestinationConfig>, bool) {
+    let ids_assigned = config.assign_missing_ids();
+    // A hand-edited config can mark several profiles default;
+    // only the first may stay default (the panel launches the
+    // first, so keeping the rest would mislead).
+    let defaults_normalized = config.normalize_profile_defaults();
+    let destinations = std::mem::take(&mut config.destinations);
+    (
+        config,
+        destinations,
+        ids_assigned > 0 || defaults_normalized,
+    )
+}
+
 impl OscRelayApp {
     pub fn new(cc: &eframe::CreationContext<'_>, runtime_handoff: Option<RuntimeHandoff>) -> Self {
         let logger = Logger::new();
         logger.set_egui_ctx(cc.egui_ctx.clone());
 
-        let mut loaded = config::load_config();
+        let loaded = config::load_config();
         if let Some(warning) = &loaded.warning {
             logger.push(warning.clone());
         }
@@ -315,16 +336,11 @@ impl OscRelayApp {
         // profiles existed have none, so assign them now and save
         // once at startup (the debounced save below).
         let config_needs_save = loaded.needs_save;
-        let ids_assigned = loaded.config.assign_missing_ids();
-        // A hand-edited config can mark several profiles default;
-        // only the first may stay default (the panel launches the
-        // first, so keeping the rest would mislead).
-        let defaults_normalized = loaded.config.normalize_profile_defaults();
-        let vrchat_settings = std::mem::take(&mut loaded.config.vrchat);
-        let vrchat_profiles = std::mem::take(&mut loaded.config.vrchat_profiles);
-        let detected_vrchat_exe = vrchat::detect_vrchat_exe(&vrchat_settings.exe_path_override);
+        let (config, startup_destinations, startup_fixups_changed) =
+            prepare_startup_config(loaded.config);
+        let detected_vrchat_exe = vrchat::detect_vrchat_exe(&config.vrchat.exe_path_override);
         let vrchat_override_missing = {
-            let trimmed = vrchat_settings.exe_path_override.trim();
+            let trimmed = config.vrchat.exe_path_override.trim();
             !trimmed.is_empty() && !Path::new(trimmed).is_file()
         };
 
@@ -336,7 +352,7 @@ impl OscRelayApp {
         // back unchanged — only the Settings selector changes
         // it — so the installer record is read only while no
         // setting exists.
-        let ui_language = loaded.config.ui_language.clone();
+        let ui_language = config.ui_language.clone();
         let config_value = if ui_language.is_empty() {
             None
         } else {
@@ -357,29 +373,20 @@ impl OscRelayApp {
         // user's language; nothing has painted yet at this point
         // in new(), so the later set_fonts is not a visible one.
         setup_fonts(&cc.egui_ctx, &logger);
-        let last_update_check_unix = loaded.config.last_update_check_unix;
-        let dismissed_update_version = loaded.config.dismissed_update_version.clone();
-
-        let auto_oscquery_fallback = loaded.config.auto_oscquery_fallback;
-        let advertised_address_override = loaded.config.advertised_address_override.clone();
         let cached_advertised_ip =
-            crate::oscquery::resolve_advertised(&advertised_address_override).ip;
-        let auto_start_relay = loaded.config.auto_start_relay;
-        let stop_apps_on_exit = loaded.config.stop_apps_on_exit;
-        let start_on_login = loaded.config.start_on_login;
-        let start_headless_on_login = loaded.config.start_headless_on_login;
-        let minimize_to_tray = loaded.config.minimize_to_tray;
-        let folders = loaded.config.folders.clone();
+            crate::oscquery::resolve_advertised(&config.advertised_address_override).ip;
 
         // Keep the Run registry value pointing at this exe. Done before
         // the first frame; it is a single registry read (and a write
         // only when the exe moved), and failures only log.
-        platform::reconcile_start_on_login(start_on_login, start_headless_on_login, &logger);
+        platform::reconcile_start_on_login(
+            config.start_on_login,
+            config.start_headless_on_login,
+            &logger,
+        );
 
         let mut next_id = 1_u64;
-        let destinations: Vec<DestinationEntry> = loaded
-            .config
-            .destinations
+        let destinations: Vec<DestinationEntry> = startup_destinations
             .into_iter()
             .map(|cfg| {
                 let id = next_id;
@@ -401,7 +408,7 @@ impl OscRelayApp {
         relay.update_targets(targets);
 
         let watcher = HmdWatcher::start(
-            loaded.config.watch_interval_ms,
+            config.watch_interval_ms,
             logger.clone(),
             Some(cc.egui_ctx.clone()),
         );
@@ -423,28 +430,13 @@ impl OscRelayApp {
             (false, false, false, false)
         };
 
+        let vrchat_editor = VrchatArgsEditor::from_args(config.vrchat.args.clone());
+        let listen_port_text = config.listen_port.to_string();
+
         let mut app = Self {
             config_path: loaded.path,
-            config: AppConfig {
-                listen_port: loaded.config.listen_port,
-                watch_interval_ms: loaded.config.watch_interval_ms,
-                auto_oscquery_fallback,
-                advertised_address_override: advertised_address_override.clone(),
-                auto_start_relay,
-                stop_apps_on_exit,
-                start_on_login,
-                start_headless_on_login,
-                minimize_to_tray,
-                tray_close_default_migrated: loaded.config.tray_close_default_migrated,
-                last_update_check_unix,
-                dismissed_update_version: dismissed_update_version.clone(),
-                ui_language: ui_language.clone(),
-                folders,
-                destinations: Vec::new(),
-                vrchat: vrchat_settings.clone(),
-                vrchat_profiles: vrchat_profiles.clone(),
-            },
-            listen_port_text: loaded.config.listen_port.to_string(),
+            config,
+            listen_port_text,
             destinations,
             next_id,
             relay,
@@ -478,7 +470,7 @@ impl OscRelayApp {
             tray_hide_notice_logged: false,
             relay_start_mark: None,
             relay_rx_hint_done: false,
-            vrchat_editor: VrchatArgsEditor::from_args(vrchat_settings.args.clone()),
+            vrchat_editor,
             detected_vrchat_exe,
             vrchat_override_missing,
             last_vrchat_running,
@@ -498,7 +490,7 @@ impl OscRelayApp {
             app.adopt_handoff_processes(&handoff);
         }
 
-        if ids_assigned > 0 || defaults_normalized || config_needs_save {
+        if startup_fixups_changed || config_needs_save {
             app.mark_config_dirty();
         }
 
@@ -2569,6 +2561,56 @@ impl eframe::App for OscRelayApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_config_keeps_every_field_but_destinations() {
+        // A fully populated config: every field set away from its
+        // default. The startup split must carry all of it over
+        // unchanged; only the destinations move out (the app owns
+        // them as entries, and config_snapshot fills the saved list
+        // back from the entries).
+        let populated = AppConfig {
+            listen_port: 9002,
+            watch_interval_ms: 250,
+            auto_oscquery_fallback: false,
+            auto_start_relay: true,
+            stop_apps_on_exit: true,
+            start_on_login: true,
+            start_headless_on_login: true,
+            minimize_to_tray: false,
+            tray_close_default_migrated: true,
+            advertised_address_override: "192.168.1.50".to_string(),
+            last_update_check_unix: 1_700_000_000,
+            dismissed_update_version: "1.2.3".to_string(),
+            ui_language: "ja".to_string(),
+            folders: vec!["Tools".to_string()],
+            destinations: vec![DestinationConfig {
+                id: "app-1".to_string(),
+                name: "Tool".to_string(),
+                ..Default::default()
+            }],
+            vrchat: crate::config::VrchatSettings {
+                exe_path_override: "C:/VRChat/VRChat.exe".to_string(),
+                ..Default::default()
+            },
+            vrchat_profiles: vec![VrchatProfile {
+                name: "Main".to_string(),
+                app_ids: vec!["app-1".to_string()],
+                is_default: true,
+                ..Default::default()
+            }],
+        };
+        let mut expected_kept = populated.clone();
+        expected_kept.destinations = Vec::new();
+
+        let (kept, destinations, changed) = prepare_startup_config(populated.clone());
+
+        assert_eq!(kept, expected_kept);
+        assert_eq!(destinations, populated.destinations);
+        // The destination already has an id and only one profile is
+        // default, so the startup fix-ups have nothing to change.
+        assert!(!changed);
+    }
 
     #[test]
     fn ui_texture_side_is_capped_without_exceeding_hardware_support() {
