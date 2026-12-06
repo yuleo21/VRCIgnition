@@ -17,6 +17,7 @@ impl OscRelayApp {
         launch_manual: &mut bool,
         stop_vrchat: &mut bool,
         stop_vrchat_instance: &mut Option<u64>,
+        show_vrchat_instance: &mut Option<u64>,
         launch_default_profile: &mut bool,
     ) {
         let tracked = self.launcher.vrchat_tracked();
@@ -114,6 +115,19 @@ impl OscRelayApp {
                 }
                 if ui.button(i18n::t("common.stop")).clicked() {
                     *stop_vrchat_instance = Some(instance.id);
+                }
+                // Brings this instance's game window forward so
+                // it can be told apart from the others on the
+                // desktop; only once the game itself is tracked
+                // and has a window.
+                if ui
+                    .add_enabled(
+                        crate::launcher::show_window_enabled(instance.pid, instance.has_window),
+                        egui::Button::new(i18n::t("vrchat.show_window")),
+                    )
+                    .clicked()
+                {
+                    *show_vrchat_instance = Some(instance.id);
                 }
             });
         }

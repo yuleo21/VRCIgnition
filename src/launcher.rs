@@ -576,7 +576,9 @@ pub enum VrchatInstanceState {
 /// One tracked VRChat instance, as the VRChat panel lists it:
 /// its number, its game process id once the game itself is
 /// tracked, the OSC port pair it launched with, how it was
-/// launched, and its state. The row's Stop acts on `id`.
+/// launched, and its state. The row's Stop acts on `id`; its
+/// Show window button is enabled when `has_window` says the
+/// game has a window to bring forward.
 #[derive(Debug, Clone)]
 pub struct VrchatInstanceInfo {
     pub id: u64,
@@ -585,6 +587,7 @@ pub struct VrchatInstanceInfo {
     pub ports: Option<(u16, u16)>,
     pub origin: VrchatLaunchOrigin,
     pub state: VrchatInstanceState,
+    pub has_window: bool,
 }
 
 /// The port facts one VRChat launch is judged against when it
@@ -732,15 +735,15 @@ struct VrchatGracefulStop {
     deadline: Instant,
 }
 
-/// Asks a process's main window to close (WM_CLOSE) and reports
-/// whether the ask was posted. False when the process has no
-/// window to ask: the caller then stops it the hard way.
+/// A process's main window, chosen the way the graceful close
+/// chooses: the first visible unowned top-level window of the
+/// process, else its first unowned one. None when the process
+/// has no unowned top-level window.
 #[cfg(windows)]
-fn post_close_request(pid: u32) -> bool {
+fn find_main_window(pid: u32) -> Option<usize> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
-        WM_CLOSE,
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER,
     };
 
     struct EnumState {
@@ -772,7 +775,23 @@ fn post_close_request(pid: u32) -> bool {
             &mut state as *mut EnumState as LPARAM,
         )
     };
-    let Some(hwnd) = pick_main_window(&state.windows) else {
+    pick_main_window(&state.windows)
+}
+
+#[cfg(not(windows))]
+fn find_main_window(_pid: u32) -> Option<usize> {
+    None
+}
+
+/// Asks a process's main window to close (WM_CLOSE) and reports
+/// whether the ask was posted. False when the process has no
+/// window to ask: the caller then stops it the hard way.
+#[cfg(windows)]
+fn post_close_request(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let Some(hwnd) = find_main_window(pid) else {
         return false;
     };
     (unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) }) != 0
@@ -781,6 +800,55 @@ fn post_close_request(pid: u32) -> bool {
 #[cfg(not(windows))]
 fn post_close_request(_pid: u32) -> bool {
     false
+}
+
+/// Brings a process's main window forward so the owner can tell
+/// which window it is: restores it when minimized, asks for the
+/// foreground, and flashes it — the flash runs until the window
+/// actually comes forward, so the window still identifies itself
+/// when the focus rules refuse the raise. False when the process
+/// has no window to bring forward.
+#[cfg(windows)]
+fn raise_process_window(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FlashWindowEx, IsIconic, SetForegroundWindow, ShowWindowAsync, FLASHWINFO, FLASHW_ALL,
+        FLASHW_TIMERNOFG, SW_RESTORE,
+    };
+
+    let Some(hwnd) = find_main_window(pid) else {
+        return false;
+    };
+    let hwnd = hwnd as HWND;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+        let mut info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        FlashWindowEx(&mut info);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn raise_process_window(_pid: u32) -> bool {
+    false
+}
+
+/// Whether an instance row's Show window button is enabled: the
+/// game process itself is tracked (its process id is known) and
+/// it has a main window to bring forward. While the bootstrapper
+/// is tracked or the adoption is still waiting there is no game
+/// process yet, so the button stays disabled.
+pub fn show_window_enabled(pid: Option<u32>, has_window: bool) -> bool {
+    pid.is_some() && has_window
 }
 
 pub struct Launcher {
@@ -937,6 +1005,20 @@ impl Launcher {
         }
     }
 
+    /// The game process id of the instance tracked under `id`,
+    /// once the game itself is tracked. While the bootstrapper
+    /// is tracked, or its adoption is still waiting, the tracked
+    /// process is not the game, and naming its id would point at
+    /// the wrong process.
+    fn vrchat_game_pid(&self, id: u64) -> Option<u32> {
+        if self.vrchat_bootstrappers.contains_key(&id)
+            || self.vrchat_adoptions.iter().any(|a| a.id == id)
+        {
+            return None;
+        }
+        self.processes.get(&id).map(|proc| proc.pid())
+    }
+
     /// The tracked VRChat instances, in launch order, as the
     /// panel lists them: one row per instance, with the facts
     /// its row shows and the id its Stop acts on. Instance-order
@@ -959,15 +1041,7 @@ impl Launcher {
                 } else {
                     VrchatInstanceState::Running
                 };
-                // The game process id exists only once the game
-                // itself is tracked: while the bootstrapper is
-                // tracked, or its adoption is still waiting, the
-                // tracked process is not the game, and naming its
-                // id would point at the wrong process.
-                let pid = match proc {
-                    Some(proc) if !bootstrapper && !adoption_pending => Some(proc.pid()),
-                    _ => None,
-                };
+                let pid = self.vrchat_game_pid(id);
                 Some(VrchatInstanceInfo {
                     id,
                     number: self.vrchat_instance_numbers.get(&id).copied().unwrap_or(0),
@@ -979,9 +1053,32 @@ impl Launcher {
                         .cloned()
                         .unwrap_or(VrchatLaunchOrigin::Default),
                     state,
+                    has_window: pid.is_some_and(|pid| find_main_window(pid).is_some()),
                 })
             })
             .collect()
+    }
+
+    /// Brings the game window of exactly the instance tracked
+    /// under `id` to the front — its panel row's Show window
+    /// button: how the owner tells several running instances
+    /// apart on the desktop. The window is restored when
+    /// minimized, raised, and flashed until it comes forward.
+    /// Returns false when the instance has no game window to
+    /// bring forward: still starting, or its window is gone.
+    pub fn show_vrchat_instance_window(&self, id: u64, logger: &Logger) -> bool {
+        let Some(pid) = self.vrchat_game_pid(id) else {
+            return false;
+        };
+        if !raise_process_window(pid) {
+            return false;
+        }
+        let name = self.vrchat_display_name(id);
+        logger.push(i18n::tf(
+            "log.launcher.window_shown",
+            &[("name", &name)],
+        ));
+        true
     }
 
     pub fn has_running(&self) -> bool {
@@ -2907,6 +3004,59 @@ mod tests {
         let instances = launcher.vrchat_instances();
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].number, 2);
+        launcher.stop_all(&logger);
+    }
+
+    #[test]
+    fn show_window_button_needs_a_game_process_with_a_window() {
+        // No game process yet (the bootstrapper is tracked, or
+        // the adoption is still waiting): disabled, window or not.
+        assert!(!show_window_enabled(None, false));
+        assert!(!show_window_enabled(None, true));
+        // A game process without a window has nothing to raise.
+        assert!(!show_window_enabled(Some(42), false));
+        assert!(show_window_enabled(Some(42), true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn show_window_acts_only_on_a_tracked_game_process() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        // Nothing tracked under the id: nothing to show.
+        assert!(!launcher.show_vrchat_instance_window(7, &logger));
+
+        let args = VrchatArgs {
+            extra_args: "30".to_string(),
+            ..VrchatArgs::default()
+        };
+        let ports = VrchatPortContext::default();
+        launcher.start_vrchat(
+            7,
+            "sleep",
+            &args,
+            &ports,
+            VrchatLaunchOrigin::Default,
+            &[],
+            false,
+            &logger,
+        );
+        let instances = launcher.vrchat_instances();
+        assert_eq!(instances.len(), 1);
+        assert!(instances[0].pid.is_some());
+        // This host's window layer finds no window for the
+        // process (windows are a Windows surface, and a sleep
+        // process has none anywhere), so the row reports no
+        // window, its button stays disabled, and the show
+        // attempt changes nothing and logs nothing.
+        assert!(!instances[0].has_window);
+        assert!(!show_window_enabled(
+            instances[0].pid,
+            instances[0].has_window
+        ));
+        let lines = logger.snapshot().len();
+        assert!(!launcher.show_vrchat_instance_window(instances[0].id, &logger));
+        assert_eq!(logger.snapshot().len(), lines);
         launcher.stop_all(&logger);
     }
 

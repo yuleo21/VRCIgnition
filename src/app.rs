@@ -1786,6 +1786,7 @@ impl eframe::App for OscRelayApp {
         let mut launch_manual = false;
         let mut stop_vrchat = false;
         let mut stop_vrchat_instance: Option<u64> = None;
+        let mut show_vrchat_instance: Option<u64> = None;
         let mut launch_default_profile = false;
         let mut remove_idx: Option<usize> = None;
         let mut start_idx: Option<usize> = None;
@@ -1834,6 +1835,7 @@ impl eframe::App for OscRelayApp {
                         &mut launch_manual,
                         &mut stop_vrchat,
                         &mut stop_vrchat_instance,
+                        &mut show_vrchat_instance,
                         &mut launch_default_profile,
                     );
                     ui.horizontal(|ui| {
@@ -2237,6 +2239,9 @@ impl eframe::App for OscRelayApp {
         }
         if let Some(id) = stop_vrchat_instance {
             self.launcher.stop_vrchat_instance(id, &self.logger);
+        }
+        if let Some(id) = show_vrchat_instance {
+            self.launcher.show_vrchat_instance_window(id, &self.logger);
         }
         if launch_default_profile {
             match self.config.vrchat_profiles.iter().position(|p| p.is_default) {
