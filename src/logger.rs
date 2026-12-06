@@ -13,12 +13,12 @@ const MAX_LOG_LINES: usize = 500;
 #[derive(Clone, Default)]
 pub struct Logger {
     inner: Arc<Mutex<LoggerInner>>,
+    file: Arc<Mutex<Option<File>>>,
 }
 
 struct LoggerInner {
     lines: VecDeque<String>,
     ctx: Option<egui::Context>,
-    file: Option<File>,
     buffer_lines: bool,
 }
 
@@ -27,7 +27,6 @@ impl Default for LoggerInner {
         Self {
             lines: VecDeque::new(),
             ctx: None,
-            file: None,
             buffer_lines: true,
         }
     }
@@ -58,16 +57,16 @@ impl Logger {
     pub fn set_log_file(&self, path: &Path) -> io::Result<()> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         let mut guard = self
-            .inner
+            .file
             .lock()
             .map_err(|_| io::Error::other("logger lock poisoned"))?;
-        guard.file = Some(file);
+        *guard = Some(file);
         Ok(())
     }
 
     pub fn push(&self, message: impl AsRef<str>) {
         let line = format!("[{}] {}", current_timestamp(), message.as_ref());
-        let (ctx, file_error) = {
+        let ctx = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
@@ -77,14 +76,20 @@ impl Logger {
                 }
                 guard.lines.push_back(line.clone());
             }
-            let file_error = guard
-                .file
-                .as_mut()
-                .and_then(|file| writeln!(file, "{line}").err());
-            if file_error.is_some() {
-                guard.file = None;
+            guard.ctx.clone()
+        };
+        let file_line = format!("{line}\n");
+        let file_error = match self.file.lock() {
+            Ok(mut guard) => {
+                let error = guard
+                    .as_mut()
+                    .and_then(|file| file.write_all(file_line.as_bytes()).err());
+                if error.is_some() {
+                    *guard = None;
+                }
+                error
             }
-            (guard.ctx.clone(), file_error)
+            Err(_) => None,
         };
         if let Some(err) = file_error {
             // English on purpose: the logger reports its own failure
