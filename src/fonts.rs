@@ -95,6 +95,28 @@ const FALLBACK_FONT_CANDIDATES: &[FontCandidate] = &[
     },
 ];
 
+// Monospace candidates for the log panel: a real monospace face comes
+// first, so ASCII digits and letters line up. The system font stays in
+// the Monospace family after it as the fallback for Japanese text.
+const MONO_FONT_CANDIDATES: &[FontCandidate] = &[
+    FontCandidate {
+        path: r"C:\Windows\Fonts\consola.ttf",
+        index: 0,
+    },
+    FontCandidate {
+        path: r"C:\Windows\Fonts\msgothic.ttc",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        index: 0,
+    },
+    FontCandidate {
+        path: "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
+        index: 0,
+    },
+];
+
 /// Whether font bytes pass ab_glyph's preflight parser at the given face
 /// index. epaint 0.34.3 uses skrifa instead, so this reduces obviously bad
 /// candidates but does not guarantee that epaint will accept the font; its
@@ -117,6 +139,21 @@ fn jp_font_source_logged(logger: Option<&Logger>) -> Option<FontSource> {
 fn system_font_source_logged(logger: Option<&Logger>) -> Option<FontSource> {
     jp_font_source_logged(logger)
         .or_else(|| font_source_from_candidates(FALLBACK_FONT_CANDIDATES, logger))
+}
+
+fn monospace_font_source_logged(logger: Option<&Logger>) -> Option<FontSource> {
+    font_source_from_candidates(MONO_FONT_CANDIDATES, logger)
+}
+
+/// The Monospace family's font names, in order: the monospace face when
+/// one was adopted, then the system font, which supplies the Japanese
+/// glyphs the monospace face lacks.
+fn monospace_family_names(has_monospace_font: bool) -> Vec<String> {
+    if has_monospace_font {
+        vec!["monospace_font".to_owned(), "system_font".to_owned()]
+    } else {
+        vec!["system_font".to_owned()]
+    }
 }
 
 fn font_source_from_candidates(
@@ -175,10 +212,22 @@ fn system_font_definitions(logger: Option<&Logger>) -> Option<egui::FontDefiniti
             &[("path", source.path), ("index", &index), ("size", &size)],
         ));
     }
-    Some(font_definitions_from_source(source))
+    // A monospace candidate that is the system font itself needs no
+    // second registration under another name.
+    let monospace_source = monospace_font_source_logged(logger)
+        .filter(|mono| mono.path != source.path || mono.index != source.index);
+    Some(font_definitions_from_sources(source, monospace_source))
 }
 
+#[cfg(test)]
 fn font_definitions_from_source(source: FontSource) -> egui::FontDefinitions {
+    font_definitions_from_sources(source, None)
+}
+
+fn font_definitions_from_sources(
+    source: FontSource,
+    monospace_source: Option<FontSource>,
+) -> egui::FontDefinitions {
     // Borrowed static data: epaint's FontData clones share the mapping.
     let mut data = egui::FontData::from_static(source.bytes);
     data.index = source.index;
@@ -190,9 +239,17 @@ fn font_definitions_from_source(source: FontSource) -> egui::FontDefinitions {
         egui::FontFamily::Proportional,
         vec!["system_font".to_owned()],
     );
-    fonts
-        .families
-        .insert(egui::FontFamily::Monospace, vec!["system_font".to_owned()]);
+    if let Some(monospace_source) = monospace_source {
+        let mut monospace_data = egui::FontData::from_static(monospace_source.bytes);
+        monospace_data.index = monospace_source.index;
+        fonts
+            .font_data
+            .insert("monospace_font".to_owned(), monospace_data.into());
+    }
+    fonts.families.insert(
+        egui::FontFamily::Monospace,
+        monospace_family_names(fonts.font_data.contains_key("monospace_font")),
+    );
     fonts
 }
 
@@ -249,6 +306,60 @@ mod tests {
             .expect("the Japanese font candidate list is not empty");
         assert_eq!(candidate.path, r"C:\Windows\Fonts\meiryo.ttc");
         assert_eq!(candidate.index, 0);
+    }
+
+    #[test]
+    fn mono_font_candidates_start_with_consolas_then_ms_gothic() {
+        let first = MONO_FONT_CANDIDATES
+            .first()
+            .expect("the monospace font candidate list is not empty");
+        assert_eq!(first.path, r"C:\Windows\Fonts\consola.ttf");
+        assert_eq!(first.index, 0);
+        let second = MONO_FONT_CANDIDATES
+            .get(1)
+            .expect("the monospace font candidate list has a second entry");
+        assert_eq!(second.path, r"C:\Windows\Fonts\msgothic.ttc");
+        assert_eq!(second.index, 0);
+    }
+
+    #[test]
+    fn monospace_family_puts_the_monospace_font_first_and_keeps_the_system_font() {
+        assert_eq!(
+            monospace_family_names(true),
+            vec!["monospace_font".to_owned(), "system_font".to_owned()]
+        );
+        assert_eq!(
+            monospace_family_names(false),
+            vec!["system_font".to_owned()]
+        );
+    }
+
+    #[test]
+    fn font_definitions_with_a_monospace_source_register_it_first_for_monospace_only() {
+        static SYSTEM_BYTES: [u8; 5] = [0, 1, 2, 3, 4];
+        static MONO_BYTES: [u8; 4] = [5, 6, 7, 8];
+        let definitions = font_definitions_from_sources(
+            FontSource {
+                bytes: &SYSTEM_BYTES,
+                index: 1,
+                path: "system",
+            },
+            Some(FontSource {
+                bytes: &MONO_BYTES,
+                index: 0,
+                path: "mono",
+            }),
+        );
+        assert_eq!(definitions.font_data.len(), 2);
+        assert_eq!(definitions.font_data["monospace_font"].index, 0);
+        assert_eq!(
+            definitions.families.get(&egui::FontFamily::Proportional),
+            Some(&vec!["system_font".to_owned()])
+        );
+        assert_eq!(
+            definitions.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["monospace_font".to_owned(), "system_font".to_owned()])
+        );
     }
 
     #[test]
