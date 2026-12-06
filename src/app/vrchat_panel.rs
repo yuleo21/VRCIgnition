@@ -18,7 +18,6 @@ impl OscRelayApp {
         stop_vrchat: &mut bool,
         stop_vrchat_instance: &mut Option<u64>,
         show_vrchat_instance: &mut Option<u64>,
-        notify_test_instance: &mut Option<u64>,
         launch_default_profile: &mut bool,
     ) {
         let tracked = self.launcher.vrchat_tracked();
@@ -129,21 +128,6 @@ impl OscRelayApp {
                     .clicked()
                 {
                     *show_vrchat_instance = Some(instance.id);
-                }
-                // The Notify test experiment (SPEC 2.8):
-                // advertises a second OSCQuery service named
-                // after this instance for 60 seconds, to learn
-                // whether VRChat's discovery notification can
-                // be aimed at one instance. Same enablement as
-                // Show window: the game itself must be tracked.
-                if ui
-                    .add_enabled(
-                        crate::launcher::show_window_enabled(instance.pid, instance.has_window),
-                        egui::Button::new(i18n::t("vrchat.notify_test")),
-                    )
-                    .clicked()
-                {
-                    *notify_test_instance = Some(instance.id);
                 }
             });
         }

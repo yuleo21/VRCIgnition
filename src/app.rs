@@ -203,11 +203,6 @@ pub struct OscRelayApp {
     window_hidden: AtomicBool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
-    // The Notify test experiment's extra OSCQuery advertisement
-    // (SPEC 2.8), up for at most 60 seconds from its row's
-    // button press. Runtime state only; logic() withdraws it
-    // when its time runs out.
-    notify_test: Option<crate::oscquery::NotifyTestService>,
     new_folder_text: String,
     // Runtime state for folder rename edit mode. Never saved to config.json.
     renaming_folder: Option<String>,
@@ -456,7 +451,6 @@ impl OscRelayApp {
             window_hidden: AtomicBool::new(false),
             pending_conflict: None,
             fallback_ephemeral_port: None,
-            notify_test: None,
             new_folder_text: String::new(),
             renaming_folder: None,
             rename_buffer: String::new(),
@@ -872,66 +866,6 @@ impl OscRelayApp {
             }
             Err(msg) => {
                 self.logger.push(msg);
-            }
-        }
-    }
-
-    /// One row's Notify test button (SPEC 2.8): starts the
-    /// experiment advertisement for that instance, withdraws it
-    /// when the same row's button is pressed again, and replaces
-    /// it when another row's button is pressed — only one
-    /// experiment advertisement is ever up. The fetch attribution
-    /// judges against the instances tracked at this moment.
-    fn toggle_notify_test(&mut self, id: u64) {
-        let instances = self.launcher.vrchat_instances();
-        let Some(instance) = instances.iter().find(|i| i.id == id) else {
-            return;
-        };
-        let Some(target_pid) = instance.pid else {
-            return;
-        };
-        let number = instance.number;
-        let display_name = format!("VRChat #{number}");
-        let active = self.notify_test.as_ref().map(|test| test.number());
-        match crate::oscquery::notify_test_press(active, number) {
-            crate::oscquery::NotifyTestPress::Withdraw => {
-                self.notify_test = None;
-                self.logger.push(i18n::tf(
-                    "log.oscquery.notify_test_stopped",
-                    &[("name", &display_name)],
-                ));
-            }
-            crate::oscquery::NotifyTestPress::Start
-            | crate::oscquery::NotifyTestPress::Replace => {
-                // Dropping the replaced service withdraws its
-                // advertisement before the new one goes up.
-                self.notify_test = None;
-                let resolved =
-                    crate::oscquery::resolve_advertised(&self.config.advertised_address_override);
-                let vrchat_pids: Vec<u32> = instances.iter().filter_map(|i| i.pid).collect();
-                match crate::oscquery::NotifyTestService::start(
-                    number,
-                    target_pid,
-                    vrchat_pids,
-                    resolved.ip,
-                    !resolved.is_override,
-                    self.logger.clone(),
-                ) {
-                    Ok(service) => {
-                        self.logger.push(i18n::tf(
-                            "log.oscquery.notify_test_started",
-                            &[
-                                ("name", &display_name),
-                                ("advertised", service.advertised_name()),
-                                ("port", &service.http_port().to_string()),
-                            ],
-                        ));
-                        self.notify_test = Some(service);
-                    }
-                    Err(msg) => {
-                        self.logger.push(msg);
-                    }
-                }
             }
         }
     }
@@ -1817,19 +1751,6 @@ impl eframe::App for OscRelayApp {
             self.relay_start_mark = None;
         }
 
-        // The Notify test advertisement withdraws itself when
-        // its 60 seconds run out, whether or not the window is
-        // up to see it.
-        if self.notify_test.as_ref().is_some_and(|test| test.expired()) {
-            if let Some(test) = self.notify_test.take() {
-                self.logger.push(i18n::tf(
-                    "log.oscquery.notify_test_expired",
-                    &[("name", &format!("VRChat #{}", test.number()))],
-                ));
-                drop(test);
-            }
-        }
-
         // The relay needs no timer: incoming packets and discovery
         // stage changes request repaints themselves, and the conflict
         // banner is static. Running apps are the one state that only
@@ -1864,7 +1785,6 @@ impl eframe::App for OscRelayApp {
         let mut stop_vrchat = false;
         let mut stop_vrchat_instance: Option<u64> = None;
         let mut show_vrchat_instance: Option<u64> = None;
-        let mut notify_test_instance: Option<u64> = None;
         let mut launch_default_profile = false;
         let mut remove_idx: Option<usize> = None;
         let mut start_idx: Option<usize> = None;
@@ -1914,7 +1834,6 @@ impl eframe::App for OscRelayApp {
                         &mut stop_vrchat,
                         &mut stop_vrchat_instance,
                         &mut show_vrchat_instance,
-                        &mut notify_test_instance,
                         &mut launch_default_profile,
                     );
                     ui.horizontal(|ui| {
@@ -2321,9 +2240,6 @@ impl eframe::App for OscRelayApp {
         }
         if let Some(id) = show_vrchat_instance {
             self.launcher.show_vrchat_instance_window(id, &self.logger);
-        }
-        if let Some(id) = notify_test_instance {
-            self.toggle_notify_test(id);
         }
         if launch_default_profile {
             match self.config.vrchat_profiles.iter().position(|p| p.is_default) {
