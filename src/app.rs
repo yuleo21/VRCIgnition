@@ -942,7 +942,7 @@ impl OscRelayApp {
                     args,
                     &ports,
                     &status.vrchat_pids,
-                    status.bootstrapper_running,
+                    status.bootstrapper_running || status.vrchat_starting,
                     &self.logger,
                 );
             }
@@ -1563,6 +1563,7 @@ impl eframe::App for OscRelayApp {
                         &self.logger,
                         &status.vrchat_pids,
                         status.bootstrapper_running,
+                        status.vrchat_starting,
                         self.config.listen_port,
                         &self.registered_app_ports(),
                     );
@@ -1646,6 +1647,7 @@ impl eframe::App for OscRelayApp {
             &self.logger,
             &status.vrchat_pids,
             status.bootstrapper_running,
+            status.vrchat_starting,
             self.config.listen_port,
             &self.registered_app_ports(),
         );

@@ -297,6 +297,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             &logger,
             &status.vrchat_pids,
             status.bootstrapper_running,
+            status.vrchat_starting,
             settings.listen_port,
             &app_ports,
         );
@@ -532,6 +533,7 @@ mod tests {
                 vrchat_pid: Some(42),
                 vrchat_pids: vec![42],
                 bootstrapper_running: false,
+                vrchat_starting: false,
                 method: None,
             }
             .source_states(),

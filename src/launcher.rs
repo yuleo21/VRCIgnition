@@ -442,12 +442,15 @@ struct VrchatAdoption {
 /// anti-cheat start or a launch the user started elsewhere.
 const VRCHAT_LAUNCH_DEFER_WINDOW: Duration = Duration::from_secs(120);
 
-/// Whether a VRChat launch starts now or waits for the
-/// bootstrapper. Only a bootstrapper target can conflict: the
-/// bootstrapper is single-instance, so starting one while another
-/// (this launcher's, or one the watcher reports) is running, or
-/// while an earlier launch is already waiting, fails. A direct
-/// VRChat.exe target has no bootstrapper and always starts.
+/// Whether a VRChat launch starts now or waits for the EAC
+/// restriction to clear. Only a bootstrapper target can
+/// conflict: the restriction is single-instance, so starting a
+/// bootstrapper while the watcher reports the launch path busy —
+/// another bootstrapper running, or a game process still inside
+/// its startup window (see watcher.rs) — or while one of this
+/// launcher's own bootstrappers is running, or while an earlier
+/// launch is already waiting, fails. A direct VRChat.exe target
+/// has no bootstrapper and always starts.
 #[derive(Debug, PartialEq, Eq)]
 enum VrchatLaunchDecision {
     Start,
@@ -456,11 +459,11 @@ enum VrchatLaunchDecision {
 
 fn vrchat_launch_decision(
     bootstrapper_target: bool,
-    bootstrapper_busy: bool,
+    launcher_busy: bool,
     own_bootstrapper_running: bool,
     queue_nonempty: bool,
 ) -> VrchatLaunchDecision {
-    if bootstrapper_target && (bootstrapper_busy || own_bootstrapper_running || queue_nonempty) {
+    if bootstrapper_target && (launcher_busy || own_bootstrapper_running || queue_nonempty) {
         VrchatLaunchDecision::Defer
     } else {
         VrchatLaunchDecision::Start
@@ -468,9 +471,9 @@ fn vrchat_launch_decision(
 }
 
 /// What one deferred-launch poll does, decided from the deadline,
-/// the time, and whether a bootstrapper is still up. Expiry wins
-/// over the busy state: a request whose bound ran out while the
-/// bootstrapper stayed busy is dropped, not held longer.
+/// the time, and whether the launch path is still busy. Expiry
+/// wins over the busy state: a request whose bound ran out while
+/// the path stayed busy is dropped, not held longer.
 #[derive(Debug, PartialEq, Eq)]
 enum DeferredDecision {
     Fire,
@@ -481,22 +484,24 @@ enum DeferredDecision {
 fn deferred_decision(
     deadline: Instant,
     now: Instant,
-    bootstrapper_busy: bool,
+    launcher_busy: bool,
     own_bootstrapper_running: bool,
 ) -> DeferredDecision {
     if now >= deadline {
         DeferredDecision::Drop
-    } else if bootstrapper_busy || own_bootstrapper_running {
+    } else if launcher_busy || own_bootstrapper_running {
         DeferredDecision::Wait
     } else {
         DeferredDecision::Fire
     }
 }
 
-/// A VRChat launch waiting for the EAC bootstrapper to clear. The
-/// launch fires from the exit poll once no bootstrapper is
-/// reported and none of this launcher's own is tracked; past the
-/// deadline it is dropped instead. The baseline of pre-existing
+/// A VRChat launch waiting for the EAC restriction to clear. The
+/// launch fires from the exit poll once the watcher reports the
+/// launch path clear — no bootstrapper, and no game process
+/// inside its startup window — and none of this launcher's own
+/// bootstrappers is tracked; past the deadline it is dropped
+/// instead. The baseline of pre-existing
 /// game processes is taken when the launch actually starts, not
 /// when it was requested, so instances that appeared during the
 /// wait are not adopted by it either. The launch setup and the
@@ -892,16 +897,20 @@ impl Launcher {
     /// launch state: bootstrapper adoptions, graceful-stop waits,
     /// and deferred launches. `vrchat_game_pids` is every game
     /// process the watcher currently reports (its VRChat.exe
-    /// detection), and `bootstrapper_running` is its launch.exe
-    /// presence.
+    /// detection), `bootstrapper_running` is its launch.exe
+    /// presence, and `vrchat_starting` is a game process still
+    /// inside its startup window; the last two together are the
+    /// launch path's busy state for deferred launches.
     pub fn poll_exits(
         &mut self,
         logger: &Logger,
         vrchat_game_pids: &[u32],
         bootstrapper_running: bool,
+        vrchat_starting: bool,
         listen_port: u16,
         app_ports: &[u16],
     ) {
+        let launcher_busy = bootstrapper_running || vrchat_starting;
         let mut finished = Vec::new();
         for (&id, proc) in &mut self.processes {
             if let Some(result) = proc.poll_exit() {
@@ -1007,7 +1016,8 @@ impl Launcher {
 
         // Deferred launches, in request order. Firing one starts
         // its bootstrapper, which the own-bootstrapper check then
-        // holds the rest of the queue against until it exits.
+        // holds the rest of the queue against until it exits and
+        // its game leaves the startup window.
         loop {
             let Some(front) = self.vrchat_deferred.front() else {
                 break;
@@ -1015,7 +1025,7 @@ impl Launcher {
             match deferred_decision(
                 front.deadline,
                 Instant::now(),
-                bootstrapper_running,
+                launcher_busy,
                 self.own_bootstrapper_running(),
             ) {
                 DeferredDecision::Fire => {
@@ -1183,15 +1193,16 @@ impl Launcher {
     /// one takes the first free deconfliction block for the ports
     /// whose switch in `ports` is on.
     ///
-    /// When the target is the EAC bootstrapper (launch.exe) and a
-    /// bootstrapper is already running — `bootstrapper_busy` from
-    /// the watcher, one of this launcher's own, or an earlier
-    /// deferred launch waiting — the launch is deferred instead:
-    /// the bootstrapper is single-instance and a second start
-    /// while it is up fails. The exit poll fires the deferred
-    /// launch once the bootstrapper clears, or drops it at its
-    /// deadline (see poll_exits). A direct VRChat.exe target never
-    /// defers.
+    /// When the target is the EAC bootstrapper (launch.exe) and
+    /// the launch path is busy — `launcher_busy` from the watcher
+    /// (a bootstrapper running, or a game process still inside
+    /// its startup window), one of this launcher's own
+    /// bootstrappers, or an earlier deferred launch waiting —
+    /// the launch is deferred instead: the EAC restriction is
+    /// single-instance and a second start while it applies
+    /// fails. The exit poll fires the deferred launch once the
+    /// path clears, or drops it at its deadline (see poll_exits).
+    /// A direct VRChat.exe target never defers.
     pub fn start_vrchat(
         &mut self,
         entry_id: u64,
@@ -1199,7 +1210,7 @@ impl Launcher {
         args: &VrchatArgs,
         ports: &VrchatPortContext,
         game_pids: &[u32],
-        bootstrapper_busy: bool,
+        launcher_busy: bool,
         logger: &Logger,
     ) {
         if self.vrchat_primary.is_none() {
@@ -1207,7 +1218,7 @@ impl Launcher {
         }
         let decision = vrchat_launch_decision(
             is_bootstrapper_path(exe),
-            bootstrapper_busy,
+            launcher_busy,
             self.own_bootstrapper_running(),
             !self.vrchat_deferred.is_empty(),
         );
@@ -2384,12 +2395,32 @@ mod tests {
         assert!(launcher.running_ids().is_empty());
         assert!(launcher.vrchat_tracked());
         // Still busy at the next poll: still waiting.
-        launcher.poll_exits(&logger, &[], true, 9001, &[]);
+        launcher.poll_exits(&logger, &[], true, false, 9001, &[]);
         assert!(launcher.vrchat_tracked());
         // The bootstrapper cleared: the launch fires. Its target
         // does not exist here, so the start fails and the queue
         // drains instead of retrying.
-        launcher.poll_exits(&logger, &[], false, 9001, &[]);
+        launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
+        assert!(!launcher.vrchat_tracked());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vrchat_launch_waits_out_the_startup_window() {
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        let args = VrchatArgs::default();
+        let ports = VrchatPortContext::default();
+        launcher.start_vrchat(7, "/no/such/launch.exe", &args, &ports, &[], true, &logger);
+        assert!(launcher.vrchat_tracked());
+        // The bootstrapper is gone, but a game process is still
+        // inside its startup window: the launch keeps waiting.
+        launcher.poll_exits(&logger, &[], false, true, 9001, &[]);
+        assert!(launcher.vrchat_tracked());
+        assert!(launcher.running_ids().is_empty());
+        // The window passed too: the launch fires (and fails on
+        // the missing target, draining the queue).
+        launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
         assert!(!launcher.vrchat_tracked());
     }
 
@@ -2404,7 +2435,7 @@ mod tests {
         assert!(launcher.stop(7, "VRChat", &logger));
         assert!(!launcher.vrchat_tracked());
         // Nothing fires for the cancelled launch afterwards.
-        launcher.poll_exits(&logger, &[], false, 9001, &[]);
+        launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
         assert!(launcher.running_ids().is_empty());
     }
 
@@ -2484,7 +2515,7 @@ mod tests {
         assert_eq!(launcher.vrchat_instance_ports.len(), 1);
         // The bootstrapper clears and the launch fires: its ports
         // are allocated now, against the running instance.
-        launcher.poll_exits(&logger, &[], false, 9001, &[]);
+        launcher.poll_exits(&logger, &[], false, false, 9001, &[]);
         assert_eq!(launcher.vrchat_instance_ports.len(), 2);
         assert!(launcher
             .vrchat_instance_ports

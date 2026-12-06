@@ -68,6 +68,15 @@ pub struct HmdStatus {
     // named launch.exe would also hold launches back, until the
     // deferral bound drops them.
     pub bootstrapper_running: bool,
+    // A VRChat.exe process is still inside its startup window
+    // (VRCHAT_STARTUP_WINDOW from its creation): the game is
+    // loading EAC on its splash screen, after the bootstrapper
+    // has already exited, and the EAC single-instance restriction
+    // covers that phase too, so the launch deferral treats it as
+    // busy the same way as the bootstrapper (see launcher.rs). A
+    // game that has been running longer than the window does not
+    // set this.
+    pub vrchat_starting: bool,
     pub method: Option<DetectionMethod>,
 }
 
@@ -230,6 +239,7 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
     let mut oculus = false;
     let mut steamvr_running = false;
     let mut vrchat_pids = Vec::new();
+    let mut vrchat_newest_start: Option<u64> = None;
     let mut bootstrapper_running = false;
     let mut vd_pids = Vec::new();
 
@@ -243,6 +253,12 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         }
         if is_vrchat_process(name) {
             vrchat_pids.push(pid.as_u32());
+            // The creation time rides along on the same process
+            // refresh; only the newest one decides the startup
+            // window, so the rest are not kept.
+            let start = proc_info.start_time();
+            vrchat_newest_start =
+                Some(vrchat_newest_start.map_or(start, |newest| newest.max(start)));
         }
         if is_bootstrapper_process(name) {
             bootstrapper_running = true;
@@ -273,6 +289,11 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         None
     };
 
+    let now_secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
     HmdStatus {
         hmd_connected: method.is_some(),
         steamvr_running,
@@ -280,7 +301,33 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         vrchat_pid,
         vrchat_pids,
         bootstrapper_running,
+        vrchat_starting: vrchat_starting(vrchat_newest_start, now_secs),
         method,
+    }
+}
+
+/// How long after a VRChat.exe process is created it still
+/// counts as starting. The EAC single-instance restriction
+/// covers the game while it loads EAC on its splash screen,
+/// after the bootstrapper has already exited, so the launch
+/// deferral holds launches back for this long past a game
+/// process's appearance. The bound is a chosen constant
+/// covering that loading, not a measured EAC signal.
+const VRCHAT_STARTUP_WINDOW: Duration = Duration::from_secs(30);
+
+/// Whether the newest VRChat process (created at
+/// `newest_start_time`, seconds since the epoch, None while no
+/// game process is present) is still inside its startup window
+/// at `now` (same scale). A creation time in the future counts
+/// as inside: the two clock readings cannot be reconciled, and
+/// holding a launch back is the safe side. A creation time of 0
+/// (the platform could not report one) reads as long past the
+/// window, so an unmeasurable process never holds launches back
+/// for good.
+fn vrchat_starting(newest_start_time: Option<u64>, now: u64) -> bool {
+    match newest_start_time {
+        Some(start) => now.saturating_sub(start) < VRCHAT_STARTUP_WINDOW.as_secs(),
+        None => false,
     }
 }
 
@@ -586,6 +633,41 @@ mod tests {
             .process(current_pid)
             .expect("the current process should be present after refresh");
         assert!(!process.name().is_empty());
+    }
+
+    #[test]
+    fn name_only_refresh_keeps_process_start_times_available() {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessRefreshKind::new());
+        let current_pid = sysinfo::Pid::from_u32(std::process::id());
+        let process = sys
+            .process(current_pid)
+            .expect("the current process should be present after refresh");
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        assert!(process.start_time() > 0 && process.start_time() <= now);
+    }
+
+    #[test]
+    fn vrchat_starting_inside_the_window() {
+        // Created 10 seconds ago: still loading.
+        assert!(vrchat_starting(Some(1_000), 1_010));
+        // Created in the future (clock readings disagree): the
+        // safe side is to treat it as inside.
+        assert!(vrchat_starting(Some(2_000), 1_000));
+    }
+
+    #[test]
+    fn vrchat_starting_after_the_window() {
+        // At the bound the window is over.
+        assert!(!vrchat_starting(Some(1_000), 1_030));
+        // A game started minutes ago never holds launches back.
+        assert!(!vrchat_starting(Some(1_000), 4_600));
+        // No game process, and an unmeasurable creation time.
+        assert!(!vrchat_starting(None, 1_000));
+        assert!(!vrchat_starting(Some(0), 1_700_000_000));
     }
 
     #[test]
