@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use vrc_ignition::handoff::RuntimeHandoff;
-use vrc_ignition::{app, headless, instance};
+use vrc_ignition::{app, headless, instance, platform};
 use vrc_ignition::PRODUCT_NAME;
 
 // Opt-in allocator swap for the Private WS A/B (SPEC revision 47).
@@ -78,6 +78,7 @@ fn main() {
     let mode = match parse_startup_mode(&args) {
         Ok(mode) => mode,
         Err(err) => {
+            platform::attach_parent_console();
             eprintln!("{err}. Use --help for usage.");
             std::process::exit(2);
         }
@@ -100,6 +101,7 @@ fn main() {
     };
     if let Some(pid) = wait_for_parent {
         if let Err(err) = instance::wait_for_process_exit(pid) {
+            platform::attach_parent_console();
             eprintln!("could not wait for the previous process to exit: {err}");
             std::process::exit(1);
         }
@@ -135,6 +137,7 @@ fn main() {
                 run_gui(handoff).map_err(|err| err.to_string())
             };
             if let Err(err) = result {
+                platform::attach_parent_console();
                 eprintln!("{err}");
                 std::process::exit(1);
             }
@@ -145,10 +148,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        StartupMode::Help => println!(
-            "{}\n\nUsage:\n  VRCIgnition.exe              Start the windowed app\n  VRCIgnition.exe --headless   Run monitoring and automation without a window\n  VRCIgnition.exe --help       Show this help",
-            PRODUCT_NAME
-        ),
+        StartupMode::Help => {
+            platform::attach_parent_console();
+            println!(
+                "{}\n\nUsage:\n  VRCIgnition.exe              Start the windowed app\n  VRCIgnition.exe --headless   Run monitoring and automation without a window\n  VRCIgnition.exe --help       Show this help",
+                PRODUCT_NAME
+            );
+        }
     }
 }
 
