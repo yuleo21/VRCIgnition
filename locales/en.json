@@ -117,6 +117,7 @@
   "log.launcher.stop_failed": "[{name}] Could not stop ({path}): {error}",
   "log.launcher.stop_failed_admin": "[{name}] Could not stop ({path}): Running as administrator so it cannot be stopped from this launcher; close the app itself.",
   "log.launcher.stopped": "[{name}] Stopped ({path})",
+  "log.launcher.vrchat_adopted": "[{name}] Started (PID: {pid})",
   "log.oscquery.http_accept": "Error accepting OSCQuery HTTP connection: {error}",
   "log.oscquery.http_port_failed": "Could not get OSCQuery HTTP port: {error}",
   "log.oscquery.http_spawn_failed": "Could not start OSCQuery HTTP thread: {error}",

@@ -48,6 +48,11 @@ pub struct HmdStatus {
     // startup and the app's trigger evaluation treats that exactly
     // like the HMD and SteamVR sources (one start transition).
     pub vrchat_running: bool,
+    // The VRChat.exe process id behind vrchat_running (the first
+    // match when several exist), None while no client process is
+    // present. The launcher adopts this process after the EAC
+    // bootstrapper hands off to it (see launcher.rs).
+    pub vrchat_pid: Option<u32>,
     pub method: Option<DetectionMethod>,
 }
 
@@ -206,7 +211,7 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
 
     let mut oculus = false;
     let mut steamvr_running = false;
-    let mut vrchat_running = false;
+    let mut vrchat_pid = None;
     let mut vd_pids = Vec::new();
 
     for (pid, proc_info) in sys.processes() {
@@ -217,8 +222,8 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
         if process_matches(name, "vrcompositor") {
             steamvr_running = true;
         }
-        if is_vrchat_process(name) {
-            vrchat_running = true;
+        if is_vrchat_process(name) && vrchat_pid.is_none() {
+            vrchat_pid = Some(pid.as_u32());
         }
         if process_matches(name, "VirtualDesktop.Streamer") {
             vd_pids.push(pid.as_u32());
@@ -245,7 +250,8 @@ fn poll_once(sys: &mut System, pico_tailer: &mut PicoLogTailer) -> HmdStatus {
     HmdStatus {
         hmd_connected: method.is_some(),
         steamvr_running,
-        vrchat_running,
+        vrchat_running: vrchat_pid.is_some(),
+        vrchat_pid,
         method,
     }
 }

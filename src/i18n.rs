@@ -287,6 +287,7 @@ pub const KEYS: &[&str] = &[
     "log.launcher.stop_failed",
     "log.launcher.stop_failed_admin",
     "log.launcher.stopped",
+    "log.launcher.vrchat_adopted",
     "log.oscquery.http_accept",
     "log.oscquery.http_port_failed",
     "log.oscquery.http_spawn_failed",

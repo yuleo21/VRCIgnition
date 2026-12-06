@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 use crate::config::DestinationConfig;
 use crate::i18n;
@@ -340,21 +341,99 @@ impl Drop for ShellProcess {
     }
 }
 
+/// How long a VRChat launch waits for its game process after the
+/// bootstrapper exits. EAC normally hands off within seconds; the
+/// window only has to cover a slow anti-cheat start.
+const VRCHAT_ADOPTION_WINDOW: Duration = Duration::from_secs(60);
+
+/// Whether a launch target is the EAC bootstrapper: a file named
+/// launch.exe. Only the VRChat start path produces one (the detected
+/// install's bootstrapper, see vrchat.rs); any other file is used as
+/// given and tracked directly. The name is split off as text, on
+/// either separator, so the answer does not depend on the platform
+/// this code is compiled for.
+fn is_bootstrapper_path(exe: &str) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    name.eq_ignore_ascii_case("launch.exe")
+}
+
+/// The game exe a bootstrapper hands off to: VRChat.exe in the same
+/// folder, keeping the bootstrapper path's own separator. A
+/// bootstrapper path without a folder keeps the bare name.
+fn vrchat_game_exe_path(bootstrapper_exe: &str) -> String {
+    match bootstrapper_exe.rfind(['\\', '/']) {
+        Some(idx) => format!("{}VRChat.exe", &bootstrapper_exe[..=idx]),
+        None => "VRChat.exe".to_string(),
+    }
+}
+
+/// What one adoption poll does, decided from the deadline, the time
+/// and the game process the watcher currently reports. A reported
+/// game process wins over the deadline: a game that is there when
+/// the poll runs is adopted even if the window has just closed.
+#[derive(Debug, PartialEq, Eq)]
+enum AdoptionDecision {
+    Adopt(u32),
+    Expire,
+    Wait,
+}
+
+fn adoption_decision(
+    deadline: Instant,
+    now: Instant,
+    game_pid: Option<u32>,
+) -> AdoptionDecision {
+    match game_pid {
+        Some(pid) => AdoptionDecision::Adopt(pid),
+        None if now >= deadline => AdoptionDecision::Expire,
+        None => AdoptionDecision::Wait,
+    }
+}
+
+/// A VRChat launch whose bootstrapper has exited while the game
+/// process has not been adopted yet. The bootstrapper exiting is
+/// its normal hand-off to VRChat.exe, not the end of the launch, so
+/// the entry keeps counting as running until the game process is
+/// adopted under the same id or the deadline passes.
+struct VrchatAdoption {
+    id: u64,
+    /// The bootstrapper's exit line, logged only when no game
+    /// process appears before the deadline: the launch then failed.
+    exit_message: String,
+    /// The game exe next to the bootstrapper, named by the adopted
+    /// entry and its stop log.
+    game_exe: String,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 pub struct Launcher {
     processes: HashMap<u64, ManagedProcess>,
+    /// The entry whose tracked process is the VRChat bootstrapper:
+    /// its exit opens the adoption window instead of ending the
+    /// launch. Set by start_vrchat, cleared when the entry leaves
+    /// tracking any other way.
+    vrchat_bootstrapper: Option<u64>,
+    /// A VRChat launch waiting for its game process (see
+    /// VrchatAdoption). At most one launch can be in this state.
+    vrchat_adoption: Option<VrchatAdoption>,
 }
 
 impl Launcher {
     pub fn is_running(&self, id: u64) -> bool {
         self.processes.contains_key(&id)
+            || self.vrchat_adoption.as_ref().is_some_and(|a| a.id == id)
     }
 
     pub fn has_running(&self) -> bool {
-        !self.processes.is_empty()
+        !self.processes.is_empty() || self.vrchat_adoption.is_some()
     }
 
-    pub fn poll_exits(&mut self, logger: &Logger) {
+    /// Polls tracked processes for exits and drives the VRChat
+    /// bootstrapper adoption. `vrchat_game_pid` is the game process
+    /// the watcher currently reports (its VRChat.exe detection), or
+    /// None while no game process is present.
+    pub fn poll_exits(&mut self, logger: &Logger, vrchat_game_pid: Option<u32>) {
         let mut finished = Vec::new();
         for (&id, proc) in &mut self.processes {
             if let Some(result) = proc.poll_exit() {
@@ -369,8 +448,45 @@ impl Launcher {
             }
         }
         for (id, msg) in finished {
-            self.processes.remove(&id);
+            let Some(proc) = self.processes.remove(&id) else {
+                continue;
+            };
+            if self.vrchat_bootstrapper == Some(id) {
+                self.vrchat_bootstrapper = None;
+                self.vrchat_adoption = Some(VrchatAdoption {
+                    id,
+                    exit_message: msg,
+                    game_exe: vrchat_game_exe_path(&proc.exe_path),
+                    deadline: Instant::now() + VRCHAT_ADOPTION_WINDOW,
+                });
+                continue;
+            }
             logger.push(msg);
+        }
+
+        if let Some(adoption) = self.vrchat_adoption.take() {
+            match adoption_decision(adoption.deadline, Instant::now(), vrchat_game_pid) {
+                AdoptionDecision::Adopt(pid) => {
+                    match self.adopt_existing(
+                        adoption.id,
+                        pid,
+                        "VRChat".to_string(),
+                        adoption.game_exe.clone(),
+                        None,
+                    ) {
+                        Ok(()) => logger.push(i18n::tf(
+                            "log.launcher.vrchat_adopted",
+                            &[("name", "VRChat"), ("pid", &pid.to_string())],
+                        )),
+                        // The reported process is already gone (or
+                        // cannot be opened): keep waiting; the
+                        // deadline still ends the window.
+                        Err(_) => self.vrchat_adoption = Some(adoption),
+                    }
+                }
+                AdoptionDecision::Expire => logger.push(adoption.exit_message),
+                AdoptionDecision::Wait => self.vrchat_adoption = Some(adoption),
+            }
         }
     }
 
@@ -471,9 +587,13 @@ impl Launcher {
 
     /// Starts VRChat.exe directly with a prebuilt argument list. The
     /// process is tracked under `id` like any launched app, so Stop
-    /// uses the same job-object tree kill.
+    /// uses the same job-object tree kill. When the target is the
+    /// EAC bootstrapper (launch.exe), the entry is marked: the
+    /// bootstrapper exits as soon as it has started the game, and
+    /// that exit opens the adoption window (see poll_exits) instead
+    /// of ending the launch.
     pub fn start_vrchat(&mut self, id: u64, exe: &str, args: &[String], logger: &Logger) {
-        if self.processes.contains_key(&id) {
+        if self.is_running(id) {
             logger.push(i18n::tf(
                 "log.launcher.already_running",
                 &[("name", "VRChat")],
@@ -482,6 +602,9 @@ impl Launcher {
         }
         let working_dir = default_working_dir(exe);
         self.spawn_direct(id, "VRChat", exe, args, working_dir.as_deref(), logger);
+        if self.processes.contains_key(&id) && is_bootstrapper_path(exe) {
+            self.vrchat_bootstrapper = Some(id);
+        }
     }
 
     /// Spawns an exe directly (no shell association) and tracks it.
@@ -575,8 +698,14 @@ impl Launcher {
     }
 
     /// Ids of all processes this launcher started and still tracks.
+    /// A VRChat launch waiting for its game process is included, so
+    /// a stop-all also cancels the pending adoption.
     pub fn running_ids(&self) -> Vec<u64> {
-        self.processes.keys().copied().collect()
+        let mut ids: Vec<u64> = self.processes.keys().copied().collect();
+        if let Some(adoption) = &self.vrchat_adoption {
+            ids.push(adoption.id);
+        }
+        ids
     }
 
     /// The tracked app IDs and process IDs, used only during a
@@ -606,6 +735,11 @@ impl Launcher {
     ) -> Result<(), String> {
         if self.processes.contains_key(&id) {
             return Ok(());
+        }
+        // The adopted process is tracked directly; a bootstrapper
+        // marker for the same id must not outlive it.
+        if self.vrchat_bootstrapper == Some(id) {
+            self.vrchat_bootstrapper = None;
         }
         #[cfg(windows)]
         {
@@ -665,42 +799,62 @@ impl Launcher {
     /// tracked, so it is not counted as stopped anywhere and Stop
     /// can be retried.
     pub fn stop(&mut self, id: u64, name: &str, logger: &Logger) -> bool {
-        let Some(mut proc) = self.processes.remove(&id) else {
-            return false;
-        };
-
-        if let Some(status) = proc.exited_status() {
+        // A VRChat launch still waiting for its game process has no
+        // process to terminate yet: stopping cancels the adoption.
+        // The game may still appear afterwards; it is then untracked,
+        // like a launch through the Steam protocol.
+        if self.vrchat_adoption.as_ref().is_some_and(|a| a.id == id) {
+            let adoption = self.vrchat_adoption.take().expect("checked above");
             logger.push(i18n::tf(
-                "log.launcher.already_exited",
-                &[("name", name), ("status", &status)],
+                "log.launcher.stopped",
+                &[("name", name), ("path", &adoption.game_exe)],
             ));
             return true;
         }
 
-        match proc.kill() {
-            Ok(()) => {
-                logger.push(i18n::tf(
-                    "log.launcher.stopped",
-                    &[("name", name), ("path", &proc.exe_path)],
-                ));
-                true
-            }
-            Err(err) => {
-                if proc.elevated {
+        let Some(mut proc) = self.processes.remove(&id) else {
+            return false;
+        };
+
+        let stopped = if let Some(status) = proc.exited_status() {
+            logger.push(i18n::tf(
+                "log.launcher.already_exited",
+                &[("name", name), ("status", &status)],
+            ));
+            true
+        } else {
+            match proc.kill() {
+                Ok(()) => {
                     logger.push(i18n::tf(
-                        "log.launcher.stop_failed_admin",
+                        "log.launcher.stopped",
                         &[("name", name), ("path", &proc.exe_path)],
                     ));
-                } else {
-                    logger.push(i18n::tf(
-                        "log.launcher.stop_failed",
-                        &[("name", name), ("path", &proc.exe_path), ("error", &err)],
-                    ));
+                    true
                 }
-                self.processes.insert(id, proc);
-                false
+                Err(err) => {
+                    if proc.elevated {
+                        logger.push(i18n::tf(
+                            "log.launcher.stop_failed_admin",
+                            &[("name", name), ("path", &proc.exe_path)],
+                        ));
+                    } else {
+                        logger.push(i18n::tf(
+                            "log.launcher.stop_failed",
+                            &[("name", name), ("path", &proc.exe_path), ("error", &err)],
+                        ));
+                    }
+                    self.processes.insert(id, proc);
+                    false
+                }
             }
+        };
+        // The entry is gone for good: a bootstrapper marker left
+        // behind would misread the next launch under the same id.
+        // A failed stop reinserts the process and keeps the marker.
+        if stopped && self.vrchat_bootstrapper == Some(id) {
+            self.vrchat_bootstrapper = None;
         }
+        stopped
     }
 }
 
@@ -1012,6 +1166,59 @@ mod tests {
 
         launcher.stop_all(&logger);
         assert!(!launcher.has_running());
+    }
+
+    #[test]
+    fn bootstrapper_path_matching() {
+        assert!(is_bootstrapper_path(r"C:\Steam\steamapps\common\VRChat\launch.exe"));
+        assert!(is_bootstrapper_path(r"C:\VRChat\LAUNCH.EXE"));
+        assert!(is_bootstrapper_path("launch.exe"));
+        assert!(!is_bootstrapper_path(r"C:\VRChat\VRChat.exe"));
+        assert!(!is_bootstrapper_path(r"C:\tools\mylaunch.exe"));
+        assert!(!is_bootstrapper_path(""));
+    }
+
+    #[test]
+    fn game_exe_path_is_the_bootstrappers_sibling() {
+        assert_eq!(
+            vrchat_game_exe_path(r"C:\Steam\steamapps\common\VRChat\launch.exe"),
+            r"C:\Steam\steamapps\common\VRChat\VRChat.exe"
+        );
+        // No folder to take the sibling from: the bare name.
+        assert_eq!(vrchat_game_exe_path("launch.exe"), "VRChat.exe");
+    }
+
+    #[test]
+    fn adoption_adopts_a_reported_game_process() {
+        let now = Instant::now();
+        // Inside the window.
+        assert_eq!(
+            adoption_decision(now + Duration::from_secs(60), now, Some(1234)),
+            AdoptionDecision::Adopt(1234)
+        );
+        // A game process reported as the window closes is still
+        // adopted: it is there when the poll runs.
+        assert_eq!(
+            adoption_decision(now, now, Some(1234)),
+            AdoptionDecision::Adopt(1234)
+        );
+    }
+
+    #[test]
+    fn adoption_waits_inside_the_window_and_expires_at_the_deadline() {
+        let now = Instant::now();
+        assert_eq!(
+            adoption_decision(now + Duration::from_secs(60), now, None),
+            AdoptionDecision::Wait
+        );
+        assert_eq!(
+            adoption_decision(now, now, None),
+            AdoptionDecision::Expire
+        );
+        assert_eq!(
+            adoption_decision(now - Duration::from_secs(1), now, None),
+            AdoptionDecision::Expire
+        );
     }
 
     #[test]

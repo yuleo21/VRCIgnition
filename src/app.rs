@@ -1538,7 +1538,8 @@ impl eframe::App for OscRelayApp {
                         .push(i18n::t("log.app.headless_handoff_deferred"));
                     fallback_to_tray = true;
                 } else {
-                    self.launcher.poll_exits(&self.logger);
+                    self.launcher
+                        .poll_exits(&self.logger, self.watcher.status().vrchat_pid);
                     let handoff = RuntimeHandoff {
                         relay_mode: if self.relay.is_running() {
                             self.relay.mode()
@@ -1614,7 +1615,8 @@ impl eframe::App for OscRelayApp {
             ctx.request_repaint();
         }
 
-        self.launcher.poll_exits(&self.logger);
+        self.launcher
+            .poll_exits(&self.logger, self.watcher.status().vrchat_pid);
 
         // Debounced config save: write once changes settle, and schedule
         // a frame so the write happens even when nothing else repaints.

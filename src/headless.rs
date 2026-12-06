@@ -286,8 +286,8 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
                 gui_wait_logged = false;
             }
         }
-        launcher.poll_exits(&logger);
         let status = watcher.status();
+        launcher.poll_exits(&logger, status.vrchat_pid);
         let now = started_at.elapsed();
         let entries: Vec<(u64, &DestinationConfig)> = settings
             .destinations
@@ -517,6 +517,7 @@ mod tests {
                 hmd_connected: true,
                 steamvr_running: false,
                 vrchat_running: true,
+                vrchat_pid: Some(42),
                 method: None,
             }
             .source_states(),

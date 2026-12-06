@@ -117,6 +117,7 @@
   "log.launcher.stop_failed": "[{name}] 停止できませんでした（{path}）: {error}",
   "log.launcher.stop_failed_admin": "[{name}] 停止できませんでした（{path}）: 管理者権限で動いているため、このランチャーからは停止できません。アプリ自身から終了してください",
   "log.launcher.stopped": "[{name}] 停止しました（{path}）",
+  "log.launcher.vrchat_adopted": "[{name}] 起動しました（PID: {pid}）",
   "log.oscquery.http_accept": "OSCQuery HTTP の受け付けでエラーが発生しました: {error}",
   "log.oscquery.http_port_failed": "OSCQuery HTTP ポートを取得できませんでした: {error}",
   "log.oscquery.http_spawn_failed": "OSCQuery HTTP スレッドを開始できませんでした: {error}",
