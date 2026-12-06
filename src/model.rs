@@ -3,7 +3,11 @@
 //! from both the UI (app) and the list-state helpers (app_state)
 //! so neither has to depend on the other for these types.
 
-use crate::config::{event_slot, ConditionRule, DestinationConfig, EventSetting, EVENT_SLOTS};
+use crate::config::{
+    event_slot, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
+    EVENT_SLOTS,
+};
+use crate::i18n;
 use crate::relay::RelayTarget;
 
 pub struct DestinationEntry {
@@ -17,6 +21,13 @@ pub struct DestinationEntry {
     // the last applied values until the draft is applied (SPEC
     // 2.4). Memory only: quitting with unapplied edits drops them.
     pub(crate) automation_draft: AutomationDraft,
+    // The Automation header summary for the applied config, built
+    // when the entry is created and when a draft is applied
+    // instead of on every frame. The language it was built in is
+    // kept alongside; the accessor rebuilds it when the active
+    // language has changed since.
+    pub(crate) automation_summary_cache: String,
+    pub(crate) automation_summary_language: &'static str,
     // Runtime state for bulk start/stop. Never saved to config.json.
     pub(crate) selected: bool,
 }
@@ -70,19 +81,74 @@ impl AutomationDraft {
     }
 }
 
+/// Compact summary of the non-None trigger actions, shown in the
+/// Automation header while the subsection is collapsed.
+fn compute_automation_summary(cfg: &DestinationConfig) -> String {
+    let mut parts = Vec::new();
+    for (label, action) in [
+        (i18n::t("ctx.hmd_connect"), cfg.on_hmd_connect),
+        (i18n::t("ctx.hmd_disconnect"), cfg.on_hmd_disconnect),
+        (i18n::t("ctx.steamvr_start"), cfg.on_steamvr_start),
+        (i18n::t("ctx.steamvr_stop"), cfg.on_steamvr_stop),
+        (i18n::t("ctx.vrchat_start"), cfg.on_vrchat_start),
+        (i18n::t("ctx.vrchat_exit"), cfg.on_vrchat_stop),
+    ] {
+        if action != TriggerAction::None {
+            parts.push(format!("{label} {}", action.label()));
+        }
+    }
+    for rule in &cfg.conditions {
+        let armed = rule.action != TriggerAction::None
+            && (rule.hmd != Requirement::Any
+                || rule.steamvr != Requirement::Any
+                || rule.vrchat != Requirement::Any);
+        if armed {
+            parts.push(format!(
+                "{} {}",
+                i18n::t("row.conditions"),
+                rule.action.label()
+            ));
+        }
+    }
+    parts.join(", ")
+}
+
 impl DestinationEntry {
     pub(crate) fn from_config(id: u64, config: DestinationConfig) -> Self {
         let port_text = config.port.to_string();
         let working_dir_text = config.working_dir.clone().unwrap_or_default();
         let automation_draft = AutomationDraft::from_config(&config);
+        let automation_summary_cache = compute_automation_summary(&config);
+        let automation_summary_language = i18n::active_language();
         Self {
             id,
             config,
             port_text,
             working_dir_text,
             automation_draft,
+            automation_summary_cache,
+            automation_summary_language,
             selected: false,
         }
+    }
+
+    /// The cached Automation header summary for the applied
+    /// config. Rebuilt here only when the UI language changed
+    /// since it was last built; applied-settings changes go
+    /// through refresh_automation_summary.
+    pub(crate) fn automation_summary(&mut self) -> &str {
+        if self.automation_summary_language != i18n::active_language() {
+            self.refresh_automation_summary();
+        }
+        &self.automation_summary_cache
+    }
+
+    /// Rebuilds the cached Automation header summary from the
+    /// applied config. Called when a draft is applied; entry
+    /// creation builds the cache in from_config.
+    pub(crate) fn refresh_automation_summary(&mut self) {
+        self.automation_summary_cache = compute_automation_summary(&self.config);
+        self.automation_summary_language = i18n::active_language();
     }
 
     pub(crate) fn to_relay_target(&self) -> RelayTarget {
@@ -92,5 +158,68 @@ impl DestinationEntry {
             self.config.port,
             self.config.enabled,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::triggers::TriggerSource;
+
+    #[test]
+    fn automation_summary_lists_only_set_actions() {
+        // The expected text is in the default locale (English):
+        // the tests never init a language, so i18n resolves to
+        // the fallback. The composition — which entries appear,
+        // in which order, joined how — is what is tested here;
+        // the wording itself is covered by the i18n tests.
+        let mut cfg = DestinationConfig::default();
+        assert_eq!(compute_automation_summary(&cfg), "");
+        cfg.on_hmd_connect = TriggerAction::Start;
+        cfg.on_steamvr_stop = TriggerAction::Start;
+        assert_eq!(
+            compute_automation_summary(&cfg),
+            "Connect HMD Start, Stop SteamVR Start"
+        );
+        // Start on launch is not automation (it moved out of the
+        // subsection in revision 41) and stays out of the summary.
+        cfg.start_on_launch = true;
+        assert_eq!(
+            compute_automation_summary(&cfg),
+            "Connect HMD Start, Stop SteamVR Start"
+        );
+        cfg.on_vrchat_start = TriggerAction::Start;
+        cfg.on_vrchat_stop = TriggerAction::Stop;
+        assert_eq!(
+            compute_automation_summary(&cfg),
+            "Connect HMD Start, Stop SteamVR Start, \
+                 Start VRChat Start, Exit VRChat Stop"
+        );
+    }
+
+    #[test]
+    fn cached_summary_updates_only_when_the_draft_is_applied() {
+        let mut cfg = DestinationConfig::default();
+        cfg.on_hmd_connect = TriggerAction::Start;
+        let mut entry = DestinationEntry::from_config(1, cfg);
+        assert_eq!(entry.automation_summary(), "Connect HMD Start");
+
+        // Editing the draft alone leaves the cached summary at
+        // the applied settings.
+        entry
+            .automation_draft
+            .event_mut(TriggerSource::SteamVr, false)
+            .action = TriggerAction::Stop;
+        assert_eq!(entry.automation_summary(), "Connect HMD Start");
+
+        // Applying the draft and refreshing — the row's Apply
+        // path — updates the cached summary.
+        let draft = entry.automation_draft.clone();
+        draft.apply_to(&mut entry.config);
+        entry.refresh_automation_summary();
+        assert_eq!(
+            entry.automation_summary(),
+            "Connect HMD Start, Stop SteamVR Stop"
+        );
     }
 }

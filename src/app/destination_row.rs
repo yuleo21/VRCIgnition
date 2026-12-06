@@ -303,9 +303,10 @@ pub(super) fn show_destination(
         // The summary names the applied settings (the config);
         // unapplied draft edits get their own marker on the header
         // so they are visible while the section is collapsed.
-        let summary = automation_summary(&entry.config);
         let automation_dirty = entry.automation_draft.differs_from(&entry.config);
-        let mut header = if summary.is_empty() {
+        let summary = entry.automation_summary();
+        let summary_empty = summary.is_empty();
+        let mut header = if summary_empty {
             // Just the feature's name while nothing is set yet;
             // the one-line explanation sits inside the section
             // (below) instead of stretching the header.
@@ -322,7 +323,7 @@ pub(super) fn show_destination(
             .id_salt((entry.id, "automation"))
             .default_open(false)
             .show(ui, |ui| {
-                if summary.is_empty() {
+                if summary_empty {
                     ui.label(i18n::t("row.auto_note"));
                 }
                 egui::Grid::new((entry.id, "automation_grid"))
@@ -481,6 +482,7 @@ pub(super) fn show_destination(
             });
         if apply_draft {
             entry.automation_draft.apply_to(&mut entry.config);
+            entry.refresh_automation_summary();
             actions.changed = true;
             actions.automation_applied = true;
         }
@@ -632,38 +634,6 @@ fn requirement_combo(
     changed
 }
 
-/// Compact summary of the non-None trigger actions, shown in the
-/// Automation header while the subsection is collapsed.
-pub(super) fn automation_summary(cfg: &DestinationConfig) -> String {
-    let mut parts = Vec::new();
-    for (label, action) in [
-        (i18n::t("ctx.hmd_connect"), cfg.on_hmd_connect),
-        (i18n::t("ctx.hmd_disconnect"), cfg.on_hmd_disconnect),
-        (i18n::t("ctx.steamvr_start"), cfg.on_steamvr_start),
-        (i18n::t("ctx.steamvr_stop"), cfg.on_steamvr_stop),
-        (i18n::t("ctx.vrchat_start"), cfg.on_vrchat_start),
-        (i18n::t("ctx.vrchat_exit"), cfg.on_vrchat_stop),
-    ] {
-        if action != TriggerAction::None {
-            parts.push(format!("{label} {}", action.label()));
-        }
-    }
-    for rule in &cfg.conditions {
-        let armed = rule.action != TriggerAction::None
-            && (rule.hmd != Requirement::Any
-                || rule.steamvr != Requirement::Any
-                || rule.vrchat != Requirement::Any);
-        if armed {
-            parts.push(format!(
-                "{} {}",
-                i18n::t("row.conditions"),
-                rule.action.label()
-            ));
-        }
-    }
-    parts.join(", ")
-}
-
 /// Drop handling for one folder section while a grip drag is in progress.
 /// Highlights the section when the pointer is over it and returns the
 /// dragged destination id on the frame the pointer is released over it.
@@ -722,36 +692,5 @@ mod tests {
         }
         // The clamp also covers a row narrower than the fixed parts.
         assert_eq!(flexible_field_width(-10.0, 120.0), 120.0);
-    }
-
-    #[test]
-    fn automation_summary_lists_only_set_actions() {
-        // The expected text is in the default locale (English):
-        // the tests never init a language, so i18n resolves to
-        // the fallback. The composition — which entries appear,
-        // in which order, joined how — is what is tested here;
-        // the wording itself is covered by the i18n tests.
-        let mut cfg = DestinationConfig::default();
-        assert_eq!(automation_summary(&cfg), "");
-        cfg.on_hmd_connect = TriggerAction::Start;
-        cfg.on_steamvr_stop = TriggerAction::Start;
-        assert_eq!(
-            automation_summary(&cfg),
-            "Connect HMD Start, Stop SteamVR Start"
-        );
-        // Start on launch is not automation (it moved out of the
-        // subsection in revision 41) and stays out of the summary.
-        cfg.start_on_launch = true;
-        assert_eq!(
-            automation_summary(&cfg),
-            "Connect HMD Start, Stop SteamVR Start"
-        );
-        cfg.on_vrchat_start = TriggerAction::Start;
-        cfg.on_vrchat_stop = TriggerAction::Stop;
-        assert_eq!(
-            automation_summary(&cfg),
-            "Connect HMD Start, Stop SteamVR Start, \
-                 Start VRChat Start, Exit VRChat Stop"
-        );
     }
 }
