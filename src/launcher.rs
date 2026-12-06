@@ -718,6 +718,46 @@ fn graceful_stop_decision(
     }
 }
 
+/// One step of the shared wait stop_all runs for every VRChat
+/// instance at once, decided from the waiting ids, the ones
+/// still running, and the one shared deadline. An exit wins
+/// over the deadline, as in graceful_stop_decision: an instance
+/// that is gone when the step runs is finished, even if the
+/// wait has just run out, and only the instances still running
+/// at the deadline are force-stopped.
+#[derive(Debug, PartialEq, Eq)]
+struct SharedWaitStep {
+    finished: Vec<u64>,
+    force_stop: Vec<u64>,
+    wait: bool,
+}
+
+fn shared_wait_step(
+    waiting: &[u64],
+    still_running: &[u64],
+    deadline: Instant,
+    now: Instant,
+) -> SharedWaitStep {
+    let finished: Vec<u64> = waiting
+        .iter()
+        .copied()
+        .filter(|id| !still_running.contains(id))
+        .collect();
+    if now >= deadline {
+        SharedWaitStep {
+            finished,
+            force_stop: still_running.to_vec(),
+            wait: false,
+        }
+    } else {
+        SharedWaitStep {
+            finished,
+            force_stop: Vec::new(),
+            wait: !still_running.is_empty(),
+        }
+    }
+}
+
 /// How beginning a graceful stop went.
 enum GracefulBegin {
     /// The process had already exited on its own; its line is
@@ -1883,9 +1923,7 @@ impl Launcher {
                     || self.vrchat_graceful_stops.iter().any(|s| s.id == *id)
             })
             .collect();
-        for id in vrchat_ids {
-            self.stop_vrchat(id, logger);
-        }
+        self.stop_vrchat_all(&vrchat_ids, logger);
         let targets: Vec<(u64, String)> = self
             .running_ids()
             .into_iter()
@@ -2053,55 +2091,82 @@ impl Launcher {
         GracefulBegin::Waiting
     }
 
-    /// Stops the VRChat entry completely, waiting out the graceful
-    /// window on the spot: used by stop_all, whose callers are on
-    /// their way out, so no exit poll will run again to finish a
-    /// wait begun here. The wait is the same one stop begins,
-    /// polled in short sleeps; the hard stop follows if the
-    /// process outlives it.
-    fn stop_vrchat(&mut self, id: u64, logger: &Logger) -> bool {
-        let name = self.tracked_name(id);
-        if !self.vrchat_graceful_stops.iter().any(|s| s.id == id) {
+    /// Stops every VRChat instance in `ids` completely, on the
+    /// spot: used by stop_all, whose callers are on their way
+    /// out, so no exit poll will run again to finish a wait begun
+    /// here. Every instance is asked to close first, then all of
+    /// them are waited on against one shared deadline, so several
+    /// instances together take at most one graceful wait, not one
+    /// per instance. The hard stop follows for the instances
+    /// still running when the shared wait runs out.
+    fn stop_vrchat_all(&mut self, ids: &[u64], logger: &Logger) {
+        let deadline = Instant::now() + VRCHAT_GRACEFUL_STOP_WAIT;
+        // Ask first, wait afterwards: an instance whose close is
+        // posted only after another instance's wait would get
+        // less than the shared wait, and the waits would add up
+        // again. An instance already waiting keeps waiting; its
+        // close was posted when that wait began.
+        let mut waiting: Vec<(u64, String)> = Vec::new();
+        for &id in ids {
+            let name = self.tracked_name(id);
+            if self.vrchat_graceful_stops.iter().any(|s| s.id == id) {
+                waiting.push((id, name));
+                continue;
+            }
             match self.begin_graceful_stop(id, &name, logger) {
-                GracefulBegin::AlreadyExited => {
-                    self.refresh_vrchat_instances_cache();
-                    return true;
+                GracefulBegin::AlreadyExited => {}
+                GracefulBegin::Waiting => waiting.push((id, name)),
+                GracefulBegin::Unavailable => {
+                    self.stop_hard(id, &name, logger);
                 }
-                GracefulBegin::Waiting => {}
-                GracefulBegin::Unavailable => return self.stop_hard(id, &name, logger),
             }
         }
-        let deadline = self
-            .vrchat_graceful_stops
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.deadline)
-            .expect("the wait is in progress");
         loop {
-            let result = self
-                .processes
-                .get_mut(&id)
-                .and_then(|proc| proc.poll_exit());
-            match result {
-                Some(result) => {
-                    self.processes.remove(&id);
-                    self.vrchat_graceful_stops.retain(|s| s.id != id);
-                    self.vrchat_entries.remove(&id);
-                    self.forget_instance_records(id);
-                    logger.push(exit_log_message(&name, result));
-                    self.refresh_vrchat_instances_cache();
-                    return true;
-                }
-                None => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+            if waiting.is_empty() {
+                break;
+            }
+            let waiting_ids: Vec<u64> = waiting.iter().map(|(id, _)| *id).collect();
+            let mut exited: Vec<(u64, Result<String, String>)> = Vec::new();
+            let mut still_running: Vec<u64> = Vec::new();
+            for (id, _) in &waiting {
+                match self.processes.get_mut(id).and_then(|proc| proc.poll_exit()) {
+                    Some(result) => exited.push((*id, result)),
+                    None if self.processes.contains_key(id) => still_running.push(*id),
+                    None => {}
                 }
             }
+            let step = shared_wait_step(&waiting_ids, &still_running, deadline, Instant::now());
+            for id in &step.finished {
+                self.vrchat_graceful_stops.retain(|s| s.id != *id);
+                if let Some((_, result)) = exited.iter().find(|(eid, _)| eid == id) {
+                    self.processes.remove(id);
+                    self.vrchat_entries.remove(id);
+                    self.forget_instance_records(*id);
+                    let name = &waiting
+                        .iter()
+                        .find(|(wid, _)| wid == id)
+                        .expect("a finished id is a waiting id")
+                        .1;
+                    logger.push(exit_log_message(name, result.clone()));
+                }
+            }
+            waiting.retain(|(id, _)| still_running.contains(id));
+            if step.wait {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            for id in &step.force_stop {
+                let name = waiting
+                    .iter()
+                    .find(|(wid, _)| wid == id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| "VRChat".to_string());
+                self.vrchat_graceful_stops.retain(|s| s.id != *id);
+                self.stop_hard(*id, &name, logger);
+            }
+            break;
         }
-        self.vrchat_graceful_stops.retain(|s| s.id != id);
-        self.stop_hard(id, &name, logger)
+        self.refresh_vrchat_instances_cache();
     }
 
     /// The hard stop every entry except VRChat gets, and VRChat's
@@ -2591,6 +2656,46 @@ mod tests {
             graceful_stop_decision(now - Duration::from_secs(1), now, true),
             GracefulStopDecision::ForceStop
         );
+    }
+
+    #[test]
+    fn shared_wait_finishes_exited_instances_and_keeps_waiting() {
+        let now = Instant::now();
+        // 1 exited inside the wait, 2 and 3 are still running:
+        // only the running ones keep the wait going, and nothing
+        // is force-stopped before the shared deadline.
+        let step = shared_wait_step(&[1, 2, 3], &[2, 3], now + VRCHAT_GRACEFUL_STOP_WAIT, now);
+        assert_eq!(step.finished, vec![1]);
+        assert!(step.force_stop.is_empty());
+        assert!(step.wait);
+    }
+
+    #[test]
+    fn shared_wait_ends_when_every_instance_exited() {
+        let now = Instant::now();
+        let step = shared_wait_step(&[1, 2], &[], now + VRCHAT_GRACEFUL_STOP_WAIT, now);
+        assert_eq!(step.finished, vec![1, 2]);
+        assert!(step.force_stop.is_empty());
+        assert!(!step.wait);
+        // An exit noticed as the wait runs out still finishes the
+        // stop: nothing is left to force.
+        let step = shared_wait_step(&[1, 2], &[], now, now);
+        assert_eq!(step.finished, vec![1, 2]);
+        assert!(step.force_stop.is_empty());
+        assert!(!step.wait);
+    }
+
+    #[test]
+    fn shared_wait_force_stops_only_the_instances_left_at_the_deadline() {
+        let now = Instant::now();
+        // 1 exited, 2 and 3 outlived the one shared deadline:
+        // both are force-stopped together, not one deadline each.
+        let step = shared_wait_step(&[1, 2, 3], &[2, 3], now, now);
+        assert_eq!(step.finished, vec![1]);
+        assert_eq!(step.force_stop, vec![2, 3]);
+        assert!(!step.wait);
+        let step = shared_wait_step(&[1, 2, 3], &[2, 3], now - Duration::from_secs(1), now);
+        assert_eq!(step.force_stop, vec![2, 3]);
     }
 
     #[test]
