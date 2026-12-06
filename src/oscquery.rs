@@ -108,6 +108,10 @@ pub struct OscQueryService {
     http_port: u16,
 }
 
+/// Called on the HTTP thread for every successful (200)
+/// response, with the connection's peer and local addresses.
+pub type FetchHook = Arc<dyn Fn(std::net::SocketAddr, std::net::SocketAddr) + Send + Sync>;
+
 struct HttpServer {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -233,9 +237,9 @@ fn instance_name() -> &'static str {
     APP_NAME
 }
 
-fn host_info_json(udp_port: u16, ip: Ipv4Addr) -> serde_json::Value {
+fn host_info_json_named(name: &str, udp_port: u16, ip: Ipv4Addr) -> serde_json::Value {
     serde_json::json!({
-        "NAME": APP_NAME,
+        "NAME": name,
         "OSC_IP": ip.to_string(),
         "OSC_PORT": udp_port,
         "OSC_TRANSPORT": "UDP",
@@ -270,9 +274,9 @@ fn avatar_node_json() -> serde_json::Value {
     })
 }
 
-fn full_tree_json() -> serde_json::Value {
+fn full_tree_json_named(name: &str) -> serde_json::Value {
     serde_json::json!({
-        "DESCRIPTION": APP_NAME,
+        "DESCRIPTION": name,
         "FULL_PATH": "/",
         "ACCESS": 0,
         "CONTENTS": {
@@ -286,6 +290,8 @@ fn start_http_server(
     ip: Ipv4Addr,
     state: SharedDiscoveryState,
     logger: Logger,
+    name: &str,
+    fetch_hook: Option<FetchHook>,
 ) -> Result<HttpServer, String> {
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|err| {
         crate::i18n::tf(
@@ -305,10 +311,13 @@ fn start_http_server(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
+    let name = name.to_string();
     let handle = thread::Builder::new()
         .name("oscquery-http".to_string())
         .spawn(move || {
-            http_loop(listener, stop_flag, state, udp_port, ip, logger);
+            http_loop(
+                listener, stop_flag, state, udp_port, ip, logger, &name, fetch_hook,
+            );
         })
         .map_err(|err| {
             crate::i18n::tf(
@@ -333,7 +342,7 @@ impl OscQueryService {
         logger: Logger,
     ) -> Result<Self, String> {
         // HTTP server for the OSCQuery tree.
-        let mut http = start_http_server(udp_port, ip, state, logger)?;
+        let mut http = start_http_server(udp_port, ip, state, logger, APP_NAME, None)?;
         let http_port = http.port;
 
         // mDNS advertisement for both services, with one shared instance name.
@@ -419,6 +428,259 @@ impl Drop for OscQueryService {
     }
 }
 
+/// How long one Notify test advertisement stays up before it
+/// withdraws itself. The experiment only needs one discovery
+/// cycle in each running instance, and a forgotten advertisement
+/// must not linger as a phantom app.
+pub const NOTIFY_TEST_DURATION: Duration = Duration::from_secs(60);
+
+/// What pressing a row's Notify test button does, decided from
+/// the currently advertised test, if any: nothing advertised
+/// starts one, the same instance's button withdraws it, and
+/// another instance's button replaces it — only one experiment
+/// advertisement is ever up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyTestPress {
+    Start,
+    Withdraw,
+    Replace,
+}
+
+pub fn notify_test_press(active: Option<u64>, pressed: u64) -> NotifyTestPress {
+    match active {
+        None => NotifyTestPress::Start,
+        Some(number) if number == pressed => NotifyTestPress::Withdraw,
+        Some(_) => NotifyTestPress::Replace,
+    }
+}
+
+pub fn notify_test_expired(started: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(started) >= NOTIFY_TEST_DURATION
+}
+
+/// Who fetched the experiment tree, judged against the press-time
+/// snapshot: the instance the test aims at, another tracked
+/// VRChat instance, any other process, or a fetcher the TCP
+/// table could not name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchAttribution {
+    Target,
+    OtherVrchat,
+    Other,
+    Unknown,
+}
+
+pub fn classify_fetch(
+    fetcher: Option<u32>,
+    target_pid: u32,
+    vrchat_pids: &[u32],
+) -> FetchAttribution {
+    match fetcher {
+        None => FetchAttribution::Unknown,
+        Some(pid) if pid == target_pid => FetchAttribution::Target,
+        Some(pid) if vrchat_pids.contains(&pid) => FetchAttribution::OtherVrchat,
+        Some(_) => FetchAttribution::Other,
+    }
+}
+
+/// The Notify test experiment (SPEC 2.8): a second OSCQuery
+/// advertisement, up for at most NOTIFY_TEST_DURATION, whose
+/// instance name carries one VRChat instance's number — "VRC
+/// Ignition #N" next to the untouched main "VRC Ignition". It
+/// answers two open questions on the real machine: whether
+/// VRChat's discovery notification appears in every running
+/// instance or only in some, and which instances fetch an extra
+/// tree at all. Its HTTP endpoint logs every fetch with the
+/// fetching process attributed through the OS TCP table,
+/// against the instances tracked when the button was pressed.
+/// Its advertised OSC port is a discard socket, so whatever
+/// VRChat sends to the experiment service goes nowhere and the
+/// relay's own reception is unaffected.
+pub struct NotifyTestService {
+    number: u64,
+    advertised_name: String,
+    started: Instant,
+    daemon: Option<ServiceDaemon>,
+    fullnames: Vec<String>,
+    http: Option<HttpServer>,
+    sink: Option<UdpSocket>,
+    http_port: u16,
+}
+
+impl NotifyTestService {
+    pub fn start(
+        number: u64,
+        target_pid: u32,
+        vrchat_pids: Vec<u32>,
+        ip: Ipv4Addr,
+        addr_auto: bool,
+        logger: Logger,
+    ) -> Result<Self, String> {
+        let advertised_name = format!("{APP_NAME} #{number}");
+        let display_name = format!("VRChat #{number}");
+
+        // The discard socket the _osc._udp service points at:
+        // bound so the port exists, never read.
+        let sink = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|err| {
+            crate::i18n::tf(
+                "log.oscquery.notify_test_start_failed",
+                &[("name", &display_name), ("error", &err.to_string())],
+            )
+        })?;
+        let sink_port = sink
+            .local_addr()
+            .map_err(|err| {
+                crate::i18n::tf(
+                    "log.oscquery.notify_test_start_failed",
+                    &[("name", &display_name), ("error", &err.to_string())],
+                )
+            })?
+            .port();
+
+        // Every tree fetch is logged with its process: the
+        // peer port of the accepted connection names the
+        // client's row in the OS TCP table.
+        let hook_logger = logger.clone();
+        let hook_name = display_name.clone();
+        let fetch_hook: FetchHook = Arc::new(move |peer, local| {
+            let fetcher = crate::portowner::tcp_connection_owner_pid(peer.port(), local.port());
+            let (key, pid_text) = match classify_fetch(fetcher, target_pid, &vrchat_pids) {
+                FetchAttribution::Target => (
+                    "log.oscquery.notify_test_fetch_target",
+                    fetcher.map(|p| p.to_string()),
+                ),
+                FetchAttribution::OtherVrchat => (
+                    "log.oscquery.notify_test_fetch_other_vrchat",
+                    fetcher.map(|p| p.to_string()),
+                ),
+                FetchAttribution::Other => (
+                    "log.oscquery.notify_test_fetch_other",
+                    fetcher.map(|p| p.to_string()),
+                ),
+                FetchAttribution::Unknown => ("log.oscquery.notify_test_fetch_unknown", None),
+            };
+            match pid_text {
+                Some(pid) => {
+                    hook_logger.push(crate::i18n::tf(key, &[("name", &hook_name), ("pid", &pid)]))
+                }
+                None => hook_logger.push(crate::i18n::tf(key, &[("name", &hook_name)])),
+            }
+        });
+
+        // The experiment's own discovery state: its fetches are
+        // reported through the hook, never through the panel's
+        // stage display, which belongs to the main fallback.
+        let state: SharedDiscoveryState = Arc::new(DiscoveryState::new());
+        let mut http = start_http_server(
+            sink_port,
+            ip,
+            state,
+            logger,
+            &advertised_name,
+            Some(fetch_hook),
+        )?;
+        let http_port = http.port;
+
+        let daemon = match ServiceDaemon::new() {
+            Ok(d) => d,
+            Err(err) => {
+                http.stop_and_join();
+                return Err(crate::i18n::tf(
+                    "log.oscquery.mdns_daemon_failed",
+                    &[("error", &err.to_string())],
+                ));
+            }
+        };
+
+        let host = format!("{}.local.", host_name());
+        let ip_str = ip.to_string();
+        let mut fullnames: Vec<String> = Vec::new();
+        let services = [
+            ("_osc._udp.local.", sink_port),
+            ("_oscjson._tcp.local.", http_port),
+        ];
+        for (ty_domain, port) in services {
+            let info = match ServiceInfo::new(
+                ty_domain,
+                &advertised_name,
+                &host,
+                ip_str.as_str(),
+                port,
+                None,
+            ) {
+                Ok(info) if addr_auto => info.enable_addr_auto(),
+                Ok(info) => info,
+                Err(err) => {
+                    for name in &fullnames {
+                        let _ = daemon.unregister(name);
+                    }
+                    let _ = daemon.shutdown();
+                    http.stop_and_join();
+                    return Err(crate::i18n::tf(
+                        "log.oscquery.mdns_build_failed",
+                        &[("error", &err.to_string())],
+                    ));
+                }
+            };
+            let fullname = info.get_fullname().to_string();
+            if let Err(err) = daemon.register(info) {
+                for name in &fullnames {
+                    let _ = daemon.unregister(name);
+                }
+                let _ = daemon.shutdown();
+                http.stop_and_join();
+                return Err(crate::i18n::tf(
+                    "log.oscquery.mdns_register_failed",
+                    &[("error", &err.to_string())],
+                ));
+            }
+            fullnames.push(fullname);
+        }
+
+        Ok(Self {
+            number,
+            advertised_name,
+            started: Instant::now(),
+            daemon: Some(daemon),
+            fullnames,
+            http: Some(http),
+            sink: Some(sink),
+            http_port,
+        })
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    pub fn advertised_name(&self) -> &str {
+        &self.advertised_name
+    }
+
+    pub fn http_port(&self) -> u16 {
+        self.http_port
+    }
+
+    pub fn expired(&self) -> bool {
+        notify_test_expired(self.started, Instant::now())
+    }
+}
+
+impl Drop for NotifyTestService {
+    fn drop(&mut self) {
+        if let Some(mut http) = self.http.take() {
+            http.stop_and_join();
+        }
+        if let Some(daemon) = self.daemon.take() {
+            for name in &self.fullnames {
+                let _ = daemon.unregister(name);
+            }
+            let _ = daemon.shutdown();
+        }
+        self.sink.take();
+    }
+}
+
 fn http_loop(
     listener: TcpListener,
     stop_flag: Arc<AtomicBool>,
@@ -426,6 +688,8 @@ fn http_loop(
     udp_port: u16,
     ip: Ipv4Addr,
     logger: Logger,
+    name: &str,
+    fetch_hook: Option<FetchHook>,
 ) {
     let mut last_err_log: Option<Instant> = None;
     while !stop_flag.load(Ordering::SeqCst) {
@@ -436,7 +700,7 @@ fn http_loop(
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                handle_http_connection(stream, &state, udp_port, ip);
+                handle_http_connection(stream, &state, udp_port, ip, name, &fetch_hook);
             }
             Err(err) => {
                 if stop_flag.load(Ordering::SeqCst) {
@@ -461,7 +725,11 @@ fn handle_http_connection(
     state: &SharedDiscoveryState,
     udp_port: u16,
     ip: Ipv4Addr,
+    name: &str,
+    fetch_hook: &Option<FetchHook>,
 ) {
+    let peer_addr = stream.peer_addr().ok();
+    let local_addr = stream.local_addr().ok();
     // One overall deadline per connection: the per-read timeout alone
     // lets a sender that dribbles a byte at a time hold the (serial)
     // server — and the stop join behind it — for minutes.
@@ -499,9 +767,13 @@ fn handle_http_connection(
     };
 
     let (status, reason, body) = if path == "/" && query.contains("HOST_INFO") {
-        (200, "OK", host_info_json(udp_port, ip).to_string())
+        (
+            200,
+            "OK",
+            host_info_json_named(name, udp_port, ip).to_string(),
+        )
     } else if path == "/" {
-        (200, "OK", full_tree_json().to_string())
+        (200, "OK", full_tree_json_named(name).to_string())
     } else if path == "/avatar" {
         (200, "OK", avatar_node_json().to_string())
     } else {
@@ -510,6 +782,9 @@ fn handle_http_connection(
 
     if status == 200 {
         state.set_tree_fetched();
+        if let (Some(hook), Some(peer), Some(local)) = (fetch_hook, peer_addr, local_addr) {
+            hook(peer, local);
+        }
     }
     write_response(&mut stream, status, reason, &body);
 }
@@ -600,13 +875,13 @@ mod tests {
     #[test]
     fn advertised_name_is_app_name() {
         assert_eq!(instance_name(), APP_NAME);
-        let info = host_info_json(49152, Ipv4Addr::LOCALHOST);
+        let info = host_info_json_named(APP_NAME, 49152, Ipv4Addr::LOCALHOST);
         assert_eq!(info["NAME"], APP_NAME);
     }
 
     #[test]
     fn host_info_has_required_keys() {
-        let info = host_info_json(49152, Ipv4Addr::LOCALHOST);
+        let info = host_info_json_named(APP_NAME, 49152, Ipv4Addr::LOCALHOST);
         assert_eq!(info["NAME"], APP_NAME);
         assert_eq!(info["OSC_IP"], "127.0.0.1");
         assert_eq!(info["OSC_PORT"], 49152);
@@ -617,7 +892,7 @@ mod tests {
 
     #[test]
     fn full_tree_contains_avatar() {
-        let tree = full_tree_json();
+        let tree = full_tree_json_named(APP_NAME);
         assert_eq!(tree["FULL_PATH"], "/");
         assert_eq!(tree["CONTENTS"]["avatar"]["FULL_PATH"], "/avatar");
     }
@@ -644,6 +919,8 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             Arc::clone(&state),
             Logger::new(),
+            APP_NAME,
+            None,
         )
         .expect("start http server");
         let port = server.port;
@@ -671,6 +948,97 @@ mod tests {
         assert_eq!(state.stage(), DiscoveryStage::TreeFetched);
         state.set_receiving();
         assert_eq!(state.stage(), DiscoveryStage::Receiving);
+
+        server.stop_and_join();
+    }
+
+    #[test]
+    fn notify_test_press_starts_withdraws_and_replaces() {
+        assert_eq!(notify_test_press(None, 2), NotifyTestPress::Start);
+        assert_eq!(notify_test_press(Some(2), 2), NotifyTestPress::Withdraw);
+        assert_eq!(notify_test_press(Some(1), 2), NotifyTestPress::Replace);
+    }
+
+    #[test]
+    fn notify_test_expires_at_sixty_seconds() {
+        let started = Instant::now();
+        assert!(!notify_test_expired(
+            started,
+            started + Duration::from_secs(59)
+        ));
+        assert!(notify_test_expired(started, started + NOTIFY_TEST_DURATION));
+        assert!(notify_test_expired(
+            started,
+            started + Duration::from_secs(3600)
+        ));
+    }
+
+    #[test]
+    fn classify_fetch_names_the_fetcher() {
+        let vrchat = [111, 222];
+        assert_eq!(
+            classify_fetch(Some(111), 111, &vrchat),
+            FetchAttribution::Target
+        );
+        assert_eq!(
+            classify_fetch(Some(222), 111, &vrchat),
+            FetchAttribution::OtherVrchat
+        );
+        assert_eq!(
+            classify_fetch(Some(999), 111, &vrchat),
+            FetchAttribution::Other
+        );
+        assert_eq!(
+            classify_fetch(None, 111, &vrchat),
+            FetchAttribution::Unknown
+        );
+    }
+
+    #[test]
+    fn experiment_tree_and_host_info_carry_the_advertised_name() {
+        let name = "VRC Ignition #2";
+        let info = host_info_json_named(name, 49152, Ipv4Addr::LOCALHOST);
+        assert_eq!(info["NAME"], name);
+        let tree = full_tree_json_named(name);
+        assert_eq!(tree["DESCRIPTION"], name);
+        assert_eq!(tree["CONTENTS"]["avatar"]["FULL_PATH"], "/avatar");
+    }
+
+    #[test]
+    fn http_fetch_hook_reports_the_peer() {
+        let seen: Arc<Mutex<Vec<(std::net::SocketAddr, std::net::SocketAddr)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_in_hook = Arc::clone(&seen);
+        let hook: FetchHook = Arc::new(move |peer, local| {
+            if let Ok(mut guard) = seen_in_hook.lock() {
+                guard.push((peer, local));
+            }
+        });
+        let state: SharedDiscoveryState = Arc::new(DiscoveryState::new());
+        let mut server = start_http_server(
+            49_556,
+            Ipv4Addr::LOCALHOST,
+            state,
+            Logger::new(),
+            "VRC Ignition #2",
+            Some(hook),
+        )
+        .expect("start http server");
+        let port = server.port;
+
+        let root = http_get(port, "/");
+        assert!(root.starts_with("HTTP/1.1 200"), "root: {root}");
+        assert!(root.contains("VRC Ignition #2"));
+
+        // A failed request is not a fetch.
+        let missing = http_get(port, "/nope");
+        assert!(missing.starts_with("HTTP/1.1 404"), "missing: {missing}");
+
+        let recorded = seen.lock().expect("hook log").clone();
+        assert_eq!(recorded.len(), 1);
+        let (peer, local) = recorded[0];
+        assert!(peer.ip().is_loopback());
+        assert_eq!(local.port(), port);
 
         server.stop_and_join();
     }
