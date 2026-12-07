@@ -53,11 +53,28 @@ headless process anymore and nothing is handed over:
 What resets when the window is recreated: only egui-memory
 state (scroll offsets, collapsing headers). The side column
 width, the log panel, drafts and every runtime state live in
-the app state and carry across. The tray keeps the first
-window's context for its repaint wake (the Win32 window wake is
-authoritative, as before), and the relay worker thread keeps
-the context it was started with; the watcher and the relay
+the app state and carry across. The watcher and the relay
 controller rebind to each new window's context.
+
+Background memory: entering a background phase drops every
+retained clone of the dead window's egui context — the
+logger's, the relay controller's and worker's (now one shared
+slot, so the clear reaches the worker), the watcher's, the
+installer exit watcher's (also a shared slot now), the
+fallback discovery's, and the tray's (released by a posted
+message; its Win32 wake is authoritative, as before) — so the
+context, its font atlas and texture registry are freed with
+the window. The process then compacts its heap and empties
+its working set, handing the window phase's freed pages back
+to the OS instead of sitting on the peak. The log records the
+memory counters (private WS, working set, private bytes) at
+the close — labelled by the path taken, tray hide or
+background — and again 5 seconds after a background phase
+starts, after a second release, so the settled footprint is
+readable in the log panel. Note the working-set emptying
+lowers the resident figures, not the commit charge (the heap
+compact is what lowers that), and pages handed back cost
+faults if a recreated window touches them again.
 
 Real-machine checks for this branch: close the window with
 background mode on and confirm the process stays (same PID in
