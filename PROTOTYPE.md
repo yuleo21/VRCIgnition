@@ -5,6 +5,69 @@ This is a layout prototype for evaluation on the real machine. It changes
 only how the main window arranges its existing blocks; every control,
 label, and behavior is the same as on main.
 
+## Same-process background mode (branch `prototype/same-process`)
+
+This branch forks the tile-layout prototype and replaces the
+two-process GUI/headless runtime with one process. There is no
+headless process anymore and nothing is handed over:
+
+- The app state (config, launcher, relay, watcher, automation,
+  log buffer) lives outside the eframe window. main() owns it
+  and runs a phase loop: a window phase, then a background
+  phase, alternating in the same process. Each window is a
+  fresh `GuiSession` borrowing the state, so closing the window
+  into background mode destroys the window and the process —
+  and its PID — keeps running the runtime; the tray's Show
+  recreates the window in the same process.
+- While windowless, a loop in the app runs the same work the
+  window's logic() runs: the watcher snapshot, process exit
+  polling on the 250 ms cadence, the trigger and condition
+  automation frame (delayed actions included), the relay
+  no-packet hint, and the config save flush. Its decisions go
+  through `exit_lifecycle::decide_background_flow`: a Setup
+  exit request (the named event, or the tray Exit) wins over a
+  simultaneous show request; a show request (the tray Show, or
+  a second launch asking for the window) recreates the window;
+  otherwise the loop continues.
+- The close decision is unchanged: tray hide when a delayed
+  automation is pending (the window must stay for the pending
+  action's repaint), background mode otherwise, full exit when
+  minimize-to-tray is off or an exit is latched. Only the
+  background destination changed.
+- `--headless` starts the background phase directly in this
+  process (the login autostart effect is unchanged); a second
+  launch then asks this process for its window through the
+  open-GUI request event, which the background loop polls.
+- The first-run tray notice fires from this process's tray on
+  background entry; its fresh-config rule and once-only
+  persistence are unchanged.
+- Removed: the handoff payload and its `--wait-for-parent` /
+  `--handoff-state` arguments, the cross-process spawn and wait
+  helpers, `Launcher::running_processes` with the job-name
+  reopening it fed, the separate headless runtime and its tray
+  flavor, and the ctrlc dependency. `src/handoff.rs` and
+  `src/headless.rs` remain as comment-only tombstones because
+  the push route cannot delete files; lib.rs no longer declares
+  them. SPEC.md is untouched on this branch too.
+
+What resets when the window is recreated: only egui-memory
+state (scroll offsets, collapsing headers). The side column
+width, the log panel, drafts and every runtime state live in
+the app state and carry across. The tray keeps the first
+window's context for its repaint wake (the Win32 window wake is
+authoritative, as before), and the relay worker thread keeps
+the context it was started with; the watcher and the relay
+controller rebind to each new window's context.
+
+Real-machine checks for this branch: close the window with
+background mode on and confirm the process stays (same PID in
+Task Manager) with the relay and automation live; a delayed
+trigger and a condition rule fire while windowless; tray Show
+recreates the window with the log and drafts intact; tray Exit
+and the installer exit request quit the process with and
+without a window; a `--headless` login start shows the tray
+only, and launching the exe again opens its window.
+
 ## The arrangement
 
 The main window is two columns, unconditionally:
