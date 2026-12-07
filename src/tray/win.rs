@@ -206,9 +206,7 @@ impl TrayIcon {
     /// delete in shutdown(): the icon is identified by window
     /// handle and id.
     pub fn show_balloon(&self, title: &str, text: &str) {
-        use windows_sys::Win32::UI::Shell::{
-            Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
-        };
+        use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY};
 
         fn copy_into<const N: usize>(dst: &mut [u16; N], text: &str) {
             let units: Vec<u16> = text.encode_utf16().collect();
@@ -216,10 +214,7 @@ impl TrayIcon {
             dst[..count].copy_from_slice(&units[..count]);
         }
 
-        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = self.hwnd as windows_sys::Win32::Foundation::HWND;
-        data.uID = TRAY_UID;
+        let mut data = base_notify_icon_data(self.hwnd as windows_sys::Win32::Foundation::HWND);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_INFO;
         copy_into(&mut data.szInfoTitle, title);
@@ -1747,6 +1742,27 @@ fn show_tray_menu(hwnd: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) ->
     }
 }
 
+/// A zeroed NOTIFYICONDATAW carrying the fields every call sets:
+/// the struct size, the owner window, and the icon id. Callers add
+/// only what their operation needs.
+#[cfg(windows)]
+fn base_notify_icon_data(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::UI::Shell::NOTIFYICONDATAW {
+    use windows_sys::Win32::UI::Shell::NOTIFYICONDATAW;
+
+    // The shell reads cbSize to know how much of the struct it may
+    // read; it must stay the full current SDK size (976 bytes for
+    // the wide struct with guidItem and hBalloonIcon).
+    const _: () = assert!(std::mem::size_of::<NOTIFYICONDATAW>() == 976);
+
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = TRAY_UID;
+    data
+}
+
 #[cfg(windows)]
 fn add_tray_icon(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -1756,18 +1772,10 @@ fn add_tray_icon(
 ) -> bool {
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_SETVERSION,
-        NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+        NOTIFYICON_VERSION_4,
     };
 
-    // The shell reads cbSize to know how much of the struct it may
-    // read; it must stay the full current SDK size (976 bytes for the
-    // wide struct with guidItem and hBalloonIcon).
-    const _: () = assert!(std::mem::size_of::<NOTIFYICONDATAW>() == 976);
-
-    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = hwnd;
-    data.uID = TRAY_UID;
+    let mut data = base_notify_icon_data(hwnd);
     // NIF_SHOWTIP: under behavior version 4 the standard tooltip is
     // suppressed unless this flag asks for it.
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
@@ -1792,10 +1800,7 @@ fn add_tray_icon(
     // the decoder accepts the legacy layout too, but a pin that
     // silently did not take must not leave clicks depending on an
     // unknown layout.
-    let mut version: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    version.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    version.hWnd = hwnd;
-    version.uID = TRAY_UID;
+    let mut version = base_notify_icon_data(hwnd);
     version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &mut version) } == 0 {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
@@ -1818,13 +1823,10 @@ fn add_tray_icon(
 
 #[cfg(windows)]
 fn remove_tray_icon(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE};
 
     // Deleting only needs the window handle and id; no icon is built.
-    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = hwnd;
-    data.uID = TRAY_UID;
+    let mut data = base_notify_icon_data(hwnd);
     unsafe { Shell_NotifyIconW(NIM_DELETE, &mut data) };
 }
 
