@@ -137,13 +137,19 @@ impl Logger {
     }
 
     pub fn push(&self, message: impl AsRef<str>) {
-        let (time, datetime) = current_timestamps();
-        let line = format!("[{}] {}", time, message.as_ref());
+        // Each line is formatted only for the sinks that will use
+        // it: the panel line is wasted work once in-memory buffering
+        // is disabled (headless), and the file line is wasted when
+        // no log file is set (GUI). The timestamps are still taken
+        // at most once per push, so the two sinks never disagree.
+        let mut timestamps: Option<(String, String)> = None;
         let ctx = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
             if guard.buffer_lines {
+                let (time, _) = timestamps.get_or_insert_with(current_timestamps);
+                let line = format!("[{}] {}", time, message.as_ref());
                 if guard.lines.len() >= MAX_LOG_LINES {
                     guard.lines.pop_front();
                 }
@@ -151,12 +157,13 @@ impl Logger {
             }
             guard.ctx.clone()
         };
-        let file_line = format!("[{}] {}\n", datetime, message.as_ref());
         let file_error = match self.file.lock() {
             Ok(mut guard) => {
-                let error = guard
-                    .as_mut()
-                    .and_then(|state| state.write_line(&file_line).err());
+                let error = guard.as_mut().and_then(|state| {
+                    let (_, datetime) = timestamps.get_or_insert_with(current_timestamps);
+                    let file_line = format!("[{}] {}\n", datetime, message.as_ref());
+                    state.write_line(&file_line).err()
+                });
                 if error.is_some() {
                     *guard = None;
                 }
