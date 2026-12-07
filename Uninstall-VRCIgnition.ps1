@@ -21,6 +21,20 @@ if (-not $Force) {
 $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\VRC Ignition.lnk'
 if (Test-Path $shortcut) { Remove-Item $shortcut -Force }
 
+# The NSIS installer puts its shortcuts in a folder of the same
+# name instead of directly in Programs. Remove that layout too, so
+# switching install routes leaves no shortcut behind. The folder
+# itself goes only when nothing else is in it, like the NSIS
+# uninstaller's RMDir.
+$shortcutFolder = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\VRC Ignition'
+foreach ($name in 'VRC Ignition.lnk', 'Uninstall.lnk') {
+    $link = Join-Path $shortcutFolder $name
+    if (Test-Path $link) { Remove-Item $link -Force }
+}
+if ((Test-Path $shortcutFolder) -and -not (Get-ChildItem $shortcutFolder -Force)) {
+    Remove-Item $shortcutFolder -Force
+}
+
 $regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\VRCIgnition'
 if (Test-Path $regPath) { Remove-Item $regPath -Recurse -Force }
 
