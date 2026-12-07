@@ -387,8 +387,15 @@ impl TriggerScheduler {
     /// Time until the next deadline, for scheduling a repaint; None
     /// when nothing is waiting. An overdue entry reports zero.
     pub fn next_delay(&self, now: Duration) -> Option<Duration> {
-        self.next_deadline()
-            .map(|deadline| deadline.saturating_sub(now))
+        self.pending
+            .iter()
+            .map(|p| p.deadline.saturating_sub(now))
+            .chain(
+                self.rule_pending
+                    .iter()
+                    .map(|p| p.deadline.saturating_sub(now)),
+            )
+            .min()
     }
 }
 

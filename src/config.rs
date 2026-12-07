@@ -462,6 +462,13 @@ pub struct AppConfig {
     // Once migrated, a saved false is an intentional opt-out.
     #[serde(default)]
     pub tray_close_default_migrated: bool,
+    // Whether the first-run tray notice (the balloon shown the first
+    // time the window hides to the tray) has been dealt with: shown
+    // for a genuinely fresh config, or recorded at startup for an
+    // existing one so the notice never fires there. Config files
+    // without this field load as false.
+    #[serde(default)]
+    pub tray_notice_shown: bool,
     // Optional IPv4 address the OSCQuery fallback advertises instead of
     // the automatically detected one (multi-NIC / VPN setups). Empty
     // means automatic. Config files without this field load as empty.
@@ -621,6 +628,7 @@ impl Default for AppConfig {
             start_headless_on_login: false,
             minimize_to_tray: cfg!(windows),
             tray_close_default_migrated: true,
+            tray_notice_shown: false,
             advertised_address_override: String::new(),
             auto_update_check: true,
             last_update_check_unix: 0,
@@ -1560,6 +1568,25 @@ mod tests {
         let raw = r#"{"auto_update_check": false, "destinations": []}"#;
         let config: AppConfig = serde_json::from_str(raw).expect("config must load");
         assert!(!config.auto_update_check);
+    }
+
+    #[test]
+    fn old_config_without_tray_notice_flag_loads_as_not_shown() {
+        let raw = r#"{"listen_port": 9001, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("old config must load");
+        assert!(!config.tray_notice_shown);
+        assert!(!AppConfig::default().tray_notice_shown);
+    }
+
+    #[test]
+    fn tray_notice_shown_true_round_trips() {
+        let raw = r#"{"tray_notice_shown": true, "destinations": []}"#;
+        let config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert!(config.tray_notice_shown);
+        let saved = serde_json::to_string(&config).expect("serialize");
+        assert!(saved.contains("\"tray_notice_shown\":true"));
+        let reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        assert_eq!(reloaded, config);
     }
 
     #[test]

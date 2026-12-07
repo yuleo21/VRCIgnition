@@ -16,6 +16,12 @@ pub enum HandoffEntryId {
 pub struct RuntimeHandoff {
     pub relay_mode: Option<RelayMode>,
     pub processes: Vec<(HandoffEntryId, u32, Option<String>)>,
+    /// A first-run tray notice the sending process still owes the
+    /// user (the persisted record is config's tray_notice_shown):
+    /// the receiving process shows it on its own tray icon instead.
+    /// Encoded only when set, so a payload without it keeps the
+    /// original form and decodes as not pending.
+    pub tray_notice_pending: bool,
 }
 
 impl RuntimeHandoff {
@@ -37,13 +43,22 @@ impl RuntimeHandoff {
             })
             .collect::<Vec<_>>()
             .join(",");
-        format!("{relay}|{processes}")
+        let mut encoded = format!("{relay}|{processes}");
+        if self.tray_notice_pending {
+            encoded.push_str("|n");
+        }
+        encoded
     }
 
     pub fn decode(value: &str) -> Result<Self, String> {
-        let (relay, processes) = value
+        let (relay, rest) = value
             .split_once('|')
             .ok_or_else(|| "invalid handoff state".to_string())?;
+        let (processes, tray_notice_pending) = match rest.split_once('|') {
+            Some((processes, "n")) => (processes, true),
+            Some(_) => return Err("invalid tray notice flag in handoff state".to_string()),
+            None => (rest, false),
+        };
         let relay_mode = match relay {
             "off" => None,
             "fixed" => Some(RelayMode::Fixed),
@@ -83,6 +98,7 @@ impl RuntimeHandoff {
         Ok(Self {
             relay_mode,
             processes: adopted,
+            tray_notice_pending,
         })
     }
 }
@@ -201,8 +217,28 @@ mod tests {
                     None,
                 ),
             ],
+            tray_notice_pending: true,
         };
         assert_eq!(RuntimeHandoff::decode(&handoff.encode()), Ok(handoff));
+    }
+
+    #[test]
+    fn handoff_without_the_notice_segment_decodes_as_not_pending() {
+        // Payloads written before the flag existed keep the
+        // original two-segment form.
+        let handoff = RuntimeHandoff::decode("fixed|d6170702d31:456").unwrap();
+        assert!(!handoff.tray_notice_pending);
+        assert_eq!(
+            handoff.processes,
+            vec![(HandoffEntryId::Destination("app-1".to_string()), 456, None)]
+        );
+        assert!(!RuntimeHandoff::decode("off|").unwrap().tray_notice_pending);
+    }
+
+    #[test]
+    fn handoff_rejects_an_unknown_notice_segment() {
+        assert!(RuntimeHandoff::decode("off||x").is_err());
+        assert!(RuntimeHandoff::decode("off|d6170702d31:2|yes").is_err());
     }
 
     #[test]

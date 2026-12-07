@@ -61,7 +61,7 @@ The panel's own controls are a separate "custom" setup. Presets are copied from 
 
 ### Managing apps
 
-**Adding and replacing.** Use "Add App" to register a file from a file-open dialog. The new entry is named after the picked file. Drag and drop onto the list works too. To replace the file of an existing entry, use the "Browse" button next to its path. Dropping a file onto the row does the same. If the entry still has the name it got from its old file, it is renamed after the new file. A name you typed yourself is kept.
+**Adding and replacing.** Use "Add App" to register a file from a file-open dialog. The new entry is named after the picked file. Drag and drop onto the window works too: a dropped file is added as a new entry. To replace the file of an existing entry, use the "Browse" button next to its path. If the entry still has the name it got from its old file, it is renamed after the new file. A name you typed yourself is kept.
 
 **File types.** Registered files do not have to be executables. Files such as `.py` scripts are opened through their Windows default association and tracked like directly started programs. Stopping an app stops its whole process tree, including programs that a script started under it. An app with no working directory set starts in the folder its file is in.
 

@@ -12,7 +12,7 @@ mod update_flow;
 mod vrchat_panel;
 
 use self::destination_row::{section_drop, show_destination};
-use self::theme::{status_color, status_label, Status};
+use self::theme::{card, status_color, status_label, Status};
 use self::update_flow::{UpdateEvent, UpdateState};
 use crate::fonts::setup_fonts;
 
@@ -20,7 +20,7 @@ use crate::app_state::{
     display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
     index_after_removal, missing_preset_app_ids, move_destination, move_destination_next_to,
     move_destination_to_folder, prune_profile_app_id, push_deleted, restore_deleted,
-    selected_entry_ids, start_on_launch_ids, toggle_profile_app_id,
+    selected_entry_ids, set_default_profile, start_on_launch_ids, toggle_profile_app_id,
 };
 use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
@@ -35,7 +35,7 @@ use crate::platform;
 use crate::relay::{PortConflict, RelayController, RelayMode, RelayTarget, StartOutcome};
 use crate::tray::{TrayChannel, TrayIcon};
 use crate::triggers::{TriggerScheduler, TriggerSource};
-use crate::update::ReleaseInfo;
+use crate::update::{format_byte_amount, ReleaseInfo};
 use crate::vrchat;
 use crate::watcher::{HmdStatus, HmdWatcher};
 
@@ -76,7 +76,15 @@ impl VrchatArgsEditor {
 
     /// Parses the numeric buffers back into the args. A port buffer
     /// that does not parse as a nonzero port keeps the last value.
+    /// Full-width digits are first rewritten to ASCII in the
+    /// buffers themselves, so the field shows what was accepted.
     fn sync_numbers(&mut self) {
+        self.fps_text = crate::normalize_fullwidth_digits(&self.fps_text);
+        self.profile_text = crate::normalize_fullwidth_digits(&self.profile_text);
+        self.osc_in_text = crate::normalize_fullwidth_digits(&self.osc_in_text);
+        self.osc_out_text = crate::normalize_fullwidth_digits(&self.osc_out_text);
+        self.width_text = crate::normalize_fullwidth_digits(&self.width_text);
+        self.height_text = crate::normalize_fullwidth_digits(&self.height_text);
         self.args.fps = parse_opt_u32(&self.fps_text);
         self.args.profile = parse_opt_u32(&self.profile_text);
         if let Ok(p) = self.osc_in_text.trim().parse::<u16>() {
@@ -141,17 +149,22 @@ struct OscCheckContext {
 }
 
 /// An optional number field is valid blank (unset) or a plain
-/// unsigned number. Anything else — full-width digits, units, a
+/// unsigned number (full-width digits count; they are
+/// normalized before parsing). Anything else — units, a
 /// sign — does not parse and the field is ignored.
 fn opt_u32_text_valid(text: &str) -> bool {
-    let trimmed = text.trim();
+    let normalized = crate::normalize_fullwidth_digits(text);
+    let trimmed = normalized.trim();
     trimmed.is_empty() || trimmed.parse::<u32>().is_ok()
 }
 
 /// A port field must hold a nonzero port number; anything else
 /// keeps the last value instead of the typed one.
 fn port_text_valid(text: &str) -> bool {
-    text.trim().parse::<u16>().is_ok_and(|p| p > 0)
+    crate::normalize_fullwidth_digits(text)
+        .trim()
+        .parse::<u16>()
+        .is_ok_and(|p| p > 0)
 }
 
 pub struct OscRelayApp {
@@ -249,6 +262,11 @@ pub struct OscRelayApp {
     synced_target_keys: Vec<(String, u16)>,
     // The "minimized to tray" log notice is shown once per run.
     tray_hide_notice_logged: bool,
+    // Whether the first-run tray notice balloon is still owed
+    // (decided from the loaded config in new(); see
+    // tray_notice_pending). Runtime-only: the persisted record
+    // is config.tray_notice_shown.
+    tray_notice_pending: bool,
     // When the current relay run started and how many packets had
     // been received by then; drives the one-time no-packets hint.
     relay_start_mark: Option<(Instant, u64)>,
@@ -284,6 +302,17 @@ pub struct OscRelayApp {
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
     update_status: Option<String>,
     balloon_shown_for: Option<String>,
+    // The side card column's current width in the two-column
+    // layout. The first frame places it at the even split of
+    // the window (see even_split_side_width); dragging the
+    // column's divider updates it (read back from the panel
+    // on every frame the panel is shown). Runtime state
+    // only; never saved to config.json.
+    side_column_width: f32,
+    // Whether the first frame has placed side_column_width
+    // at the even split yet; the field's value is not used
+    // before that.
+    side_column_placed: bool,
 }
 
 enum PendingProfileAction {
@@ -293,6 +322,7 @@ enum PendingProfileAction {
     Duplicate(usize),
     Delete(usize),
     SetDefault(usize),
+    ClearDefault(usize),
     RenameStart(usize),
     RenameOk(usize),
 }
@@ -302,6 +332,29 @@ enum PendingFolderAction {
     Delete(String),
     StartAll(String),
     StopAll(String),
+}
+
+/// Actions requested from the apps list and its header controls
+/// during one frame, collected while the list is drawn and
+/// applied by `ui` once the panels close.
+#[derive(Default)]
+struct AppsActions {
+    start_idx: Option<usize>,
+    stop_idx: Option<usize>,
+    remove_idx: Option<usize>,
+    move_up_idx: Option<usize>,
+    move_down_idx: Option<usize>,
+    test_idx: Option<usize>,
+    undo_delete: bool,
+    folder_actions: Vec<PendingFolderAction>,
+    pending_drop: Option<(u64, Option<String>)>,
+    pending_reorder: Option<(u64, u64, bool)>,
+    row_rects: Vec<(u64, egui::Rect)>,
+    start_selected: bool,
+    stop_selected: bool,
+    select_all: bool,
+    clear_selection: bool,
+    cancel_rename: bool,
 }
 
 /// Splits a loaded config for startup: the startup fix-ups run
@@ -317,11 +370,20 @@ fn prepare_startup_config(mut config: AppConfig) -> (AppConfig, Vec<DestinationC
     // only the first may stay default (the panel launches the
     // first, so keeping the rest would mislead).
     let defaults_normalized = config.normalize_profile_defaults();
+    // The first-run tray notice is owed only to a genuinely fresh
+    // config (see tray_notice_pending). A config that already has
+    // apps registered is an existing user's: record the notice as
+    // dealt with, so it never fires for them — not even if every
+    // app is deleted later.
+    let tray_notice_classified = !config.tray_notice_shown && !config.destinations.is_empty();
+    if tray_notice_classified {
+        config.tray_notice_shown = true;
+    }
     let destinations = std::mem::take(&mut config.destinations);
     (
         config,
         destinations,
-        ids_assigned > 0 || defaults_normalized,
+        ids_assigned > 0 || defaults_normalized || tray_notice_classified,
     )
 }
 
@@ -339,8 +401,24 @@ impl OscRelayApp {
         // profiles existed have none, so assign them now and save
         // once at startup (the debounced save below).
         let config_needs_save = loaded.needs_save;
-        let (config, startup_destinations, startup_fixups_changed) =
+        let (mut config, startup_destinations, startup_fixups_changed) =
             prepare_startup_config(loaded.config);
+        // A handoff can carry a still-owed notice (the headless
+        // process had no tray icon to show it on). Honour it over
+        // the startup classification in prepare_startup_config:
+        // the notice has not been shown, so the record must not
+        // claim it has.
+        let handoff_notice_pending = runtime_handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.tray_notice_pending);
+        if handoff_notice_pending {
+            config.tray_notice_shown = false;
+        }
+        // Decided from the loaded config, before any app is added
+        // this run: prepare_startup_config has already recorded
+        // the notice as dealt with for an existing config.
+        let notice_pending = handoff_notice_pending
+            || tray_notice_pending(config.tray_notice_shown, !startup_destinations.is_empty());
         let detected_vrchat_exe = vrchat::detect_vrchat_exe(&config.vrchat.exe_path_override);
         let vrchat_override_missing = {
             let trimmed = config.vrchat.exe_path_override.trim();
@@ -471,6 +549,7 @@ impl OscRelayApp {
             pending_profile_start_ids: std::collections::VecDeque::new(),
             synced_target_keys,
             tray_hide_notice_logged: false,
+            tray_notice_pending: notice_pending,
             relay_start_mark: None,
             relay_rx_hint_done: false,
             vrchat_editor,
@@ -487,6 +566,8 @@ impl OscRelayApp {
             update_rx: None,
             update_status: None,
             balloon_shown_for: None,
+            side_column_width: SIDE_COLUMN_MIN_WIDTH,
+            side_column_placed: false,
         };
 
         if let Some(handoff) = app.runtime_handoff.clone() {
@@ -1189,10 +1270,26 @@ impl OscRelayApp {
                 }
             }
             PendingProfileAction::SetDefault(idx) => {
-                for (i, profile) in self.config.vrchat_profiles.iter_mut().enumerate() {
-                    profile.is_default = i == idx;
+                if set_default_profile(&mut self.config.vrchat_profiles, Some(idx)) {
+                    self.mark_config_dirty();
                 }
-                self.mark_config_dirty();
+            }
+            PendingProfileAction::ClearDefault(idx) => {
+                // Only the preset that currently holds the flag
+                // can give it up: a stale action must not wipe a
+                // default another preset took in the meantime.
+                // With no flag set anywhere, launches fall back
+                // to the saved default settings, as they did
+                // before any default was chosen.
+                if self
+                    .config
+                    .vrchat_profiles
+                    .get(idx)
+                    .is_some_and(|p| p.is_default)
+                    && set_default_profile(&mut self.config.vrchat_profiles, None)
+                {
+                    self.mark_config_dirty();
+                }
             }
             PendingProfileAction::RenameStart(idx) => {
                 if let Some(profile) = self.config.vrchat_profiles.get(idx) {
@@ -1300,6 +1397,9 @@ impl OscRelayApp {
             if actions.changed {
                 *config_dirty = true;
             }
+            if let Some(notice) = actions.port_revert_notice {
+                self.logger.push(notice);
+            }
             if actions.automation_applied {
                 // Applying replaced the app's automation settings:
                 // waiting actions built from the old values are
@@ -1330,6 +1430,414 @@ impl OscRelayApp {
         }
     }
 
+    /// The label for the deletion undo button, or None while
+    /// nothing is restorable. With more than one deletion
+    /// stacked, the label carries the count still restorable.
+    fn undo_delete_label(&self) -> Option<String> {
+        if self.deleted_stack.is_empty() {
+            None
+        } else if self.deleted_stack.len() > 1 {
+            Some(i18n::tf(
+                "apps.undo_delete_count",
+                &[("count", &self.deleted_stack.len().to_string())],
+            ))
+        } else {
+            Some(i18n::t("apps.undo_delete").to_string())
+        }
+    }
+
+    /// The apps list with its header controls: the title row,
+    /// the folder creation row, the selection buttons, the
+    /// folder sections and rows, and the drag follow-up. Drawn
+    /// in the main area on the right of the two-column layout;
+    /// the requested actions are collected in `acts` and
+    /// applied by `ui` after the panels close.
+    #[allow(clippy::too_many_arguments)]
+    fn show_apps_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pointer_pos: Option<egui::Pos2>,
+        is_hovering_files: bool,
+        config_dirty: &mut bool,
+        acts: &mut AppsActions,
+    ) {
+        ui.horizontal(|ui| {
+            ui.strong(i18n::t("apps.title"));
+            if ui.button(i18n::t("apps.add")).clicked() {
+                self.add_app_from_dialog();
+            }
+            if let Some(undo_label) = self.undo_delete_label() {
+                if ui
+                    .button(undo_label)
+                    .on_hover_text(i18n::t("apps.undo_delete_hover"))
+                    .clicked()
+                {
+                    acts.undo_delete = true;
+                }
+            }
+        });
+        // The drop hint is a full sentence; it gets its own line
+        // under the title row instead of stretching that row.
+        if is_hovering_files {
+            ui.colored_label(status_color(ui, Status::Accent), i18n::t("apps.drop_hint"));
+        } else {
+            ui.label(egui::RichText::new(i18n::t("apps.drop_hint")).weak());
+        }
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("common.folder"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_folder_text)
+                    .desired_width(120.0)
+                    .hint_text(i18n::t("apps.folder_name_hint")),
+            );
+            if ui.button(i18n::t("apps.create_folder")).clicked() {
+                let name = self.new_folder_text.trim().to_string();
+                if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
+                    self.new_folder_text.clear();
+                    *config_dirty = true;
+                } else {
+                    self.logger.push(i18n::t("log.app.folder_not_added"));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            // The bulk buttons act on the selection; with
+            // nothing selected they used to run and log
+            // "started 0 apps", so they are disabled at zero
+            // and the row states how many are selected.
+            let selected_count = selected_entry_ids(&self.destinations).len();
+            if ui
+                .add_enabled(
+                    selected_count > 0,
+                    egui::Button::new(i18n::t("apps.start_selected")),
+                )
+                .clicked()
+            {
+                acts.start_selected = true;
+            }
+            if ui
+                .add_enabled(
+                    selected_count > 0,
+                    egui::Button::new(i18n::t("apps.stop_selected")),
+                )
+                .clicked()
+            {
+                acts.stop_selected = true;
+            }
+            if selected_count > 0 {
+                ui.label(i18n::tf(
+                    "apps.selected_count",
+                    &[("count", &selected_count.to_string())],
+                ));
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("apps.select_all")).clicked() {
+                acts.select_all = true;
+            }
+            if ui.button(i18n::t("apps.clear_selection")).clicked() {
+                acts.clear_selection = true;
+            }
+        });
+        ui.separator();
+
+        ui.push_id("dest_scroll", |ui| {
+            if self.destinations.is_empty() {
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new(i18n::t("apps.empty")).weak());
+                return;
+            }
+
+            // Sections in display order: each folder in
+            // config order, then ungrouped destinations.
+            // With no folders, one flat section keeps the
+            // previous layout.
+            let mut sections: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+            if self.config.folders.is_empty() {
+                sections.push((None, (0..self.destinations.len()).collect()));
+            } else {
+                for folder in &self.config.folders {
+                    let idxs: Vec<usize> = self
+                        .destinations
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| {
+                            effective_folder(&self.config.folders, &d.config)
+                                == Some(folder.as_str())
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    sections.push((Some(folder.clone()), idxs));
+                }
+                let ungrouped: Vec<usize> = self
+                    .destinations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| effective_folder(&self.config.folders, &d.config).is_none())
+                    .map(|(i, _)| i)
+                    .collect();
+                if !ungrouped.is_empty() {
+                    sections.push((None, ungrouped));
+                }
+            }
+
+            for (section_folder, idxs) in &sections {
+                match section_folder {
+                    Some(name) => {
+                        let section = egui::CollapsingHeader::new(name.clone())
+                            .id_salt(("folder_section", name.clone()))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if self.renaming_folder.as_deref() == Some(name.as_str()) {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.rename_buffer)
+                                                .desired_width(120.0),
+                                        );
+                                        if ui.button(i18n::t("common.ok")).clicked() {
+                                            acts.folder_actions.push(PendingFolderAction::Rename {
+                                                old: name.clone(),
+                                                new: self.rename_buffer.clone(),
+                                            });
+                                        }
+                                        if ui.button(i18n::t("common.cancel")).clicked() {
+                                            acts.cancel_rename = true;
+                                        }
+                                    } else {
+                                        if ui.button(i18n::t("folder.rename")).clicked() {
+                                            self.renaming_folder = Some(name.clone());
+                                            self.rename_buffer = name.clone();
+                                        }
+                                        if ui.button(i18n::t("folder.delete")).clicked() {
+                                            acts.folder_actions
+                                                .push(PendingFolderAction::Delete(name.clone()));
+                                        }
+                                    }
+                                });
+                                if self.renaming_folder.as_deref() != Some(name.as_str()) {
+                                    ui.horizontal(|ui| {
+                                        if ui.button(i18n::t("folder.start_all")).clicked() {
+                                            acts.folder_actions
+                                                .push(PendingFolderAction::StartAll(name.clone()));
+                                        }
+                                        if ui.button(i18n::t("folder.stop_all")).clicked() {
+                                            acts.folder_actions
+                                                .push(PendingFolderAction::StopAll(name.clone()));
+                                        }
+                                    });
+                                }
+                                ui.separator();
+                                self.show_destination_entries(
+                                    ui,
+                                    idxs,
+                                    config_dirty,
+                                    &mut acts.start_idx,
+                                    &mut acts.stop_idx,
+                                    &mut acts.remove_idx,
+                                    &mut acts.move_up_idx,
+                                    &mut acts.move_down_idx,
+                                    &mut acts.test_idx,
+                                    &mut acts.row_rects,
+                                );
+                            });
+                        let mut rect = section.header_response.rect;
+                        if let Some(body) = &section.body_response {
+                            rect = rect.union(body.rect);
+                        }
+                        if let Some(dragged_id) = section_drop(ui, rect, pointer_pos) {
+                            acts.pending_drop = Some((dragged_id, Some(name.clone())));
+                        }
+                    }
+                    None => {
+                        if self.config.folders.is_empty() {
+                            self.show_destination_entries(
+                                ui,
+                                idxs,
+                                config_dirty,
+                                &mut acts.start_idx,
+                                &mut acts.stop_idx,
+                                &mut acts.remove_idx,
+                                &mut acts.move_up_idx,
+                                &mut acts.move_down_idx,
+                                &mut acts.test_idx,
+                                &mut acts.row_rects,
+                            );
+                        } else {
+                            let section = egui::CollapsingHeader::new(i18n::t("apps.ungrouped"))
+                                .id_salt("ungrouped_section")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    self.show_destination_entries(
+                                        ui,
+                                        idxs,
+                                        config_dirty,
+                                        &mut acts.start_idx,
+                                        &mut acts.stop_idx,
+                                        &mut acts.remove_idx,
+                                        &mut acts.move_up_idx,
+                                        &mut acts.move_down_idx,
+                                        &mut acts.test_idx,
+                                        &mut acts.row_rects,
+                                    );
+                                });
+                            let mut rect = section.header_response.rect;
+                            if let Some(body) = &section.body_response {
+                                rect = rect.union(body.rect);
+                            }
+                            if let Some(dragged_id) = section_drop(ui, rect, pointer_pos) {
+                                acts.pending_drop = Some((dragged_id, None));
+                            }
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+            }
+
+            // The header's undo button repeated at the end of
+            // the list: a deletion happens at a row, and in a
+            // long list the header is far from the row that was
+            // just removed.
+            if let Some(undo_label) = self.undo_delete_label() {
+                if ui
+                    .button(undo_label)
+                    .on_hover_text(i18n::t("apps.undo_delete_hover"))
+                    .clicked()
+                {
+                    acts.undo_delete = true;
+                }
+            }
+
+            // Grip drag follow-up, run once every row is
+            // placed: a floating tile of the dragged row
+            // follows the pointer so the drag is visible,
+            // the row under the pointer is marked with an
+            // insertion line, and releasing over a row
+            // reorders (and re-folders) the dragged app
+            // next to it. A row drop wins over the section
+            // drop collected above; a release over section
+            // space outside any row keeps the section
+            // behavior (move to that folder). The tile is
+            // painted on a foreground layer and never
+            // interacts, so the drop detection below is
+            // unaffected by it.
+            let tile_anchor_id = egui::Id::new("drag_tile_anchor");
+            if egui::DragAndDrop::payload::<u64>(ctx).is_none() {
+                ctx.data_mut(|d| d.remove_temp::<(u64, egui::Vec2, f32)>(tile_anchor_id));
+            }
+            if let Some(payload) = egui::DragAndDrop::payload::<u64>(ctx) {
+                let dragged_id = *payload;
+                if let Some(pos) = pointer_pos {
+                    let painter = ui.painter();
+                    let source_rect = acts
+                        .row_rects
+                        .iter()
+                        .find(|(id, _)| *id == dragged_id)
+                        .map(|(_, rect)| *rect);
+                    if let Some(entry) = self.destinations.iter().find(|d| d.id == dragged_id) {
+                        // The grab offset — where inside
+                        // the source row the pointer took
+                        // hold — is captured on the first
+                        // drag frame and kept in temp data,
+                        // so the tile stays on the pointer
+                        // at that same spot for the whole
+                        // drag, grip included.
+                        let stored =
+                            ctx.data_mut(|d| d.get_temp::<(u64, egui::Vec2, f32)>(tile_anchor_id));
+                        let (grab_offset, tile_width) = match (stored, source_rect) {
+                            (Some((id, offset, width)), rect) if id == dragged_id => {
+                                (offset, rect.map_or(width, |r| r.width()))
+                            }
+                            (_, Some(rect)) => {
+                                let offset = pos - rect.min;
+                                let width = rect.width();
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(tile_anchor_id, (dragged_id, offset, width));
+                                });
+                                (offset, width)
+                            }
+                            _ => (egui::vec2(14.0, 12.0), 240.0),
+                        };
+                        let drag_style = ui.style();
+                        let visuals = &drag_style.visuals;
+                        let fade = |c: egui::Color32| {
+                            egui::Color32::from_rgba_unmultiplied(
+                                c.r(),
+                                c.g(),
+                                c.b(),
+                                (c.a() as f32 * 0.88) as u8,
+                            )
+                        };
+                        let font = egui::FontId::proportional(14.0);
+                        // Frame::group's inner margin,
+                        // matching the row's own box.
+                        let margin = 6.0;
+                        let text_width = (tile_width - 2.0 * margin).max(0.0);
+                        let tile_painter = ctx.layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new("drag_tile"),
+                        ));
+                        let name_galley = tile_painter.layout(
+                            entry.config.name.clone(),
+                            font.clone(),
+                            fade(visuals.text_color()),
+                            text_width,
+                        );
+                        let path_galley = tile_painter.layout(
+                            entry.config.exe_path.clone(),
+                            font,
+                            fade(visuals.weak_text_color()),
+                            text_width,
+                        );
+                        let name_height = name_galley.size().y;
+                        let tile_height =
+                            margin + name_height + 2.0 + path_galley.size().y + margin;
+                        let tile = egui::Rect::from_min_size(
+                            pos - grab_offset,
+                            egui::vec2(tile_width, tile_height),
+                        );
+                        let group_stroke = visuals.widgets.noninteractive.bg_stroke;
+                        tile_painter.rect(
+                            tile,
+                            visuals.widgets.noninteractive.corner_radius,
+                            fade(visuals.widgets.noninteractive.weak_bg_fill),
+                            egui::Stroke::new(group_stroke.width, fade(group_stroke.color)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let text_painter = tile_painter.with_clip_rect(tile);
+                        let text_min = tile.min + egui::vec2(margin, margin);
+                        text_painter.galley(text_min, name_galley, fade(visuals.text_color()));
+                        text_painter.galley(
+                            text_min + egui::vec2(0.0, name_height + 2.0),
+                            path_galley,
+                            fade(visuals.weak_text_color()),
+                        );
+                    }
+                    let row_target = acts
+                        .row_rects
+                        .iter()
+                        .find(|(_, rect)| rect.contains(pos))
+                        .map(|(id, rect)| (*id, *rect));
+                    if let Some((target_id, rect)) = row_target {
+                        if target_id != dragged_id {
+                            let before = pos.y < rect.center().y;
+                            let line_y = if before { rect.top() } else { rect.bottom() };
+                            painter.hline(
+                                rect.x_range(),
+                                line_y,
+                                egui::Stroke::new(2.0_f32, status_color(ui, Status::Accent)),
+                            );
+                            if ctx.input(|i| i.pointer.any_released()) {
+                                acts.pending_reorder = Some((dragged_id, target_id, before));
+                                acts.pending_drop = None;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Applies a Start/Stop to one app, through the automation
     /// execution shared with the headless runtime.
     fn apply_trigger_action(
@@ -1343,14 +1851,16 @@ impl OscRelayApp {
             .iter()
             .map(|d| (d.id, &d.config))
             .collect();
-        let mut env = crate::automation::AutomationEnv {
-            scheduler: &mut self.trigger_scheduler,
-            launcher: &mut self.launcher,
-            logger: &self.logger,
-            listen_port: self.config.listen_port,
-            entries: &entries,
-        };
-        crate::automation::apply_trigger_action(&mut env, entry_id, action, context);
+        crate::automation::apply_trigger_action(
+            &mut self.trigger_scheduler,
+            &mut self.launcher,
+            &self.logger,
+            self.config.listen_port,
+            &entries,
+            entry_id,
+            action,
+            context,
+        );
     }
 
     /// The scheduler's clock: time since this app started, passed
@@ -1406,16 +1916,13 @@ impl OscRelayApp {
             .iter()
             .map(|d| (d.id, &d.config))
             .collect();
-        let mut env = crate::automation::AutomationEnv {
-            scheduler: &mut self.trigger_scheduler,
-            launcher: &mut self.launcher,
-            logger: &self.logger,
-            listen_port: self.config.listen_port,
-            entries: &entries,
-        };
         if any_transition {
             crate::automation::handle_trigger_transition(
-                &mut env,
+                &mut self.trigger_scheduler,
+                &mut self.launcher,
+                &self.logger,
+                self.config.listen_port,
+                &entries,
                 TriggerSource::Hmd,
                 was_hmd,
                 status.hmd_connected,
@@ -1424,7 +1931,11 @@ impl OscRelayApp {
                 now,
             );
             crate::automation::handle_trigger_transition(
-                &mut env,
+                &mut self.trigger_scheduler,
+                &mut self.launcher,
+                &self.logger,
+                self.config.listen_port,
+                &entries,
                 TriggerSource::SteamVr,
                 was_steamvr,
                 status.steamvr_running,
@@ -1433,7 +1944,11 @@ impl OscRelayApp {
                 now,
             );
             crate::automation::handle_trigger_transition(
-                &mut env,
+                &mut self.trigger_scheduler,
+                &mut self.launcher,
+                &self.logger,
+                self.config.listen_port,
+                &entries,
                 TriggerSource::VrChat,
                 was_vrchat,
                 status.vrchat_running,
@@ -1443,11 +1958,42 @@ impl OscRelayApp {
             );
         }
         if has_rules {
-            crate::automation::evaluate_condition_rules(&mut env, status.source_states(), now);
+            crate::automation::evaluate_condition_rules(
+                &mut self.trigger_scheduler,
+                &mut self.launcher,
+                &self.logger,
+                self.config.listen_port,
+                &entries,
+                status.source_states(),
+                now,
+            );
         }
-        if env.scheduler.has_pending_actions() {
-            crate::automation::fire_due(&mut env, now);
-            if let Some(delay) = env.scheduler.next_delay(now) {
+        if self.trigger_scheduler.has_pending_actions() {
+            for item in self.trigger_scheduler.take_due(now) {
+                crate::automation::apply_trigger_action(
+                    &mut self.trigger_scheduler,
+                    &mut self.launcher,
+                    &self.logger,
+                    self.config.listen_port,
+                    &entries,
+                    item.entry_id,
+                    item.action,
+                    Some(&item.context),
+                );
+            }
+            for item in self.trigger_scheduler.take_due_rules(now) {
+                crate::automation::apply_trigger_action(
+                    &mut self.trigger_scheduler,
+                    &mut self.launcher,
+                    &self.logger,
+                    self.config.listen_port,
+                    &entries,
+                    item.entry_id,
+                    item.action,
+                    Some(&item.context),
+                );
+            }
+            if let Some(delay) = self.trigger_scheduler.next_delay(now) {
                 ctx.request_repaint_after(delay);
             }
         }
@@ -1459,8 +2005,95 @@ impl OscRelayApp {
 /// on, a live tray icon exists to bring the window back, and no exit
 /// has been latched (by the tray Exit poll or the self-update
 /// hand-off).
+/// Minimum content width the apps list keeps in the
+/// two-column layout (see PROTOTYPE.md); the side column's
+/// clamp leaves at least this much for the list before the
+/// column is given anything. It started at 600 px; the
+/// owner then asked for both columns to squeeze extremely
+/// thin instead, so it is 100 px now.
+const APPS_COLUMN_MIN_WIDTH: f32 = 100.0;
+
+/// The side card column's width on the first frame, before
+/// the owner drags the divider: half of the width inside
+/// the central panel's frame (the root width less its
+/// 8 px-a-side margins). Halving that width rather than
+/// the root width itself puts the divider at the window's
+/// center, and both columns end up with the same drawn
+/// width once their own inner margins come off (the cards
+/// lose COLUMN_INNER_MARGIN a side to their panel frame,
+/// the list loses the same to its frame). It replaced a
+/// fixed 380 px start, which left the cards narrow enough
+/// at the then 960 px starting window that parts of a card
+/// (the launcher path row's Browse button, for one) were
+/// cut off. At the 1280 px starting window this gives
+/// 632 px.
+fn even_split_side_width(available_width: f32) -> f32 {
+    (available_width - 16.0) / 2.0
+}
+
+/// Narrowest the side column's divider lets it be dragged:
+/// 100 px, so the column can be squeezed extremely thin at
+/// the owner's instruction (it started at 320 px).
+const SIDE_COLUMN_MIN_WIDTH: f32 = 100.0;
+
+/// Widest the side column can be at this root available
+/// width: everything except the slack and the apps list's
+/// minimum, so the divider can always travel until the list
+/// is squeezed to exactly its minimum. There is no fixed
+/// cap: a fixed cap (900 px at one point) became the binding
+/// limit on narrowing the list at wide windows, because the
+/// panel can never outgrow its drag range. Never below the
+/// divider's own minimum, so the range it feeds is never
+/// empty.
+fn side_column_max_width(available_width: f32) -> f32 {
+    (available_width - TWO_COLUMN_SLACK - APPS_COLUMN_MIN_WIDTH).max(SIDE_COLUMN_MIN_WIDTH)
+}
+
+/// Inner margin on the left and right inside each of the
+/// two columns, one value shared by both: the card column
+/// takes it from its panel frame and the apps list from a
+/// frame around its scroll area, so content in either
+/// column sits the same distance from the divider and from
+/// the column's outer edge. The card column's panel frame
+/// already had 8 px; the list had none, so its heading and
+/// buttons sat against the divider.
+const COLUMN_INNER_MARGIN: i8 = 8;
+
+/// Width the side column's clamp reserves on top of the
+/// two columns themselves: the central panel's frame
+/// margins (8 px a side) come off the root width before
+/// either column is laid out, the list's own inner margins
+/// (COLUMN_INNER_MARGIN a side) come off the list's share,
+/// and the side panel's separator takes a little more.
+/// Reserving it in the clamp keeps the apps minimum a
+/// guarantee about the width the list is actually drawn
+/// in, not about the wider root width the clamp is
+/// computed at.
+const TWO_COLUMN_SLACK: f32 = 40.0;
+
+/// Clamp a side column width to the range its divider can
+/// be dragged over at this root available width. The width
+/// read back from the panel goes through this, so the
+/// stored width can never leave the range the panel was
+/// given.
+fn clamp_side_column_width(width: f32, available_width: f32) -> f32 {
+    width.clamp(
+        SIDE_COLUMN_MIN_WIDTH,
+        side_column_max_width(available_width),
+    )
+}
+
 fn close_should_hide(minimize_to_tray: bool, tray_alive: bool, allow_exit: bool) -> bool {
     minimize_to_tray && tray_alive && !allow_exit
+}
+
+/// Whether the first-run tray notice is still owed for a config:
+/// only a genuinely fresh one (no apps registered when it was
+/// loaded) that has not had the notice yet. An existing config is
+/// classified at startup instead (see prepare_startup_config),
+/// which sets the stored flag, so this stays false for it.
+fn tray_notice_pending(notice_shown: bool, had_apps_at_load: bool) -> bool {
+    !notice_shown && !had_apps_at_load
 }
 
 /// Whether update() should act on the tray channel's exit flag in
@@ -1649,6 +2282,12 @@ impl eframe::App for OscRelayApp {
                             None
                         },
                         processes: self.handoff_processes(),
+                        // A close that hands off never reaches the
+                        // tray-hide branch below, so a still-owed
+                        // first-run notice travels with the handoff
+                        // and the headless process shows it on its
+                        // tray icon instead.
+                        tray_notice_pending: self.tray_notice_pending,
                     };
                     match crate::instance::spawn_after_current_exit(true, &handoff) {
                         Ok(()) => {
@@ -1681,6 +2320,24 @@ impl eframe::App for OscRelayApp {
                     if !self.tray_hide_notice_logged {
                         self.tray_hide_notice_logged = true;
                         self.logger.push(i18n::t("log.app.tray_hidden"));
+                    }
+                    // The first-run notice fires here, at the first
+                    // actual hide into the tray: a close that hands
+                    // off to the headless process never reaches this
+                    // branch, so the balloon belongs to the tray
+                    // hide only. The flag is persisted before the
+                    // balloon is shown, so it fires at most once.
+                    if self.tray_notice_pending {
+                        self.tray_notice_pending = false;
+                        self.config.tray_notice_shown = true;
+                        self.mark_config_dirty();
+                        if let Some(tray) = &self.tray {
+                            tray.show_balloon(
+                                i18n::t("tray.notice_title"),
+                                i18n::t("tray.notice_text"),
+                            );
+                        }
+                        self.logger.push(i18n::t("log.app.tray_notice"));
                     }
                 }
             }
@@ -1814,7 +2471,35 @@ impl eframe::App for OscRelayApp {
         // (they take it by reference); the panels are &mut self
         // methods, so it cannot borrow frame_hmd_status directly.
         let hmd_status = self.frame_hmd_status.clone();
-        self.show_top_panel(ui, &hmd_status);
+        // The two-column layout is the only layout: the card
+        // column sits in a resizable panel on the left and the
+        // apps list takes the rest of the window on the right.
+        // A stacked single-column fallback used to be chosen
+        // here by a width decision; with both columns' minimums
+        // at 100 px the two columns engaged at any realistic
+        // window width (the window minimum is 960 px), and the
+        // owner had the fallback and the decision removed. The
+        // width computations left are the side column's clamp
+        // and, on the first frame only, its even-split
+        // placement, both taken once from this root width: the
+        // clamp's upper end is derived from the root width so
+        // the apps list always keeps its 100 px minimum, and
+        // the panel's range and the read-back clamp share that
+        // one measurement. Nothing is re-measured inside the
+        // panel: measuring the split again there is what
+        // crashed an earlier round, when the panel's narrower
+        // width disagreed with the root decision.
+        let root_width = ui.available_width();
+        let side_max = side_column_max_width(root_width);
+        // The first frame places the divider at the even
+        // split of this root width; from then on the stored
+        // width is whatever the panel settled at (the
+        // read-back below), including the owner's drags.
+        if !self.side_column_placed {
+            self.side_column_width =
+                clamp_side_column_width(even_split_side_width(root_width), root_width);
+            self.side_column_placed = true;
+        }
 
         self.show_log_panel(ui);
 
@@ -1825,22 +2510,7 @@ impl eframe::App for OscRelayApp {
         let mut stop_vrchat_instance: Option<u64> = None;
         let mut show_vrchat_instance: Option<u64> = None;
         let mut launch_default_profile = false;
-        let mut remove_idx: Option<usize> = None;
-        let mut start_idx: Option<usize> = None;
-        let mut stop_idx: Option<usize> = None;
-        let mut move_up_idx: Option<usize> = None;
-        let mut move_down_idx: Option<usize> = None;
-        let mut test_idx: Option<usize> = None;
-        let mut undo_delete = false;
-        let mut folder_actions: Vec<PendingFolderAction> = Vec::new();
-        let mut pending_drop: Option<(u64, Option<String>)> = None;
-        let mut pending_reorder: Option<(u64, u64, bool)> = None;
-        let mut row_rects: Vec<(u64, egui::Rect)> = Vec::new();
-        let mut start_selected = false;
-        let mut stop_selected = false;
-        let mut select_all = false;
-        let mut clear_selection = false;
-        let mut cancel_rename = false;
+        let mut apps = AppsActions::default();
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             // Solid scroll bars in this panel: egui's default
@@ -1855,416 +2525,80 @@ impl eframe::App for OscRelayApp {
             // is set on this panel's Ui only; the other panels
             // keep the default.
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
-            // One scroll area for the whole central panel: the VRChat
-            // section, the list headers, and the app list scroll together,
-            // so at short window heights the list is not squeezed to
-            // nothing by the sections above it. The list keeps its
-            // push_id so its widgets keep their ids.
-            egui::ScrollArea::vertical()
-                .id_salt("central_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.show_vrchat_panel(
-                        ui,
-                        &hmd_status,
-                        &mut config_dirty,
-                        &mut profile_actions,
-                        &mut launch_manual,
-                        &mut stop_vrchat,
-                        &mut stop_vrchat_instance,
-                        &mut show_vrchat_instance,
-                        &mut launch_default_profile,
-                    );
-                    ui.horizontal(|ui| {
-                        ui.strong(i18n::t("apps.title"));
-                        if ui.button(i18n::t("apps.add")).clicked() {
-                            self.add_app_from_dialog();
-                        }
-                        if !self.deleted_stack.is_empty() {
-                            // With more than one deletion stacked, the
-                            // label carries the count still restorable.
-                            let undo_label = if self.deleted_stack.len() > 1 {
-                                i18n::tf(
-                                    "apps.undo_delete_count",
-                                    &[("count", &self.deleted_stack.len().to_string())],
-                                )
-                            } else {
-                                i18n::t("apps.undo_delete").to_string()
-                            };
-                            if ui
-                                .button(undo_label)
-                                .on_hover_text(i18n::t("apps.undo_delete_hover"))
-                                .clicked()
-                            {
-                                undo_delete = true;
-                            }
-                        }
-                        if is_hovering_files {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(90, 170, 255),
-                                i18n::t("apps.drop_hint"),
+            // The card column is a resizable panel on the
+            // left: dragging its right edge is the divider, and
+            // the width it settles at is read back into
+            // side_column_width for the next frame. The range's
+            // upper end is the side_max derived from the root
+            // width above: the divider travels until the list
+            // is at its 100 px minimum, at any window width, so
+            // the list's minimum is never given up to the
+            // divider. The apps list takes what remains on the
+            // right. Each column scrolls on its own in both
+            // directions, with both bars always shown: content
+            // wider than its column is reached by scrolling
+            // sideways instead of being clipped at the column's
+            // edge.
+            // Both columns share COLUMN_INNER_MARGIN inside
+            // them: this panel's frame is the usual side
+            // panel frame with its horizontal margin pinned
+            // to the shared value, and the list below is
+            // wrapped in a frame with the same margin.
+            let mut side_frame = egui::Frame::side_top_panel(ui.style());
+            side_frame.inner_margin.left = COLUMN_INNER_MARGIN;
+            side_frame.inner_margin.right = COLUMN_INNER_MARGIN;
+            let panel = egui::Panel::left("side_cards")
+                .resizable(true)
+                .frame(side_frame)
+                .default_size(self.side_column_width)
+                .size_range(egui::Rangef::new(SIDE_COLUMN_MIN_WIDTH, side_max))
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::both()
+                        .id_salt("side_scroll")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| {
+                            self.show_side_cards(
+                                ui,
+                                &hmd_status,
+                                &mut config_dirty,
+                                &mut profile_actions,
+                                &mut launch_manual,
+                                &mut stop_vrchat,
+                                &mut stop_vrchat_instance,
+                                &mut show_vrchat_instance,
+                                &mut launch_default_profile,
                             );
-                        } else {
-                            ui.label(egui::RichText::new(i18n::t("apps.drop_hint")).weak());
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::t("common.folder"));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.new_folder_text)
-                                .desired_width(120.0)
-                                .hint_text(i18n::t("apps.folder_name_hint")),
-                        );
-                        if ui.button(i18n::t("apps.create_folder")).clicked() {
-                            let name = self.new_folder_text.trim().to_string();
-                            if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
-                                self.new_folder_text.clear();
-                                config_dirty = true;
-                            } else {
-                                self.logger.push(i18n::t("log.app.folder_not_added"));
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button(i18n::t("apps.start_selected")).clicked() {
-                            start_selected = true;
-                        }
-                        if ui.button(i18n::t("apps.stop_selected")).clicked() {
-                            stop_selected = true;
-                        }
-                        ui.separator();
-                        if ui.button(i18n::t("apps.select_all")).clicked() {
-                            select_all = true;
-                        }
-                        if ui.button(i18n::t("apps.clear_selection")).clicked() {
-                            clear_selection = true;
-                        }
-                    });
-                    ui.separator();
-
-                    ui.push_id("dest_scroll", |ui| {
-                        if self.destinations.is_empty() {
-                            ui.add_space(12.0);
-                            ui.label(egui::RichText::new(i18n::t("apps.empty")).weak());
-                            return;
-                        }
-
-                        // Sections in display order: each folder in
-                        // config order, then ungrouped destinations.
-                        // With no folders, one flat section keeps the
-                        // previous layout.
-                        let mut sections: Vec<(Option<String>, Vec<usize>)> = Vec::new();
-                        if self.config.folders.is_empty() {
-                            sections.push((None, (0..self.destinations.len()).collect()));
-                        } else {
-                            for folder in &self.config.folders {
-                                let idxs: Vec<usize> = self
-                                    .destinations
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, d)| {
-                                        effective_folder(&self.config.folders, &d.config)
-                                            == Some(folder.as_str())
-                                    })
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                sections.push((Some(folder.clone()), idxs));
-                            }
-                            let ungrouped: Vec<usize> = self
-                                .destinations
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, d)| {
-                                    effective_folder(&self.config.folders, &d.config).is_none()
-                                })
-                                .map(|(i, _)| i)
-                                .collect();
-                            if !ungrouped.is_empty() {
-                                sections.push((None, ungrouped));
-                            }
-                        }
-
-                        for (section_folder, idxs) in &sections {
-                            match section_folder {
-                                Some(name) => {
-                                    let section = egui::CollapsingHeader::new(name.clone())
-                                        .id_salt(("folder_section", name.clone()))
-                                        .default_open(true)
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                if self.renaming_folder.as_deref()
-                                                    == Some(name.as_str())
-                                                {
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.rename_buffer,
-                                                        )
-                                                        .desired_width(120.0),
-                                                    );
-                                                    if ui.button(i18n::t("common.ok")).clicked() {
-                                                        folder_actions.push(
-                                                            PendingFolderAction::Rename {
-                                                                old: name.clone(),
-                                                                new: self.rename_buffer.clone(),
-                                                            },
-                                                        );
-                                                    }
-                                                    if ui.button(i18n::t("common.cancel")).clicked()
-                                                    {
-                                                        cancel_rename = true;
-                                                    }
-                                                } else {
-                                                    if ui.button(i18n::t("folder.rename")).clicked()
-                                                    {
-                                                        self.renaming_folder = Some(name.clone());
-                                                        self.rename_buffer = name.clone();
-                                                    }
-                                                    if ui.button(i18n::t("folder.delete")).clicked()
-                                                    {
-                                                        folder_actions.push(
-                                                            PendingFolderAction::Delete(
-                                                                name.clone(),
-                                                            ),
-                                                        );
-                                                    }
-                                                    ui.separator();
-                                                    if ui
-                                                        .button(i18n::t("folder.start_all"))
-                                                        .clicked()
-                                                    {
-                                                        folder_actions.push(
-                                                            PendingFolderAction::StartAll(
-                                                                name.clone(),
-                                                            ),
-                                                        );
-                                                    }
-                                                    if ui
-                                                        .button(i18n::t("folder.stop_all"))
-                                                        .clicked()
-                                                    {
-                                                        folder_actions.push(
-                                                            PendingFolderAction::StopAll(
-                                                                name.clone(),
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                            ui.separator();
-                                            self.show_destination_entries(
-                                                ui,
-                                                idxs,
-                                                &mut config_dirty,
-                                                &mut start_idx,
-                                                &mut stop_idx,
-                                                &mut remove_idx,
-                                                &mut move_up_idx,
-                                                &mut move_down_idx,
-                                                &mut test_idx,
-                                                &mut row_rects,
-                                            );
-                                        });
-                                    let mut rect = section.header_response.rect;
-                                    if let Some(body) = &section.body_response {
-                                        rect = rect.union(body.rect);
-                                    }
-                                    if let Some(dragged_id) = section_drop(ui, rect, pointer_pos) {
-                                        pending_drop = Some((dragged_id, Some(name.clone())));
-                                    }
-                                }
-                                None => {
-                                    if self.config.folders.is_empty() {
-                                        self.show_destination_entries(
-                                            ui,
-                                            idxs,
-                                            &mut config_dirty,
-                                            &mut start_idx,
-                                            &mut stop_idx,
-                                            &mut remove_idx,
-                                            &mut move_up_idx,
-                                            &mut move_down_idx,
-                                            &mut test_idx,
-                                            &mut row_rects,
-                                        );
-                                    } else {
-                                        let section =
-                                            egui::CollapsingHeader::new(i18n::t("apps.ungrouped"))
-                                                .id_salt("ungrouped_section")
-                                                .default_open(true)
-                                                .show(ui, |ui| {
-                                                    self.show_destination_entries(
-                                                        ui,
-                                                        idxs,
-                                                        &mut config_dirty,
-                                                        &mut start_idx,
-                                                        &mut stop_idx,
-                                                        &mut remove_idx,
-                                                        &mut move_up_idx,
-                                                        &mut move_down_idx,
-                                                        &mut test_idx,
-                                                        &mut row_rects,
-                                                    );
-                                                });
-                                        let mut rect = section.header_response.rect;
-                                        if let Some(body) = &section.body_response {
-                                            rect = rect.union(body.rect);
-                                        }
-                                        if let Some(dragged_id) =
-                                            section_drop(ui, rect, pointer_pos)
-                                        {
-                                            pending_drop = Some((dragged_id, None));
-                                        }
-                                    }
-                                }
-                            }
-                            ui.add_space(4.0);
-                        }
-
-                        // Grip drag follow-up, run once every row is
-                        // placed: a floating tile of the dragged row
-                        // follows the pointer so the drag is visible,
-                        // the row under the pointer is marked with an
-                        // insertion line, and releasing over a row
-                        // reorders (and re-folders) the dragged app
-                        // next to it. A row drop wins over the section
-                        // drop collected above; a release over section
-                        // space outside any row keeps the section
-                        // behavior (move to that folder). The tile is
-                        // painted on a foreground layer and never
-                        // interacts, so the drop detection below is
-                        // unaffected by it.
-                        let tile_anchor_id = egui::Id::new("drag_tile_anchor");
-                        if egui::DragAndDrop::payload::<u64>(&ctx).is_none() {
-                            ctx.data_mut(|d| {
-                                d.remove_temp::<(u64, egui::Vec2, f32)>(tile_anchor_id)
-                            });
-                        }
-                        if let Some(payload) = egui::DragAndDrop::payload::<u64>(&ctx) {
-                            let dragged_id = *payload;
-                            if let Some(pos) = pointer_pos {
-                                let painter = ui.painter();
-                                let source_rect = row_rects
-                                    .iter()
-                                    .find(|(id, _)| *id == dragged_id)
-                                    .map(|(_, rect)| *rect);
-                                if let Some(entry) =
-                                    self.destinations.iter().find(|d| d.id == dragged_id)
-                                {
-                                    // The grab offset — where inside
-                                    // the source row the pointer took
-                                    // hold — is captured on the first
-                                    // drag frame and kept in temp data,
-                                    // so the tile stays on the pointer
-                                    // at that same spot for the whole
-                                    // drag, grip included.
-                                    let stored = ctx.data_mut(|d| {
-                                        d.get_temp::<(u64, egui::Vec2, f32)>(tile_anchor_id)
-                                    });
-                                    let (grab_offset, tile_width) = match (stored, source_rect) {
-                                        (Some((id, offset, width)), rect) if id == dragged_id => {
-                                            (offset, rect.map_or(width, |r| r.width()))
-                                        }
-                                        (_, Some(rect)) => {
-                                            let offset = pos - rect.min;
-                                            let width = rect.width();
-                                            ctx.data_mut(|d| {
-                                                d.insert_temp(
-                                                    tile_anchor_id,
-                                                    (dragged_id, offset, width),
-                                                );
-                                            });
-                                            (offset, width)
-                                        }
-                                        _ => (egui::vec2(14.0, 12.0), 240.0),
-                                    };
-                                    let drag_style = ui.style();
-                                    let visuals = &drag_style.visuals;
-                                    let fade = |c: egui::Color32| {
-                                        egui::Color32::from_rgba_unmultiplied(
-                                            c.r(),
-                                            c.g(),
-                                            c.b(),
-                                            (c.a() as f32 * 0.88) as u8,
-                                        )
-                                    };
-                                    let font = egui::FontId::proportional(14.0);
-                                    // Frame::group's inner margin,
-                                    // matching the row's own box.
-                                    let margin = 6.0;
-                                    let text_width = (tile_width - 2.0 * margin).max(0.0);
-                                    let tile_painter = ctx.layer_painter(egui::LayerId::new(
-                                        egui::Order::Foreground,
-                                        egui::Id::new("drag_tile"),
-                                    ));
-                                    let name_galley = tile_painter.layout(
-                                        entry.config.name.clone(),
-                                        font.clone(),
-                                        fade(visuals.text_color()),
-                                        text_width,
-                                    );
-                                    let path_galley = tile_painter.layout(
-                                        entry.config.exe_path.clone(),
-                                        font,
-                                        fade(visuals.weak_text_color()),
-                                        text_width,
-                                    );
-                                    let name_height = name_galley.size().y;
-                                    let tile_height =
-                                        margin + name_height + 2.0 + path_galley.size().y + margin;
-                                    let tile = egui::Rect::from_min_size(
-                                        pos - grab_offset,
-                                        egui::vec2(tile_width, tile_height),
-                                    );
-                                    let group_stroke = visuals.widgets.noninteractive.bg_stroke;
-                                    tile_painter.rect(
-                                        tile,
-                                        visuals.widgets.noninteractive.corner_radius,
-                                        fade(visuals.widgets.noninteractive.weak_bg_fill),
-                                        egui::Stroke::new(
-                                            group_stroke.width,
-                                            fade(group_stroke.color),
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    let text_painter = tile_painter.with_clip_rect(tile);
-                                    let text_min = tile.min + egui::vec2(margin, margin);
-                                    text_painter.galley(
-                                        text_min,
-                                        name_galley,
-                                        fade(visuals.text_color()),
-                                    );
-                                    text_painter.galley(
-                                        text_min + egui::vec2(0.0, name_height + 2.0),
-                                        path_galley,
-                                        fade(visuals.weak_text_color()),
-                                    );
-                                }
-                                let row_target = row_rects
-                                    .iter()
-                                    .find(|(_, rect)| rect.contains(pos))
-                                    .map(|(id, rect)| (*id, *rect));
-                                if let Some((target_id, rect)) = row_target {
-                                    if target_id != dragged_id {
-                                        let before = pos.y < rect.center().y;
-                                        let line_y =
-                                            if before { rect.top() } else { rect.bottom() };
-                                        painter.hline(
-                                            rect.x_range(),
-                                            line_y,
-                                            egui::Stroke::new(
-                                                2.0_f32,
-                                                egui::Color32::from_rgb(90, 170, 255),
-                                            ),
-                                        );
-                                        if ctx.input(|i| i.pointer.any_released()) {
-                                            pending_reorder = Some((dragged_id, target_id, before));
-                                            pending_drop = None;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
+                        });
+                });
+            self.side_column_width =
+                clamp_side_column_width(panel.response.rect.width(), root_width);
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: COLUMN_INNER_MARGIN,
+                    right: COLUMN_INNER_MARGIN,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    egui::ScrollArea::both()
+                        .id_salt("apps_scroll")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| {
+                            self.show_apps_section(
+                                ui,
+                                &ctx,
+                                pointer_pos,
+                                is_hovering_files,
+                                &mut config_dirty,
+                                &mut apps,
+                            );
+                        });
                 });
         });
 
@@ -2302,7 +2636,7 @@ impl eframe::App for OscRelayApp {
             }
         }
 
-        if let Some(idx) = start_idx {
+        if let Some(idx) = apps.start_idx {
             let entry = &self.destinations[idx];
             self.trigger_scheduler.cancel_app(entry.id);
             self.launcher.start(
@@ -2312,13 +2646,13 @@ impl eframe::App for OscRelayApp {
                 &self.logger,
             );
         }
-        if let Some(idx) = stop_idx {
+        if let Some(idx) = apps.stop_idx {
             let entry = &self.destinations[idx];
             self.trigger_scheduler.cancel_app(entry.id);
             self.launcher
                 .stop(entry.id, &entry.config.name, &self.logger);
         }
-        if let Some(idx) = test_idx {
+        if let Some(idx) = apps.test_idx {
             let entry = &self.destinations[idx];
             crate::relay::send_test_packet(
                 &entry.config.name,
@@ -2327,7 +2661,7 @@ impl eframe::App for OscRelayApp {
                 &self.logger,
             );
         }
-        if let Some(idx) = remove_idx {
+        if let Some(idx) = apps.remove_idx {
             let entry = self.destinations.remove(idx);
             self.trigger_scheduler.cancel_app(entry.id);
             if self.launcher.is_running(entry.id) {
@@ -2350,7 +2684,7 @@ impl eframe::App for OscRelayApp {
             config_dirty = true;
         }
 
-        if undo_delete {
+        if apps.undo_delete {
             if let Some((cfg, index)) = self.deleted_stack.pop() {
                 let id = self.alloc_id();
                 let name = cfg.name.clone();
@@ -2364,32 +2698,38 @@ impl eframe::App for OscRelayApp {
         // The index comes from this frame's render; a delete handled
         // above may have shrunk the list since, so look the entry up
         // instead of indexing directly.
-        if let Some(id) = move_up_idx.and_then(|idx| self.destinations.get(idx).map(|e| e.id)) {
+        if let Some(id) = apps
+            .move_up_idx
+            .and_then(|idx| self.destinations.get(idx).map(|e| e.id))
+        {
             if move_destination(&mut self.destinations, id, -1) {
                 config_dirty = true;
             }
         }
-        if let Some(id) = move_down_idx.and_then(|idx| self.destinations.get(idx).map(|e| e.id)) {
+        if let Some(id) = apps
+            .move_down_idx
+            .and_then(|idx| self.destinations.get(idx).map(|e| e.id))
+        {
             if move_destination(&mut self.destinations, id, 1) {
                 config_dirty = true;
             }
         }
 
-        if cancel_rename {
+        if apps.cancel_rename {
             self.renaming_folder = None;
         }
 
-        if select_all {
+        if apps.select_all {
             for entry in &mut self.destinations {
                 entry.selected = true;
             }
         }
-        if clear_selection {
+        if apps.clear_selection {
             for entry in &mut self.destinations {
                 entry.selected = false;
             }
         }
-        if start_selected {
+        if apps.start_selected {
             let mut count = 0;
             for id in selected_entry_ids(&self.destinations) {
                 let was_running = self.launcher.is_running(id);
@@ -2403,7 +2743,7 @@ impl eframe::App for OscRelayApp {
                 &[("count", &count.to_string())],
             ));
         }
-        if stop_selected {
+        if apps.stop_selected {
             let mut count = 0;
             for id in selected_entry_ids(&self.destinations) {
                 let was_running = self.launcher.is_running(id);
@@ -2418,7 +2758,7 @@ impl eframe::App for OscRelayApp {
             ));
         }
 
-        for action in folder_actions {
+        for action in apps.folder_actions {
             match action {
                 PendingFolderAction::Rename { old, new } => {
                     if new.trim() == old {
@@ -2473,7 +2813,7 @@ impl eframe::App for OscRelayApp {
             }
         }
 
-        if let Some((dragged_id, target)) = pending_drop {
+        if let Some((dragged_id, target)) = apps.pending_drop {
             let folders_snapshot = self.config.folders.clone();
             if move_destination_to_folder(
                 &mut self.destinations,
@@ -2485,7 +2825,7 @@ impl eframe::App for OscRelayApp {
             }
         }
 
-        if let Some((dragged_id, target_id, before)) = pending_reorder {
+        if let Some((dragged_id, target_id, before)) = apps.pending_reorder {
             let folders_snapshot = self.config.folders.clone();
             if move_destination_next_to(
                 &mut self.destinations,
@@ -2557,6 +2897,7 @@ mod tests {
             start_headless_on_login: true,
             minimize_to_tray: false,
             tray_close_default_migrated: true,
+            tray_notice_shown: true,
             advertised_address_override: "192.168.1.50".to_string(),
             auto_update_check: false,
             last_update_check_unix: 1_700_000_000,
@@ -2622,6 +2963,159 @@ mod tests {
         assert!(!close_should_hide(false, false, true));
         assert!(!close_should_hide(false, true, true));
         assert!(!close_should_hide(true, false, true));
+    }
+
+    #[test]
+    fn tray_notice_is_owed_only_to_a_fresh_config_that_has_not_had_it() {
+        // The full truth table of the first-run decision: the
+        // notice belongs to a genuinely fresh config (no apps at
+        // load) that has not had it yet, and to nothing else.
+        assert!(tray_notice_pending(false, false));
+        assert!(!tray_notice_pending(false, true)); // existing config
+        assert!(!tray_notice_pending(true, false)); // already shown
+        assert!(!tray_notice_pending(true, true));
+    }
+
+    #[test]
+    fn startup_classifies_a_config_with_apps_as_not_a_first_run() {
+        // An existing config (an app registered, the notice flag
+        // still at its loaded default) is recorded as dealt with,
+        // and that recording is the one change to save. The app
+        // itself is handed over untouched.
+        let config = AppConfig {
+            destinations: vec![DestinationConfig {
+                id: "app-1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (kept, destinations, changed) = prepare_startup_config(config);
+        assert!(kept.tray_notice_shown);
+        assert!(changed);
+        assert_eq!(destinations.len(), 1);
+        assert!(!tray_notice_pending(
+            kept.tray_notice_shown,
+            !destinations.is_empty()
+        ));
+    }
+
+    #[test]
+    fn startup_leaves_a_fresh_config_owing_the_tray_notice() {
+        // No apps at load and the flag unset: nothing is recorded,
+        // nothing changes, and the notice stays owed.
+        let (kept, destinations, changed) = prepare_startup_config(AppConfig::default());
+        assert!(!kept.tray_notice_shown);
+        assert!(!changed);
+        assert!(destinations.is_empty());
+        assert!(tray_notice_pending(
+            kept.tray_notice_shown,
+            !destinations.is_empty()
+        ));
+    }
+
+    #[test]
+    fn side_column_width_is_clamped_to_the_divider_range() {
+        // The range's upper end is derived from the root
+        // width: everything but the slack and the list's
+        // minimum. At 1470 px that is 1330 px.
+        let root = 1470.0;
+        let max = side_column_max_width(root);
+        assert_eq!(max, root - TWO_COLUMN_SLACK - APPS_COLUMN_MIN_WIDTH);
+        assert_eq!(clamp_side_column_width(0.0, root), SIDE_COLUMN_MIN_WIDTH);
+        assert_eq!(clamp_side_column_width(99.0, root), SIDE_COLUMN_MIN_WIDTH);
+        assert_eq!(
+            clamp_side_column_width(SIDE_COLUMN_MIN_WIDTH, root),
+            SIDE_COLUMN_MIN_WIDTH
+        );
+        assert_eq!(
+            clamp_side_column_width(even_split_side_width(root), root),
+            even_split_side_width(root)
+        );
+        assert_eq!(clamp_side_column_width(max, root), max);
+        assert_eq!(clamp_side_column_width(2000.0, root), max);
+        // The derived maximum never drops below the divider's
+        // minimum, so the range is never empty even at widths
+        // where the two columns cannot engage at all.
+        assert_eq!(side_column_max_width(0.0), SIDE_COLUMN_MIN_WIDTH);
+        assert_eq!(clamp_side_column_width(500.0, 200.0), SIDE_COLUMN_MIN_WIDTH);
+    }
+
+    #[test]
+    fn even_split_puts_the_divider_at_the_window_center() {
+        // The first frame's placement: half of the width
+        // inside the central panel's frame (root less its
+        // 16 px of margins). The divider then sits at the
+        // window's center (at the 1280 px starting width,
+        // 632 + the frame's 8 px left inset = 640), and both
+        // columns draw the same width once their inner
+        // margins come off. The placement passes the clamp
+        // unchanged at any realistic window width.
+        assert_eq!(even_split_side_width(1280.0), 632.0);
+        for root in [960.0, 1240.0, 1280.0, 1470.0, 2400.0] {
+            let side = even_split_side_width(root);
+            assert_eq!(clamp_side_column_width(side, root), side, "root {root}");
+            let cards = side - 2.0 * f32::from(COLUMN_INNER_MARGIN);
+            let apps = root - 16.0 - side - 2.0 * f32::from(COLUMN_INNER_MARGIN);
+            assert_eq!(cards, apps, "root {root}");
+        }
+    }
+
+    #[test]
+    fn side_column_can_take_everything_but_the_apps_minimum() {
+        // At the divider's widest the list keeps exactly its
+        // protected minimum, at any window width: this is the
+        // travel the fixed 900 px cap used to cut short. A
+        // stored width past the end (from a wider window,
+        // say) is clamped at the end: same result.
+        for root in [960.0, 1470.0, 2400.0] {
+            let max = side_column_max_width(root);
+            assert_eq!(
+                root - TWO_COLUMN_SLACK - clamp_side_column_width(max, root),
+                APPS_COLUMN_MIN_WIDTH,
+                "root {root}"
+            );
+            assert_eq!(
+                root - TWO_COLUMN_SLACK - clamp_side_column_width(max + 500.0, root),
+                APPS_COLUMN_MIN_WIDTH,
+                "root {root}"
+            );
+        }
+    }
+
+    #[test]
+    fn side_clamp_holds_across_the_panel_frame_margins() {
+        // Regression: the clamp is computed at the root
+        // width, but the columns are drawn inside the central
+        // panel, whose frame margins make its width 16 px
+        // smaller, and the list is drawn inside its own
+        // frame, COLUMN_INNER_MARGIN narrower again on each
+        // side. An earlier round measured the split again
+        // at the panel's width and trusted the two
+        // measurements to agree; they did not, and widening
+        // the window crashed the app. The clamp now reserves
+        // more than the margins as slack, and the panel
+        // divides its own width, so nothing is re-measured
+        // inside the panel: at any realistic window width the
+        // panel's narrower width still leaves the list its
+        // protected minimum, wherever the divider sits.
+        assert!(TWO_COLUMN_SLACK > 16.0 + 2.0 * f32::from(COLUMN_INNER_MARGIN));
+        for root in [960.0, 1240.0, 1470.0, 2400.0] {
+            for side in [
+                SIDE_COLUMN_MIN_WIDTH,
+                even_split_side_width(root),
+                900.0,
+                1500.0,
+            ] {
+                let panel_apps = root
+                    - 16.0
+                    - clamp_side_column_width(side, root)
+                    - 2.0 * f32::from(COLUMN_INNER_MARGIN);
+                assert!(
+                    panel_apps >= APPS_COLUMN_MIN_WIDTH,
+                    "root {root}, side {side}"
+                );
+            }
+        }
     }
 
     #[test]

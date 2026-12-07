@@ -30,6 +30,13 @@ pub struct DestinationEntry {
     pub(crate) automation_summary_language: &'static str,
     // Runtime state for bulk start/stop. Never saved to config.json.
     pub(crate) selected: bool,
+    // The row's natural width, measured by the row itself on
+    // every frame it is drawn (see show_destination): the width
+    // its fixed controls and minimum-size fields add up to. The
+    // row is laid out in a strip at least this wide, so inside a
+    // narrower scroll column the row keeps its layout and is
+    // reached by scrolling sideways. Runtime only, never saved.
+    pub(crate) natural_width: f32,
 }
 
 /// One app's automation settings as edited in the Automation
@@ -129,6 +136,7 @@ impl DestinationEntry {
             automation_summary_cache,
             automation_summary_language,
             selected: false,
+            natural_width: 0.0,
         }
     }
 

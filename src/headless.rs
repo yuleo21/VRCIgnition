@@ -240,6 +240,36 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
     } else {
         None
     };
+    // A first-run tray notice can arrive over the handoff: the
+    // GUI closed into this process before ever hiding into the
+    // tray itself, so the notice is shown here, on the headless
+    // tray icon. The flag is persisted before the balloon is
+    // shown, so it fires at most once; with no tray icon the
+    // notice stays owed and is carried back over the next
+    // handoff instead.
+    let tray_notice_pending_in = handoff
+        .as_ref()
+        .is_some_and(|state| state.tray_notice_pending);
+    let tray_notice_fired =
+        match tray_notice_action(tray_notice_pending_in, headless_tray.is_some()) {
+            TrayNoticeAction::Fire => {
+                settings.tray_notice_shown = true;
+                if let Err(err) = config::save_config(&loaded.path, &settings) {
+                    logger.push(err);
+                }
+                if let Some(tray) = &headless_tray {
+                    tray.show_balloon(i18n::t("tray.notice_title"), i18n::t("tray.notice_text"));
+                }
+                logger.push(i18n::t("log.app.tray_notice"));
+                true
+            }
+            TrayNoticeAction::SkipNoTray => {
+                logger.push(i18n::t("log.headless.tray_notice_skipped"));
+                false
+            }
+            TrayNoticeAction::NotPending => false,
+        };
+    let tray_notice_pending = tray_notice_pending_in && !tray_notice_fired;
     let mut transition_to_gui = false;
     let mut gui_request_pending = false;
     let mut gui_wait_logged = false;
@@ -295,6 +325,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
                     u64::MAX,
                     &destination_ids,
                 ),
+                tray_notice_pending,
             };
             match instance::spawn_after_current_exit(false, &state) {
                 Ok(()) => {
@@ -329,15 +360,12 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         );
         let now = started_at.elapsed();
 
-        let mut env = crate::automation::AutomationEnv {
-            scheduler: &mut scheduler,
-            launcher: &mut launcher,
-            logger: &logger,
-            listen_port: settings.listen_port,
-            entries: &entries,
-        };
         crate::automation::handle_trigger_transition(
-            &mut env,
+            &mut scheduler,
+            &mut launcher,
+            &logger,
+            settings.listen_port,
+            &entries,
             TriggerSource::Hmd,
             previous.hmd,
             status.hmd_connected,
@@ -346,7 +374,11 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             now,
         );
         crate::automation::handle_trigger_transition(
-            &mut env,
+            &mut scheduler,
+            &mut launcher,
+            &logger,
+            settings.listen_port,
+            &entries,
             TriggerSource::SteamVr,
             previous.steamvr,
             status.steamvr_running,
@@ -355,7 +387,11 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             now,
         );
         crate::automation::handle_trigger_transition(
-            &mut env,
+            &mut scheduler,
+            &mut launcher,
+            &logger,
+            settings.listen_port,
+            &entries,
             TriggerSource::VrChat,
             previous.vrchat,
             status.vrchat_running,
@@ -365,9 +401,40 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         );
         previous = status.source_states();
 
-        crate::automation::evaluate_condition_rules(&mut env, status.source_states(), now);
+        crate::automation::evaluate_condition_rules(
+            &mut scheduler,
+            &mut launcher,
+            &logger,
+            settings.listen_port,
+            &entries,
+            status.source_states(),
+            now,
+        );
 
-        crate::automation::fire_due(&mut env, now);
+        for item in scheduler.take_due(now) {
+            crate::automation::apply_trigger_action(
+                &mut scheduler,
+                &mut launcher,
+                &logger,
+                settings.listen_port,
+                &entries,
+                item.entry_id,
+                item.action,
+                Some(&item.context),
+            );
+        }
+        for item in scheduler.take_due_rules(now) {
+            crate::automation::apply_trigger_action(
+                &mut scheduler,
+                &mut launcher,
+                &logger,
+                settings.listen_port,
+                &entries,
+                item.entry_id,
+                item.action,
+                Some(&item.context),
+            );
+        }
 
         update_no_packet_hint(
             &mut relay,
@@ -453,6 +520,25 @@ fn log_no_relay_targets_hint(settings: &AppConfig, logger: &Logger) {
     }
 }
 
+/// What the headless runtime does with a first-run tray notice
+/// carried over the handoff: show it on its own tray icon, skip
+/// it when there is no tray icon to show it on (the notice stays
+/// owed), or nothing when no notice is owed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayNoticeAction {
+    Fire,
+    SkipNoTray,
+    NotPending,
+}
+
+fn tray_notice_action(notice_pending: bool, tray_available: bool) -> TrayNoticeAction {
+    match (notice_pending, tray_available) {
+        (true, true) => TrayNoticeAction::Fire,
+        (true, false) => TrayNoticeAction::SkipNoTray,
+        (false, _) => TrayNoticeAction::NotPending,
+    }
+}
+
 fn runtime_entry_id(index: usize) -> u64 {
     index as u64 + 1
 }
@@ -501,6 +587,23 @@ fn update_no_packet_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_notice_fires_only_when_owed_and_a_tray_icon_exists() {
+        assert_eq!(tray_notice_action(true, true), TrayNoticeAction::Fire);
+        assert_eq!(
+            tray_notice_action(true, false),
+            TrayNoticeAction::SkipNoTray
+        );
+        assert_eq!(
+            tray_notice_action(false, true),
+            TrayNoticeAction::NotPending
+        );
+        assert_eq!(
+            tray_notice_action(false, false),
+            TrayNoticeAction::NotPending
+        );
+    }
 
     #[test]
     fn runtime_entry_ids_are_stable_one_based_indices() {

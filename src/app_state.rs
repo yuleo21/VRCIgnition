@@ -212,6 +212,23 @@ pub fn toggle_profile_app_id(app_ids: &mut Vec<String>, dest_id: &str, selected:
     }
 }
 
+/// Makes one launch preset the default, or clears the default
+/// when the target is None: afterwards exactly the target
+/// carries the flag, so "no default preset" is the state with
+/// every flag off. An out-of-range target matches no preset and
+/// so also clears. Returns whether any flag changed.
+pub fn set_default_profile(profiles: &mut [VrchatProfile], target: Option<usize>) -> bool {
+    let mut changed = false;
+    for (i, profile) in profiles.iter_mut().enumerate() {
+        let want = target == Some(i);
+        if profile.is_default != want {
+            profile.is_default = want;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// The ids in a preset's start set that no longer name a registered
 /// app, in the preset's order. Saved presets are pruned to existing
 /// apps, so a stale id shows up only between an app's removal and
@@ -591,6 +608,54 @@ mod tests {
         assert_eq!(app_ids, vec!["app-2".to_string()]);
         // Deselecting an absent app changes nothing.
         assert!(!toggle_profile_app_id(&mut app_ids, "app-1", false));
+    }
+
+    #[test]
+    fn set_default_profile_makes_the_target_the_only_default() {
+        let mut profiles = vec![
+            VrchatProfile {
+                name: "One".to_string(),
+                is_default: true,
+                ..Default::default()
+            },
+            VrchatProfile {
+                name: "Two".to_string(),
+                ..Default::default()
+            },
+            VrchatProfile {
+                name: "Three".to_string(),
+                ..Default::default()
+            },
+        ];
+        // Moving the default clears the previous holder.
+        assert!(set_default_profile(&mut profiles, Some(2)));
+        assert_eq!(
+            profiles.iter().map(|p| p.is_default).collect::<Vec<_>>(),
+            vec![false, false, true]
+        );
+        // Setting the same target again changes nothing.
+        assert!(!set_default_profile(&mut profiles, Some(2)));
+    }
+
+    #[test]
+    fn set_default_profile_with_no_target_clears_the_default() {
+        let mut profiles = vec![
+            VrchatProfile {
+                name: "One".to_string(),
+                ..Default::default()
+            },
+            VrchatProfile {
+                name: "Two".to_string(),
+                is_default: true,
+                ..Default::default()
+            },
+        ];
+        // Clearing leaves no default at all, which the panel and
+        // the launch paths already treat as a valid state.
+        assert!(set_default_profile(&mut profiles, None));
+        assert!(profiles.iter().all(|p| !p.is_default));
+        // Clearing when nothing is default changes nothing.
+        assert!(!set_default_profile(&mut profiles, None));
     }
 
     #[test]

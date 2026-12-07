@@ -181,7 +181,7 @@ fn run_gui(handoff: Option<RuntimeHandoff>) -> eframe::Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: viewport
-            .with_inner_size([960.0, 640.0])
+            .with_inner_size([1280.0, 720.0])
             // The app rows anchor their fixed controls to the
             // right edge and give the name field the width that
             // remains, so no window width pushes the row's tail
@@ -240,6 +240,7 @@ mod tests {
                 handoff: Some(RuntimeHandoff {
                     relay_mode: Some(vrc_ignition::relay::RelayMode::Fixed),
                     processes: vec![(HandoffEntryId::Destination("app-1".to_string()), 456, None)],
+                    tray_notice_pending: false,
                 }),
             })
         );

@@ -1,19 +1,37 @@
-//! The VRChat panel and its launch-arguments editor.
+//! The VRChat card and its launch-arguments editor.
 
 use super::*;
 
 impl OscRelayApp {
-    /// The VRChat section at the top of the central panel: status,
-    /// launch buttons, the exe path, the custom launch options, and
-    /// the launch profiles. Button presses are deferred through the
-    /// pending flags and actions, like the rest of the panel.
+    /// The OSC mismatch check context for the editors on
+    /// screen: the machine's LAN address is only needed when
+    /// an editor can actually mismatch.
+    fn osc_check_context(&self) -> OscCheckContext {
+        OscCheckContext {
+            listen_port: self.config.listen_port,
+            local_ip: if self.vrchat_editor.args.osc_override
+                || self
+                    .profile_editor
+                    .as_ref()
+                    .is_some_and(|e| e.args.osc_override)
+            {
+                Some(self.effective_advertised_ip())
+            } else {
+                None
+            },
+        }
+    }
+
+    /// The VRChat controls: the status line and the launch
+    /// buttons under it, the per-instance lines, the launcher
+    /// path, and the custom launch options. Drawn as the
+    /// first card of the side column.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn show_vrchat_panel(
+    pub(super) fn show_vrchat_controls(
         &mut self,
         ui: &mut egui::Ui,
         hmd_status: &HmdStatus,
         config_dirty: &mut bool,
-        profile_actions: &mut Vec<PendingProfileAction>,
         launch_manual: &mut bool,
         stop_vrchat: &mut bool,
         stop_vrchat_instance: &mut Option<u64>,
@@ -34,6 +52,8 @@ impl OscRelayApp {
             } else {
                 status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
             }
+        });
+        ui.horizontal(|ui| {
             if ui
                 .button(i18n::t("vrchat.launch"))
                 .on_hover_text(i18n::t("vrchat.launch_hover"))
@@ -44,11 +64,14 @@ impl OscRelayApp {
             if ui
                 .add_enabled(tracked, egui::Button::new(i18n::t("vrchat.stop")))
                 .on_hover_text(i18n::t("vrchat.stop_hover"))
+                .on_disabled_hover_text(i18n::t("vrchat.stop_hover"))
                 .clicked()
             {
                 *stop_vrchat = true;
             }
-            if self.config.vrchat_profiles.iter().any(|p| p.is_default) {
+        });
+        if self.config.vrchat_profiles.iter().any(|p| p.is_default) {
+            ui.horizontal(|ui| {
                 if ui
                     .button(i18n::t("vrchat.launch_default"))
                     .on_hover_text(i18n::t("vrchat.launch_default_hover"))
@@ -56,16 +79,18 @@ impl OscRelayApp {
                 {
                     *launch_default_profile = true;
                 }
-            }
-        });
+            });
+        }
 
-        // One row per tracked instance, in launch order: its
-        // number (the same number its log lines carry), its game
-        // process id once the game itself is tracked, the OSC
-        // ports it launched with, how it was launched when that
-        // differs from the saved settings, and its own Stop. The
-        // header's Stop stays the aggregate one: it acts on the
-        // newest instance, or cancels what is still pending.
+        // One block per tracked instance, in launch order: a
+        // line with its number (the same number its log lines
+        // carry), its state, and its game process id once the
+        // game itself is tracked; then a line with the OSC
+        // ports it launched with, how it was launched when
+        // that differs from the saved settings, and its own
+        // Stop and Show window buttons. The header's Stop
+        // stays the aggregate one: it acts on the newest
+        // instance, or cancels what is still pending.
         for instance in self.launcher.vrchat_instances() {
             ui.horizontal(|ui| {
                 ui.strong(format!("VRChat #{}", instance.number));
@@ -86,6 +111,8 @@ impl OscRelayApp {
                         status_label(ui, Status::Stopping, i18n::t("common.stopping"));
                     }
                 }
+            });
+            ui.horizontal(|ui| {
                 if let Some((in_port, out_port)) = instance.ports {
                     ui.label(i18n::tf(
                         "vrchat.instance_ports",
@@ -120,32 +147,39 @@ impl OscRelayApp {
             });
         }
 
+        ui.label(i18n::t("vrchat.launcher_label"));
         ui.horizontal(|ui| {
-            ui.label(i18n::t("vrchat.launcher_label"));
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.config.vrchat.exe_path_override)
-                    .desired_width(430.0)
-                    .hint_text(i18n::t("vrchat.launcher_hint")),
-            );
-            let resp = resp.on_hover_text(i18n::t("vrchat.launcher_hover"));
-            if resp.changed() {
-                *config_dirty = true;
-            }
-            if resp.lost_focus() {
-                self.refresh_vrchat_detection();
-            }
-            if ui.button(i18n::t("common.browse")).clicked() {
-                if let Some(path) =
-                    pick_file_dialog(self.tray_channel.main_hwnd.load(Ordering::SeqCst))
-                {
-                    self.config.vrchat.exe_path_override = path.to_string_lossy().to_string();
-                    self.refresh_vrchat_detection();
+            // Browse anchors to the right edge and the path
+            // field takes the width that remains (at least its
+            // minimum), so the line's width follows the card
+            // instead of a fixed field width setting it.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(i18n::t("common.browse")).clicked() {
+                    if let Some(path) =
+                        pick_file_dialog(self.tray_channel.main_hwnd.load(Ordering::SeqCst))
+                    {
+                        self.config.vrchat.exe_path_override = path.to_string_lossy().to_string();
+                        self.refresh_vrchat_detection();
+                        *config_dirty = true;
+                    }
+                }
+                let width = ui.available_width().max(120.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.config.vrchat.exe_path_override)
+                        .desired_width(width)
+                        .hint_text(i18n::t("vrchat.launcher_hint")),
+                );
+                let resp = resp.on_hover_text(i18n::t("vrchat.launcher_hover"));
+                if resp.changed() {
                     *config_dirty = true;
                 }
-            }
+                if resp.lost_focus() {
+                    self.refresh_vrchat_detection();
+                }
+            });
         });
         let override_missing = self.vrchat_override_missing;
-        match &self.detected_vrchat_exe {
+        let target_text = match &self.detected_vrchat_exe {
             Some(exe) => {
                 let mut text = i18n::tf(
                     "vrchat.target_detected",
@@ -154,32 +188,29 @@ impl OscRelayApp {
                 if override_missing {
                     text.push_str(i18n::t("vrchat.target_missing_suffix"));
                 }
-                ui.label(egui::RichText::new(text).weak().small());
+                text
             }
             None => {
                 let mut text = i18n::t("vrchat.target_steam").to_string();
                 if override_missing {
                     text.push_str(i18n::t("vrchat.target_steam_missing_suffix"));
                 }
-                ui.label(egui::RichText::new(text).weak().small());
+                text
             }
+        };
+        // A target that fell back to Steam, or a specified
+        // path that does not exist, changes what a launch
+        // actually does (the Steam launch is not tracked), so
+        // the line is a warning in the theme's warning color
+        // at the normal size. Only the plain detected-path
+        // line stays weak and small.
+        if self.detected_vrchat_exe.is_none() || override_missing {
+            ui.colored_label(status_color(ui, Status::Warning), target_text);
+        } else {
+            ui.label(egui::RichText::new(target_text).weak().small());
         }
 
-        // The OSC mismatch check needs this machine's LAN address,
-        // but only when an editor on screen can actually mismatch.
-        let osc_check = OscCheckContext {
-            listen_port: self.config.listen_port,
-            local_ip: if self.vrchat_editor.args.osc_override
-                || self
-                    .profile_editor
-                    .as_ref()
-                    .is_some_and(|e| e.args.osc_override)
-            {
-                Some(self.effective_advertised_ip())
-            } else {
-                None
-            },
-        };
+        let osc_check = self.osc_check_context();
 
         egui::CollapsingHeader::new(i18n::t("vrchat.custom_options"))
             .id_salt("vrchat_custom_options")
@@ -193,6 +224,7 @@ impl OscRelayApp {
                 // launches too, so they sit under the shared editor
                 // rather than in it (the editor is also the preset
                 // editor, where a global switch would mislead).
+                // One switch per line.
                 ui.horizontal(|ui| {
                     if ui
                         .checkbox(
@@ -204,6 +236,8 @@ impl OscRelayApp {
                     {
                         *config_dirty = true;
                     }
+                });
+                ui.horizontal(|ui| {
                     if ui
                         .checkbox(
                             &mut self.config.vrchat.osc_avoid_out_conflict,
@@ -216,7 +250,18 @@ impl OscRelayApp {
                     }
                 });
             });
+    }
 
+    /// The launch presets: the list, the rename row, and the
+    /// selected preset's editor. Drawn as a card of the side
+    /// column.
+    pub(super) fn show_launch_presets(
+        &mut self,
+        ui: &mut egui::Ui,
+        config_dirty: &mut bool,
+        profile_actions: &mut Vec<PendingProfileAction>,
+    ) {
+        let osc_check = self.osc_check_context();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong(i18n::t("preset.title"));
@@ -235,8 +280,8 @@ impl OscRelayApp {
         for idx in 0..self.config.vrchat_profiles.len() {
             let selected = self.selected_profile == Some(idx);
             let is_default = self.config.vrchat_profiles[idx].is_default;
-            ui.horizontal(|ui| {
-                if self.renaming_profile == Some(idx) {
+            if self.renaming_profile == Some(idx) {
+                ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.profile_rename_buffer)
                             .desired_width(160.0),
@@ -247,11 +292,16 @@ impl OscRelayApp {
                     if ui.button(i18n::t("common.cancel")).clicked() {
                         self.renaming_profile = None;
                     }
-                } else {
-                    let mut label = self.config.vrchat_profiles[idx].name.clone();
-                    if is_default {
-                        label.push_str(i18n::t("preset.default_suffix"));
-                    }
+                });
+            } else {
+                // The name on its own line, the action buttons
+                // on the two lines under it, instead of one row
+                // of six.
+                let mut label = self.config.vrchat_profiles[idx].name.clone();
+                if is_default {
+                    label.push_str(i18n::t("preset.default_suffix"));
+                }
+                ui.horizontal(|ui| {
                     if ui
                         .selectable_label(selected, label)
                         .on_hover_text(i18n::t("preset.select_hover"))
@@ -259,25 +309,31 @@ impl OscRelayApp {
                     {
                         profile_actions.push(PendingProfileAction::Select(idx));
                     }
+                });
+                ui.horizontal(|ui| {
                     if ui.button(i18n::t("preset.launch")).clicked() {
                         profile_actions.push(PendingProfileAction::Launch(idx));
                     }
-                    if !is_default {
-                        if ui.button(i18n::t("preset.set_default")).clicked() {
-                            profile_actions.push(PendingProfileAction::SetDefault(idx));
+                    if is_default {
+                        if ui.button(i18n::t("preset.clear_default")).clicked() {
+                            profile_actions.push(PendingProfileAction::ClearDefault(idx));
                         }
+                    } else if ui.button(i18n::t("preset.set_default")).clicked() {
+                        profile_actions.push(PendingProfileAction::SetDefault(idx));
                     }
                     if ui.button(i18n::t("preset.duplicate")).clicked() {
                         profile_actions.push(PendingProfileAction::Duplicate(idx));
                     }
+                });
+                ui.horizontal(|ui| {
                     if ui.button(i18n::t("preset.rename")).clicked() {
                         profile_actions.push(PendingProfileAction::RenameStart(idx));
                     }
                     if ui.button(i18n::t("preset.delete")).clicked() {
                         profile_actions.push(PendingProfileAction::Delete(idx));
                     }
-                }
-            });
+                });
+            }
             if selected {
                 ui.indent(("profile_body", idx), |ui| {
                     if let Some(editor) = &mut self.profile_editor {
@@ -322,7 +378,7 @@ pub(super) fn show_vrchat_args_editor(
     osc_check: &OscCheckContext,
 ) -> bool {
     let mut changed = false;
-    let invalid_color = egui::Color32::from_rgb(255, 110, 110);
+    let invalid_color = status_color(ui, Status::Error);
     let field_color = |valid: bool| -> Option<egui::Color32> {
         if valid {
             None
@@ -330,6 +386,10 @@ pub(super) fn show_vrchat_args_editor(
             Some(invalid_color)
         }
     };
+    // The controls are stacked in short lines — one setting
+    // or one label-and-field pair per line — instead of the
+    // wide horizontal runs the editor used to be built from,
+    // so it reads in full at card width.
     ui.horizontal(|ui| {
         if ui
             .checkbox(&mut editor.args.desktop_mode, i18n::t("args.desktop_mode"))
@@ -338,7 +398,9 @@ pub(super) fn show_vrchat_args_editor(
         {
             changed = true;
         }
-        ui.separator();
+    });
+
+    ui.horizontal(|ui| {
         ui.label(i18n::t("args.fps_cap"));
         let fps_color = field_color(opt_u32_text_valid(&editor.fps_text));
         let resp = ui.add(
@@ -376,7 +438,9 @@ pub(super) fn show_vrchat_args_editor(
         {
             changed = true;
         }
-        ui.add_enabled_ui(editor.args.osc_override, |ui| {
+    });
+    ui.add_enabled_ui(editor.args.osc_override, |ui| {
+        ui.horizontal(|ui| {
             ui.label(i18n::t("args.osc_recv_label"));
             let osc_in_color = field_color(port_text_valid(&editor.osc_in_text));
             let resp = ui.add(
@@ -394,6 +458,8 @@ pub(super) fn show_vrchat_args_editor(
                 // reformatting the listen port field does).
                 editor.osc_in_text = editor.args.osc_in_port.to_string();
             }
+        });
+        ui.horizontal(|ui| {
             ui.label(i18n::t("args.osc_send_label"));
             if ui
                 .add(egui::TextEdit::singleline(&mut editor.args.osc_out_ip).desired_width(104.0))
@@ -427,7 +493,9 @@ pub(super) fn show_vrchat_args_editor(
         ) {
             changed = true;
         }
-        ui.separator();
+    });
+
+    ui.horizontal(|ui| {
         ui.label(i18n::t("args.main_thread_priority"));
         if priority_combo(
             ui,
@@ -453,6 +521,9 @@ pub(super) fn show_vrchat_args_editor(
         {
             changed = true;
         }
+    });
+
+    ui.horizontal(|ui| {
         if ui
             .checkbox(
                 &mut editor.args.udon_debug_logging,
@@ -476,7 +547,9 @@ pub(super) fn show_vrchat_args_editor(
         if resp.changed() {
             changed = true;
         }
-        ui.separator();
+    });
+
+    ui.horizontal(|ui| {
         if ui
             .checkbox(&mut editor.args.watch_worlds, i18n::t("args.watch_worlds"))
             .on_hover_text(i18n::t("args.watch_worlds_hover"))
@@ -521,6 +594,9 @@ pub(super) fn show_vrchat_args_editor(
             editor.sync_numbers();
             changed = true;
         }
+    });
+
+    ui.horizontal(|ui| {
         ui.label(i18n::t("args.fullscreen_label"));
         if fullscreen_combo(
             ui,
@@ -531,11 +607,11 @@ pub(super) fn show_vrchat_args_editor(
         }
     });
 
+    ui.label(i18n::t("args.world_label"));
     ui.horizontal(|ui| {
-        ui.label(i18n::t("args.world_label"));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.args.world_link)
-                .desired_width(430.0)
+                .desired_width(ui.available_width().min(430.0))
                 .hint_text(i18n::t("args.world_hint")),
         );
         let resp = resp.on_hover_text(i18n::t("args.world_hover"));
@@ -544,11 +620,11 @@ pub(super) fn show_vrchat_args_editor(
         }
     });
 
+    ui.label(i18n::t("args.extra_label"));
     ui.horizontal(|ui| {
-        ui.label(i18n::t("args.extra_label"));
         let resp = ui.add(
             egui::TextEdit::singleline(&mut editor.args.extra_args)
-                .desired_width(430.0)
+                .desired_width(ui.available_width().min(430.0))
                 .hint_text(i18n::t("args.extra_hint")),
         );
         let resp = resp.on_hover_text(i18n::t("args.extra_hover"));
