@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -134,9 +134,44 @@ struct RunningRelay {
     handle: std::thread::JoinHandle<()>,
 }
 
+/// One queued host-name resolution for the resident resolver
+/// worker, carrying the target-list generation it was made for.
+struct ResolveRequest {
+    generation: u64,
+    targets: Vec<RelayTarget>,
+}
+
+/// The body of the resident `osc-target-resolver` worker. Waits for
+/// target lists, coalesces any that queued up while it was busy down
+/// to the newest one (a replaced list is not worth a DNS call each),
+/// resolves that list's host names, and hands the result back
+/// through the watch channel when its generation is still the
+/// current one — the same guard the per-update threads used. Exits
+/// when the controller drops the sender.
+fn run_resolver_worker(
+    rx: mpsc::Receiver<ResolveRequest>,
+    tx: watch::Sender<Vec<RelayTarget>>,
+    generation_counter: Arc<AtomicU64>,
+    logger: Logger,
+) {
+    while let Ok(mut request) = rx.recv() {
+        while let Ok(newer) = rx.try_recv() {
+            request = newer;
+        }
+        let errors = resolve_target_ips(&mut request.targets);
+        if generation_counter.load(Ordering::SeqCst) == request.generation {
+            for error in errors {
+                logger.push(error);
+            }
+            tx.send_replace(request.targets);
+        }
+    }
+}
+
 pub struct RelayController {
     targets_tx: watch::Sender<Vec<RelayTarget>>,
     targets_generation: Arc<AtomicU64>,
+    resolver_tx: Mutex<Option<mpsc::Sender<ResolveRequest>>>,
     stats: RelayStats,
     logger: Logger,
     repaint_ctx: Option<egui::Context>,
@@ -149,6 +184,7 @@ impl RelayController {
         Self {
             targets_tx,
             targets_generation: Arc::new(AtomicU64::new(0)),
+            resolver_tx: Mutex::new(None),
             stats: RelayStats::default(),
             logger,
             repaint_ctx,
@@ -185,32 +221,54 @@ impl RelayController {
         {
             return;
         }
-        // Host names are resolved on a short-lived thread, off both the
-        // UI thread and the packet path. The generation guard keeps a
-        // slow result from overwriting a newer target list, and its
+        // Host names are resolved by one resident worker, off both
+        // the UI thread and the packet path. The worker coalesces
+        // queued lists down to the newest, and the generation guard
+        // keeps a slow result from overwriting a newer target list;
         // error lines are logged only when the result is still the
         // current one, so typing a host name does not log an error
         // per keystroke for lists that were already replaced.
-        let tx = self.targets_tx.clone();
-        let generation_counter = Arc::clone(&self.targets_generation);
-        let logger = self.logger.clone();
-        let spawned = std::thread::Builder::new()
-            .name("osc-target-resolver".to_string())
-            .spawn(move || {
-                let mut resolved = targets;
-                let errors = resolve_target_ips(&mut resolved);
-                if generation_counter.load(Ordering::SeqCst) == generation {
-                    for error in errors {
-                        logger.push(error);
-                    }
-                    tx.send_replace(resolved);
-                }
-            });
-        if let Err(err) = spawned {
+        if let Err(err) = self.queue_resolution(generation, targets) {
             self.logger.push(i18n::tf(
                 "log.relay.resolver_spawn_failed",
                 &[("error", &err.to_string())],
             ));
+        }
+    }
+
+    /// Hands a target list to the resident resolver worker, starting
+    /// the worker on first use. The worker holds the only receiver,
+    /// so a send can only fail if it died; a dead worker is replaced
+    /// once before giving up.
+    fn queue_resolution(&self, generation: u64, targets: Vec<RelayTarget>) -> std::io::Result<()> {
+        let mut request = ResolveRequest {
+            generation,
+            targets,
+        };
+        let mut slot = self.resolver_tx.lock().unwrap();
+        let mut replaced = false;
+        loop {
+            if slot.is_none() {
+                let (tx, rx) = mpsc::channel::<ResolveRequest>();
+                let watch_tx = self.targets_tx.clone();
+                let generation_counter = Arc::clone(&self.targets_generation);
+                let logger = self.logger.clone();
+                std::thread::Builder::new()
+                    .name("osc-target-resolver".to_string())
+                    .spawn(move || run_resolver_worker(rx, watch_tx, generation_counter, logger))?;
+                *slot = Some(tx);
+            }
+            match slot.as_ref().unwrap().send(request) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(failed)) => {
+                    request = failed;
+                    *slot = None;
+                    if replaced {
+                        return Err(std::io::Error::other("resolver worker unavailable"));
+                    }
+                    replaced = true;
+                }
+            }
         }
     }
 
@@ -914,6 +972,37 @@ mod tests {
         assert_eq!(controller.targets_tx.borrow().clone(), targets);
         let receiver = controller.targets_tx.subscribe();
         assert_eq!(receiver.borrow().clone(), targets);
+    }
+
+    #[test]
+    fn rapid_target_updates_resolve_the_newest_list() {
+        let controller = RelayController::new(Logger::new(), None);
+        // A burst of edits, as when a host name is typed: each call
+        // queues a resolution, and the resident worker must end up
+        // applying the newest list, resolved.
+        for port in [9000, 9001, 9002] {
+            controller.update_targets(vec![RelayTarget::new(
+                "host".to_string(),
+                "localhost".to_string(),
+                port,
+                true,
+            )]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let current = controller.targets_tx.borrow();
+                if current.len() == 1 && current[0].port == 9002 && current[0].resolved_ip.is_some()
+                {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the newest target list was not resolved in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
