@@ -519,6 +519,19 @@ struct PicoLogTailer {
     last_scan_dir_modified: Option<SystemTime>,
 }
 
+/// The connection state a PICO log line sets when it carries one
+/// of the markers: a start_link line connects, a disconnect
+/// request line drops the connection. Other lines set nothing.
+fn pico_line_connection_state(line: &str) -> Option<bool> {
+    if line.contains("key: start_link,") {
+        Some(true)
+    } else if line.contains("type: DisconnectFromPeerDeviceRequest") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 impl PicoLogTailer {
     fn reset_file(&mut self) {
         self.current_file = None;
@@ -533,20 +546,27 @@ impl PicoLogTailer {
     }
 
     fn apply_line(&mut self, line: &str) {
-        if line.contains("key: start_link,") {
-            self.connected = true;
-        } else if line.contains("type: DisconnectFromPeerDeviceRequest") {
-            self.connected = false;
+        if let Some(state) = pico_line_connection_state(line) {
+            self.connected = state;
         }
     }
 
     fn ingest(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
-        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            self.apply_line(&line);
+        // Walk the buffered bytes once, applying each complete
+        // line, then drop the consumed prefix with a single drain:
+        // draining per line made ingest quadratic in the chunk
+        // size and allocated a Vec per line.
+        let mut consumed = 0;
+        while let Some(rel) = self.pending[consumed..].iter().position(|&b| b == b'\n') {
+            let end = consumed + rel + 1;
+            let line = String::from_utf8_lossy(&self.pending[consumed..end]);
+            if let Some(state) = pico_line_connection_state(&line) {
+                self.connected = state;
+            }
+            consumed = end;
         }
+        self.pending.drain(..consumed);
     }
 
     /// Seeds the connected state from the last chunk of a log file,
@@ -622,10 +642,9 @@ impl PicoLogTailer {
             self.offset = 0;
         }
 
-        let Ok(mut file) = File::open(&newest) else {
-            return self.connected;
-        };
-        let Ok(meta) = file.metadata() else {
+        // Stat before opening: most polls find the file unchanged
+        // and return here without paying for the open.
+        let Ok(meta) = fs::metadata(&newest) else {
             return self.connected;
         };
         let len = meta.len();
@@ -636,6 +655,9 @@ impl PicoLogTailer {
         if len == self.offset {
             return self.connected;
         }
+        let Ok(mut file) = File::open(&newest) else {
+            return self.connected;
+        };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return self.connected;
         }
@@ -830,5 +852,22 @@ mod tests {
         ));
         // No markers at all stays disconnected.
         assert!(!seed_state("just noise\n"));
+    }
+
+    #[test]
+    fn ingest_applies_complete_lines_and_keeps_the_partial_one() {
+        let mut tailer = PicoLogTailer::default();
+        // A marker split across two chunks applies only once the
+        // line completes; the partial line stays buffered.
+        tailer.ingest(b"noise\nkey: start_li");
+        assert!(!tailer.connected);
+        assert_eq!(tailer.pending, b"key: start_li");
+        tailer.ingest(b"nk, session\ntype: DisconnectFromPeerDeviceRequest\n");
+        assert!(!tailer.connected);
+        assert!(tailer.pending.is_empty());
+        // Several lines in one chunk apply in order.
+        tailer.ingest(b"key: start_link, again\nnoise\n");
+        assert!(tailer.connected);
+        assert!(tailer.pending.is_empty());
     }
 }
