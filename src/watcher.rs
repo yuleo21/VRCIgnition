@@ -118,6 +118,13 @@ impl HmdStatus {
 pub struct HmdWatcher {
     status: Arc<Mutex<Arc<HmdStatus>>>,
     first_poll_complete: Arc<AtomicBool>,
+    // The context repaint requests go to, behind a slot the app
+    // refills: the window is destroyed and recreated while the
+    // watcher keeps running (background mode), and each recreation
+    // brings a new context. The watch thread reads the slot on
+    // every status change, so a refill takes effect on the next
+    // change without restarting the thread.
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     stop_tx: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -129,6 +136,8 @@ impl HmdWatcher {
         let shared_status = Arc::clone(&status);
         let first_poll_complete = Arc::new(AtomicBool::new(false));
         let shared_first_poll_complete = Arc::clone(&first_poll_complete);
+        let repaint_ctx = Arc::new(Mutex::new(repaint_ctx));
+        let thread_repaint_ctx = Arc::clone(&repaint_ctx);
         let (stop_tx, stop_rx) = mpsc::channel();
 
         let handle = thread::Builder::new()
@@ -140,7 +149,7 @@ impl HmdWatcher {
                     shared_status,
                     shared_first_poll_complete,
                     logger,
-                    repaint_ctx,
+                    thread_repaint_ctx,
                 );
             })
             .ok();
@@ -148,8 +157,17 @@ impl HmdWatcher {
         Self {
             status,
             first_poll_complete,
+            repaint_ctx,
             stop_tx: Some(stop_tx),
             handle,
+        }
+    }
+
+    /// Points the watch thread's repaint requests at a new window
+    /// context (or none, while no window exists).
+    pub fn set_repaint_ctx(&self, ctx: Option<egui::Context>) {
+        if let Ok(mut guard) = self.repaint_ctx.lock() {
+            *guard = ctx;
         }
     }
 
@@ -192,7 +210,7 @@ fn watch_loop(
     shared_status: Arc<Mutex<Arc<HmdStatus>>>,
     first_poll_complete: Arc<AtomicBool>,
     logger: Logger,
-    repaint_ctx: Option<egui::Context>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
     let mut sys = System::new();
     let mut pico_tailer = PicoLogTailer::default();
@@ -271,7 +289,8 @@ fn watch_loop(
             }
             window_size_logged.retain(|pid| next.vrchat_pids.contains(pid));
 
-            if let Some(ref ctx) = repaint_ctx {
+            let current_ctx = repaint_ctx.lock().ok().and_then(|guard| guard.clone());
+            if let Some(ctx) = current_ctx {
                 ctx.request_repaint();
             }
             prev = next;

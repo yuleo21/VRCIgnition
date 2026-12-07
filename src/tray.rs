@@ -144,7 +144,7 @@ pub struct TrayIcon;
 #[cfg(not(windows))]
 impl TrayIcon {
     pub fn spawn(
-        _ctx: eframe::egui::Context,
+        _ctx: Option<eframe::egui::Context>,
         _channel: std::sync::Arc<TrayChannel>,
         _logger: crate::logger::Logger,
     ) -> Option<Self> {

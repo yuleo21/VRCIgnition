@@ -156,6 +156,22 @@ impl RelayController {
         }
     }
 
+    /// Rebinds the context repaint requests go to. The window is
+    /// destroyed and recreated while the relay keeps running
+    /// (background mode), and each recreation brings a new
+    /// context; a running fallback discovery is rebound with it.
+    /// The relay worker thread keeps the context it started with:
+    /// its requests only wake the packet counters, which the
+    /// ordinary frame schedule covers.
+    pub fn set_repaint_ctx(&mut self, ctx: Option<egui::Context>) {
+        self.repaint_ctx = ctx;
+        if let Some(running) = &self.running {
+            if let (Some(ctx), Some(discovery)) = (&self.repaint_ctx, &running.discovery) {
+                discovery.set_repaint_ctx(ctx.clone());
+            }
+        }
+    }
+
     pub fn stats(&self) -> &RelayStats {
         &self.stats
     }

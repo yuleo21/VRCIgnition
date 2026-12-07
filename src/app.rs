@@ -592,7 +592,7 @@ impl OscRelayApp {
 
         if app.config.minimize_to_tray {
             app.tray = TrayIcon::spawn(
-                cc.egui_ctx.clone(),
+                Some(cc.egui_ctx.clone()),
                 Arc::clone(&app.tray_channel),
                 app.logger.clone(),
             );

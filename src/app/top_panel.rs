@@ -352,7 +352,7 @@ impl OscRelayApp {
                     if self.config.minimize_to_tray {
                         if self.tray.is_none() {
                             self.tray = TrayIcon::spawn(
-                                ui.ctx().clone(),
+                                Some(ui.ctx().clone()),
                                 Arc::clone(&self.tray_channel),
                                 self.logger.clone(),
                             );

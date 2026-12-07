@@ -128,11 +128,11 @@ struct HandoffGuard {
 #[cfg(windows)]
 impl TrayIcon {
     pub fn spawn(
-        ctx: eframe::egui::Context,
+        ctx: Option<eframe::egui::Context>,
         channel: Arc<TrayChannel>,
         logger: crate::logger::Logger,
     ) -> Option<Self> {
-        Self::spawn_inner(Some(ctx), None, channel, logger)
+        Self::spawn_inner(ctx, None, channel, logger)
     }
 
     /// Starts the native icon without an eframe context. Show asks the
