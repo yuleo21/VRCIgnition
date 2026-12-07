@@ -71,11 +71,17 @@ pub fn move_destination_next_to(
         return false;
     };
     // Adopt the target's folder as displayed: a stored name that is
-    // not in the folder list counts as ungrouped.
+    // not in the folder list counts as ungrouped. The dragged
+    // entry's folder is compared as displayed too, so an entry with
+    // a stale stored name already sitting in place is a no-op
+    // instead of a folder rewrite to the same effective folder.
     let target_folder = effective_folder(folders, &destinations[target_idx].config)
         .unwrap_or_default()
         .to_string();
-    let already_there = destinations[from].config.folder == target_folder
+    let dragged_folder = effective_folder(folders, &destinations[from].config)
+        .unwrap_or_default()
+        .to_string();
+    let already_there = dragged_folder == target_folder
         && if before {
             from + 1 == target_idx
         } else {
@@ -419,6 +425,43 @@ mod tests {
             false
         ));
         assert_eq!(ids(&entries), vec![4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn move_next_to_with_a_stale_folder_name_already_in_place_is_noop() {
+        let folders = vec!["Known".to_string()];
+        let mut ghost = DestinationConfig::default();
+        ghost.folder = "Ghost".to_string();
+        let mut entries = vec![
+            DestinationEntry::from_config(1, ghost),
+            DestinationEntry::from_config(2, DestinationConfig::default()),
+        ];
+        // 1 displays as ungrouped (its stored name is not a folder)
+        // and already sits immediately before the ungrouped 2: the
+        // drop changes nothing, and the stored name stays as it is.
+        assert!(!move_destination_next_to(
+            &mut entries,
+            &folders,
+            1,
+            2,
+            true
+        ));
+        assert_eq!(entries[0].config.folder, "Ghost");
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+
+        // Out of place, the same drop still moves the entry and
+        // normalizes the stored name to the displayed folder.
+        assert!(move_destination_next_to(
+            &mut entries,
+            &folders,
+            1,
+            2,
+            false
+        ));
+        assert_eq!(entries[1].config.folder, "");
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![2, 1]);
     }
 
     #[test]
