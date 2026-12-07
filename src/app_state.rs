@@ -95,6 +95,25 @@ pub fn move_destination_next_to(
     true
 }
 
+/// Swaps two destinations by id, wherever they sit in the list. The
+/// up/down buttons act on the visible section's neighbors, which are
+/// not necessarily adjacent in the flat list when folders interleave.
+/// Returns false when either id is unknown or both name the same
+/// entry.
+pub fn swap_destinations(destinations: &mut [DestinationEntry], a: u64, b: u64) -> bool {
+    if a == b {
+        return false;
+    }
+    let Some(ia) = destinations.iter().position(|d| d.id == a) else {
+        return false;
+    };
+    let Some(ib) = destinations.iter().position(|d| d.id == b) else {
+        return false;
+    };
+    destinations.swap(ia, ib);
+    true
+}
+
 /// Swaps a destination with the neighbor `delta` positions away in the
 /// list. Returns false at the ends of the list or for an unknown id.
 pub fn move_destination(destinations: &mut [DestinationEntry], id: u64, delta: i32) -> bool {
@@ -445,6 +464,30 @@ mod tests {
 
         assert!(move_destination(&mut entries, 2, 1));
         assert_eq!(ids(&entries), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn swap_destinations_swaps_non_adjacent_entries() {
+        // The interleaved-folder case: the section neighbors of an
+        // entry are not its flat-list neighbors.
+        let mut entries: Vec<DestinationEntry> = (1..=3)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        assert!(swap_destinations(&mut entries, 1, 3));
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn swap_destinations_unknown_or_same_id_is_noop() {
+        let mut entries: Vec<DestinationEntry> = (1..=3)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        assert!(!swap_destinations(&mut entries, 1, 99));
+        assert!(!swap_destinations(&mut entries, 99, 1));
+        assert!(!swap_destinations(&mut entries, 2, 2));
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
     }
 
     #[test]

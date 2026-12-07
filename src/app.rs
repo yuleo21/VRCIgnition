@@ -18,9 +18,9 @@ use crate::fonts::setup_fonts;
 
 use crate::app_state::{
     display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
-    index_after_removal, missing_preset_app_ids, move_destination, move_destination_next_to,
+    index_after_removal, missing_preset_app_ids, move_destination_next_to,
     move_destination_to_folder, prune_profile_app_id, push_deleted, restore_deleted,
-    selected_entry_ids, start_on_launch_ids, toggle_profile_app_id,
+    selected_entry_ids, start_on_launch_ids, swap_destinations, toggle_profile_app_id,
 };
 use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
@@ -1274,17 +1274,19 @@ impl OscRelayApp {
         start_idx: &mut Option<usize>,
         stop_idx: &mut Option<usize>,
         remove_idx: &mut Option<usize>,
-        move_up_idx: &mut Option<usize>,
-        move_down_idx: &mut Option<usize>,
+        move_up_swap: &mut Option<(u64, u64)>,
+        move_down_swap: &mut Option<(u64, u64)>,
         test_idx: &mut Option<usize>,
         row_rects: &mut Vec<(u64, egui::Rect)>,
     ) {
-        for &idx in idxs {
+        for (pos, &idx) in idxs.iter().enumerate() {
             let entry_id = self.destinations[idx].id;
             let is_proc_running = self.launcher.is_running(entry_id);
-            // Reorder acts on the whole list, not the visible section.
-            let can_move_up = idx > 0;
-            let can_move_down = idx + 1 < self.destinations.len();
+            // Reorder acts within the visible section: with folders,
+            // a section's neighbors are not the flat list's neighbors,
+            // and swapping those changed nothing on screen.
+            let can_move_up = pos > 0;
+            let can_move_down = pos + 1 < idxs.len();
             let owner_hwnd = self.tray_channel.main_hwnd.load(Ordering::SeqCst);
             let entry = &mut self.destinations[idx];
             let actions = show_destination(
@@ -1318,10 +1320,10 @@ impl OscRelayApp {
                 *remove_idx = Some(idx);
             }
             if actions.move_up {
-                *move_up_idx = Some(idx);
+                *move_up_swap = Some((entry_id, self.destinations[idxs[pos - 1]].id));
             }
             if actions.move_down {
-                *move_down_idx = Some(idx);
+                *move_down_swap = Some((entry_id, self.destinations[idxs[pos + 1]].id));
             }
             if actions.test_packet {
                 *test_idx = Some(idx);
@@ -1828,8 +1830,8 @@ impl eframe::App for OscRelayApp {
         let mut remove_idx: Option<usize> = None;
         let mut start_idx: Option<usize> = None;
         let mut stop_idx: Option<usize> = None;
-        let mut move_up_idx: Option<usize> = None;
-        let mut move_down_idx: Option<usize> = None;
+        let mut move_up_swap: Option<(u64, u64)> = None;
+        let mut move_down_swap: Option<(u64, u64)> = None;
         let mut test_idx: Option<usize> = None;
         let mut undo_delete = false;
         let mut folder_actions: Vec<PendingFolderAction> = Vec::new();
@@ -2058,8 +2060,8 @@ impl eframe::App for OscRelayApp {
                                                 &mut start_idx,
                                                 &mut stop_idx,
                                                 &mut remove_idx,
-                                                &mut move_up_idx,
-                                                &mut move_down_idx,
+                                                &mut move_up_swap,
+                                                &mut move_down_swap,
                                                 &mut test_idx,
                                                 &mut row_rects,
                                             );
@@ -2081,8 +2083,8 @@ impl eframe::App for OscRelayApp {
                                             &mut start_idx,
                                             &mut stop_idx,
                                             &mut remove_idx,
-                                            &mut move_up_idx,
-                                            &mut move_down_idx,
+                                            &mut move_up_swap,
+                                            &mut move_down_swap,
                                             &mut test_idx,
                                             &mut row_rects,
                                         );
@@ -2099,8 +2101,8 @@ impl eframe::App for OscRelayApp {
                                                         &mut start_idx,
                                                         &mut stop_idx,
                                                         &mut remove_idx,
-                                                        &mut move_up_idx,
-                                                        &mut move_down_idx,
+                                                        &mut move_up_swap,
+                                                        &mut move_down_swap,
                                                         &mut test_idx,
                                                         &mut row_rects,
                                                     );
@@ -2361,16 +2363,16 @@ impl eframe::App for OscRelayApp {
             }
         }
 
-        // The index comes from this frame's render; a delete handled
-        // above may have shrunk the list since, so look the entry up
-        // instead of indexing directly.
-        if let Some(id) = move_up_idx.and_then(|idx| self.destinations.get(idx).map(|e| e.id)) {
-            if move_destination(&mut self.destinations, id, -1) {
+        // The swap pairs come from this frame's render; a delete
+        // handled above may have removed an entry since, and the
+        // swap then simply does not happen.
+        if let Some((a, b)) = move_up_swap {
+            if swap_destinations(&mut self.destinations, a, b) {
                 config_dirty = true;
             }
         }
-        if let Some(id) = move_down_idx.and_then(|idx| self.destinations.get(idx).map(|e| e.id)) {
-            if move_destination(&mut self.destinations, id, 1) {
+        if let Some((a, b)) = move_down_swap {
+            if swap_destinations(&mut self.destinations, a, b) {
                 config_dirty = true;
             }
         }
