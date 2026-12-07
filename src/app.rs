@@ -1959,28 +1959,31 @@ impl eframe::App for OscRelayApp {
                         if self.config.folders.is_empty() {
                             sections.push((None, (0..self.destinations.len()).collect()));
                         } else {
-                            for folder in &self.config.folders {
-                                let idxs: Vec<usize> = self
-                                    .destinations
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, d)| {
-                                        effective_folder(&self.config.folders, &d.config)
-                                            == Some(folder.as_str())
-                                    })
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                sections.push((Some(folder.clone()), idxs));
-                            }
-                            let ungrouped: Vec<usize> = self
-                                .destinations
+                            // One pass over the destinations: a
+                            // name-to-section lookup built once
+                            // replaces a full rescan per folder (and
+                            // one more for the ungrouped rest).
+                            let section_of: std::collections::HashMap<&str, usize> = self
+                                .config
+                                .folders
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, d)| {
-                                    effective_folder(&self.config.folders, &d.config).is_none()
-                                })
-                                .map(|(i, _)| i)
+                                .map(|(i, f)| (f.as_str(), i))
                                 .collect();
+                            let mut grouped: Vec<Vec<usize>> =
+                                self.config.folders.iter().map(|_| Vec::new()).collect();
+                            let mut ungrouped: Vec<usize> = Vec::new();
+                            for (i, d) in self.destinations.iter().enumerate() {
+                                match effective_folder(&self.config.folders, &d.config)
+                                    .and_then(|name| section_of.get(name))
+                                {
+                                    Some(&section) => grouped[section].push(i),
+                                    None => ungrouped.push(i),
+                                }
+                            }
+                            for (folder, idxs) in self.config.folders.iter().zip(grouped) {
+                                sections.push((Some(folder.clone()), idxs));
+                            }
                             if !ungrouped.is_empty() {
                                 sections.push((None, ungrouped));
                             }
