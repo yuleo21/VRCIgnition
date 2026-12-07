@@ -17,10 +17,53 @@ struct FontCandidate {
 
 /// An adopted font: the whole file, memory-mapped read-only for the
 /// process lifetime, and the face to use within it.
+#[derive(Clone, Copy)]
 struct FontSource {
     bytes: &'static [u8],
     index: u32,
     path: &'static str,
+}
+
+/// The fonts adopted for this process: the system font and the separate
+/// monospace face when one was adopted. Resolved at most once, because
+/// adopting a font leaks its mapping for the process lifetime (see
+/// map_font_file): resolving again on every window recreation would
+/// accumulate one mapping per font per recreation.
+struct AdoptedFonts {
+    system: FontSource,
+    monospace: Option<FontSource>,
+}
+
+static ADOPTED_FONTS: std::sync::OnceLock<Option<AdoptedFonts>> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static FONT_RESOLUTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn adopted_fonts(logger: Option<&Logger>) -> Option<&'static AdoptedFonts> {
+    ADOPTED_FONTS
+        .get_or_init(|| {
+            #[cfg(test)]
+            FONT_RESOLUTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            resolve_adopted_fonts(logger)
+        })
+        .as_ref()
+}
+
+fn resolve_adopted_fonts(logger: Option<&Logger>) -> Option<AdoptedFonts> {
+    let system = system_font_source_logged(logger)?;
+    if let Some(logger) = logger {
+        let index = system.index.to_string();
+        let size = system.bytes.len().to_string();
+        logger.push(i18n::tf(
+            "log.font.loaded",
+            &[("path", system.path), ("index", &index), ("size", &size)],
+        ));
+    }
+    // A monospace candidate that is the system font itself needs no
+    // second registration under another name.
+    let monospace = monospace_font_source_logged(logger)
+        .filter(|mono| mono.path != system.path || mono.index != system.index);
+    Some(AdoptedFonts { system, monospace })
 }
 
 const JP_FONT_CANDIDATES: &[FontCandidate] = &[
@@ -203,20 +246,11 @@ fn map_font_file(file: &std::fs::File, index: u32) -> Option<&'static [u8]> {
 }
 
 fn system_font_definitions(logger: Option<&Logger>) -> Option<egui::FontDefinitions> {
-    let source = system_font_source_logged(logger)?;
-    if let Some(logger) = logger {
-        let index = source.index.to_string();
-        let size = source.bytes.len().to_string();
-        logger.push(i18n::tf(
-            "log.font.loaded",
-            &[("path", source.path), ("index", &index), ("size", &size)],
-        ));
-    }
-    // A monospace candidate that is the system font itself needs no
-    // second registration under another name.
-    let monospace_source = monospace_font_source_logged(logger)
-        .filter(|mono| mono.path != source.path || mono.index != source.index);
-    Some(font_definitions_from_sources(source, monospace_source))
+    let adopted = adopted_fonts(logger)?;
+    Some(font_definitions_from_sources(
+        adopted.system,
+        adopted.monospace,
+    ))
 }
 
 #[cfg(test)]
@@ -414,6 +448,25 @@ mod tests {
         assert!(
             source.bytes == on_disk.as_slice(),
             "the registered bytes must be the unmodified font file"
+        );
+    }
+
+    #[test]
+    fn repeated_font_setup_resolves_and_maps_only_once() {
+        // Window recreation calls setup_fonts every time; the adopted
+        // fonts must come from the one process-wide resolution, so the
+        // mapping behind them is created at most once.
+        let first = adopted_fonts(None).map(|adopted| adopted.system.bytes.as_ptr());
+        let resolutions = FONT_RESOLUTIONS.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(resolutions <= 1, "fonts resolved {resolutions} times");
+        for _ in 0..3 {
+            let again = adopted_fonts(None).map(|adopted| adopted.system.bytes.as_ptr());
+            assert_eq!(again, first, "later setups must reuse the same mapping");
+        }
+        assert_eq!(
+            FONT_RESOLUTIONS.load(std::sync::atomic::Ordering::SeqCst),
+            resolutions,
+            "later setups must not resolve the fonts again"
         );
     }
 
