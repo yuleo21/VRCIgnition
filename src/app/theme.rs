@@ -55,6 +55,40 @@ pub(super) fn status_label(ui: &mut egui::Ui, status: Status, text: impl Into<eg
     ui.colored_label(color, text);
 }
 
+/// The text color of a field whose current text is invalid: the
+/// red the launch-options editor used, darkened in light mode
+/// like the status colors. None while the field is valid, which
+/// keeps the theme's normal text color.
+pub(super) fn invalid_field_color(dark_mode: bool, valid: bool) -> Option<egui::Color32> {
+    if valid {
+        None
+    } else if dark_mode {
+        Some(egui::Color32::from_rgb(255, 110, 110))
+    } else {
+        Some(egui::Color32::from_rgb(190, 30, 30))
+    }
+}
+
+/// A card of the two-column prototype layout: a group frame
+/// with a strong heading, filled to the column's width. A
+/// `None` title means the contents open with their own
+/// heading row, which serves as the card's heading.
+pub(super) fn card(
+    ui: &mut egui::Ui,
+    title: Option<&str>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if let Some(title) = title {
+            ui.strong(title);
+            ui.separator();
+        }
+        add_contents(ui);
+    });
+    ui.add_space(8.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +114,20 @@ mod tests {
         assert_eq!(Status::Stopped.color(true), egui::Color32::GRAY);
         assert_eq!(Status::NotRunning.color(true), egui::Color32::GRAY);
         assert_eq!(Status::NotConnected.color(true), egui::Color32::GRAY);
+    }
+
+    #[test]
+    fn invalid_field_dark_value_matches_the_previous_literal() {
+        assert_eq!(
+            invalid_field_color(true, false),
+            Some(egui::Color32::from_rgb(255, 110, 110))
+        );
+        assert_eq!(invalid_field_color(true, true), None);
+        assert_eq!(invalid_field_color(false, true), None);
+        assert_ne!(
+            invalid_field_color(false, false),
+            invalid_field_color(true, false)
+        );
     }
 
     #[test]

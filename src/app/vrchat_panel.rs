@@ -322,14 +322,10 @@ pub(super) fn show_vrchat_args_editor(
     osc_check: &OscCheckContext,
 ) -> bool {
     let mut changed = false;
-    let invalid_color = egui::Color32::from_rgb(255, 110, 110);
-    let field_color = |valid: bool| -> Option<egui::Color32> {
-        if valid {
-            None
-        } else {
-            Some(invalid_color)
-        }
-    };
+    let dark_mode = ui.visuals().dark_mode;
+    let invalid_color = invalid_field_color(dark_mode, false).unwrap();
+    let field_color =
+        |valid: bool| -> Option<egui::Color32> { invalid_field_color(dark_mode, valid) };
     ui.horizontal(|ui| {
         if ui
             .checkbox(&mut editor.args.desktop_mode, i18n::t("args.desktop_mode"))
