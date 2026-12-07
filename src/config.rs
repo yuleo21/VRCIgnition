@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -540,33 +541,58 @@ impl AppConfig {
     /// assigned.
     pub fn assign_missing_ids(&mut self) -> usize {
         let mut assigned = 0;
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        // Every id the list holds, plus each fresh id as it is
+        // assigned: fresh_destination_id's answer is the smallest
+        // "app-N" outside this set, and assigned ids only ever join
+        // the set, so one forward scan with a rising counter gives
+        // exactly its answers without rescanning the list per id.
+        let mut used: HashSet<String> = self.destinations.iter().map(|d| d.id.clone()).collect();
+        let mut next_free = 1_u32;
         for idx in 0..self.destinations.len() {
             let id = self.destinations[idx].id.trim().to_string();
             if !id.is_empty() && !seen.contains(&id) {
-                seen.push(id);
+                seen.insert(id);
             } else {
-                let fresh = fresh_destination_id(&self.destinations);
-                self.destinations[idx].id = fresh.clone();
-                seen.push(fresh);
+                let fresh = loop {
+                    let candidate = format!("app-{next_free}");
+                    next_free += 1;
+                    if !used.contains(&candidate) {
+                        break candidate;
+                    }
+                };
+                used.insert(fresh.clone());
+                self.destinations[idx].id = fresh;
                 assigned += 1;
             }
             // Condition rules carry ids of their own, unique within
             // their app, under the same rules (an id counts as
             // missing from its second occurrence on).
-            let mut seen_rules: Vec<String> = Vec::new();
+            let mut seen_rules: HashSet<String> = HashSet::new();
+            let mut used_rules: HashSet<String> = self.destinations[idx]
+                .conditions
+                .iter()
+                .map(|r| r.id.clone())
+                .collect();
+            let mut next_rule_free = 1_u32;
             for rule_idx in 0..self.destinations[idx].conditions.len() {
                 let rule_id = self.destinations[idx].conditions[rule_idx]
                     .id
                     .trim()
                     .to_string();
                 if !rule_id.is_empty() && !seen_rules.contains(&rule_id) {
-                    seen_rules.push(rule_id);
+                    seen_rules.insert(rule_id);
                     continue;
                 }
-                let fresh = fresh_rule_id(&self.destinations[idx].conditions);
-                self.destinations[idx].conditions[rule_idx].id = fresh.clone();
-                seen_rules.push(fresh);
+                let fresh = loop {
+                    let candidate = format!("rule-{next_rule_free}");
+                    next_rule_free += 1;
+                    if !used_rules.contains(&candidate) {
+                        break candidate;
+                    }
+                };
+                used_rules.insert(fresh.clone());
+                self.destinations[idx].conditions[rule_idx].id = fresh;
                 assigned += 1;
             }
         }

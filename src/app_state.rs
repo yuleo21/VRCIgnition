@@ -243,9 +243,11 @@ pub fn toggle_profile_app_id(app_ids: &mut Vec<String>, dest_id: &str, selected:
 /// the next save, or in a hand-edited config; a preset launch logs
 /// these instead of dropping them silently.
 pub fn missing_preset_app_ids(app_ids: &[String], existing_ids: &[String]) -> Vec<String> {
+    let existing: std::collections::HashSet<&str> =
+        existing_ids.iter().map(String::as_str).collect();
     app_ids
         .iter()
-        .filter(|id| !existing_ids.contains(id))
+        .filter(|id| !existing.contains(id.as_str()))
         .cloned()
         .collect()
 }
