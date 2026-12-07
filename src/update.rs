@@ -346,8 +346,9 @@ fn split_url(url: &str) -> Result<(String, u16, String), String> {
 #[cfg(windows)]
 fn http_open(url: &str) -> Result<HttpRequest, String> {
     use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReceiveResponse,
-        WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
     };
 
     fn last_error(step: &str) -> String {
@@ -371,6 +372,16 @@ fn http_open(url: &str) -> Result<HttpRequest, String> {
     };
     if session.is_null() {
         return Err(last_error("WinHttpOpen"));
+    }
+    // Explicit finite timeouts on every stage (milliseconds:
+    // resolve, connect, send, receive): WinHTTP waits indefinitely
+    // on some stages by default, so a half-open connection could
+    // otherwise hold the update worker forever. The receive value
+    // bounds one read, not the whole transfer, so a slow but
+    // progressing download is not cut off.
+    if unsafe { WinHttpSetTimeouts(session, 10_000, 10_000, 30_000, 30_000) } == 0 {
+        unsafe { WinHttpCloseHandle(session) };
+        return Err(last_error("WinHttpSetTimeouts"));
     }
     // The request struct owns the handles from here on (its Drop
     // skips null handles), so a failed step just returns and lets
