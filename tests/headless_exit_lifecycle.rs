@@ -1,54 +1,47 @@
-use vrc_ignition::exit_lifecycle::{self, decide_headless_flow, HeadlessFlow};
+//! The exit-lifecycle decisions, exercised through the library's
+//! public API. The file keeps its name from the two-process
+//! headless era; the structure it pins now is the same-process
+//! background mode: one process, whose window is destroyed and
+//! recreated around a windowless phase, so a Setup exit request
+//! and a window (Show) request are judged by the same pure
+//! decisions the runtime loop uses.
+
+use vrc_ignition::exit_lifecycle::{
+    decide_background_flow, should_exit_before_startup, BackgroundFlow,
+};
 
 #[test]
 fn setup_exit_prevents_startup_work() {
-    assert_eq!(
-        decide_headless_flow(true, false),
-        HeadlessFlow::Stop,
-        "a latched Setup request must stop Headless before startup apps launch"
-    );
-}
-
-#[test]
-fn setup_exit_wins_over_a_simultaneous_gui_request() {
-    assert_eq!(
-        decide_headless_flow(true, true),
-        HeadlessFlow::Stop,
-        "an auto-reset-style GUI request must not hide a Setup exit request"
-    );
-}
-
-#[test]
-fn gui_request_hands_off_when_no_exit_is_pending() {
-    assert_eq!(
-        decide_headless_flow(false, true),
-        HeadlessFlow::HandoffToGui
-    );
-}
-
-#[test]
-fn runtime_continues_when_neither_request_is_pending() {
-    assert_eq!(decide_headless_flow(false, false), HeadlessFlow::Continue);
-}
-
-#[test]
-fn setup_exit_during_gui_handoff_uses_headless_cleanup() {
     assert!(
-        exit_lifecycle::should_cleanup_gui_handoff_headlessly(true, true),
-        "the handoff child must adopt and stop handed-off apps without starting the GUI"
+        should_exit_before_startup(true),
+        "a latched Setup request must stop the launch before a window or services are created"
+    );
+    assert!(!should_exit_before_startup(false));
+}
+
+#[test]
+fn setup_exit_wins_over_a_simultaneous_show_request() {
+    assert_eq!(
+        decide_background_flow(true, true),
+        BackgroundFlow::Exit,
+        "a show request must not hide a Setup exit request"
     );
 }
 
 #[test]
-fn normal_gui_handoff_still_starts_the_gui() {
-    assert!(!exit_lifecycle::should_cleanup_gui_handoff_headlessly(
-        true, false
-    ));
+fn setup_exit_ends_the_background_phase() {
+    assert_eq!(decide_background_flow(true, false), BackgroundFlow::Exit);
 }
 
 #[test]
-fn an_exit_request_without_handoff_does_not_take_the_cleanup_route() {
-    assert!(!exit_lifecycle::should_cleanup_gui_handoff_headlessly(
-        false, true
-    ));
+fn show_request_recreates_the_window_when_no_exit_is_pending() {
+    assert_eq!(
+        decide_background_flow(false, true),
+        BackgroundFlow::ShowWindow
+    );
+}
+
+#[test]
+fn background_continues_when_neither_request_is_pending() {
+    assert_eq!(decide_background_flow(false, false), BackgroundFlow::Stay);
 }

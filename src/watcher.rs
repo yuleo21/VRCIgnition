@@ -3,11 +3,10 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 use sysinfo::{ProcessRefreshKind, System};
@@ -117,7 +116,6 @@ impl HmdStatus {
 
 pub struct HmdWatcher {
     status: Arc<Mutex<Arc<HmdStatus>>>,
-    first_poll_complete: Arc<AtomicBool>,
     // The context repaint requests go to, behind a slot the app
     // refills: the window is destroyed and recreated while the
     // watcher keeps running (background mode), and each recreation
@@ -134,8 +132,6 @@ impl HmdWatcher {
         let interval = Duration::from_millis(interval_ms.max(100));
         let status = Arc::new(Mutex::new(Arc::new(HmdStatus::default())));
         let shared_status = Arc::clone(&status);
-        let first_poll_complete = Arc::new(AtomicBool::new(false));
-        let shared_first_poll_complete = Arc::clone(&first_poll_complete);
         let repaint_ctx = Arc::new(Mutex::new(repaint_ctx));
         let thread_repaint_ctx = Arc::clone(&repaint_ctx);
         let (stop_tx, stop_rx) = mpsc::channel();
@@ -143,20 +139,12 @@ impl HmdWatcher {
         let handle = thread::Builder::new()
             .name("hmd-watcher".to_string())
             .spawn(move || {
-                watch_loop(
-                    interval,
-                    stop_rx,
-                    shared_status,
-                    shared_first_poll_complete,
-                    logger,
-                    thread_repaint_ctx,
-                );
+                watch_loop(interval, stop_rx, shared_status, logger, thread_repaint_ctx);
             })
             .ok();
 
         Self {
             status,
-            first_poll_complete,
             repaint_ctx,
             stop_tx: Some(stop_tx),
             handle,
@@ -177,20 +165,6 @@ impl HmdWatcher {
             .map(|guard| Arc::clone(&guard))
             .unwrap_or_else(|_| Arc::new(HmdStatus::default()))
     }
-
-    /// Waits briefly for the first OS process/device poll. Runtime
-    /// handoffs use this to seed their previous source state, preventing
-    /// an already-active source from being mistaken for a new event.
-    pub fn wait_for_initial_poll(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while !self.first_poll_complete.load(Ordering::Acquire) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        true
-    }
 }
 
 impl Drop for HmdWatcher {
@@ -208,7 +182,6 @@ fn watch_loop(
     interval: Duration,
     stop_rx: mpsc::Receiver<()>,
     shared_status: Arc<Mutex<Arc<HmdStatus>>>,
-    first_poll_complete: Arc<AtomicBool>,
     logger: Logger,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
@@ -295,8 +268,6 @@ fn watch_loop(
             }
             prev = next;
         }
-
-        first_poll_complete.store(true, Ordering::Release);
 
         if wait_for_stop(&stop_rx, interval) {
             break;
@@ -849,5 +820,28 @@ mod tests {
         ));
         // No markers at all stays disconnected.
         assert!(!seed_state("just noise\n"));
+    }
+    #[test]
+    fn source_states_map_all_watcher_flags() {
+        assert_eq!(
+            HmdStatus {
+                hmd_connected: true,
+                steamvr_running: false,
+                vrchat_running: true,
+                vrchat_pid: Some(42),
+                vrchat_pids: vec![42],
+                bootstrapper_running: false,
+                vrchat_newest_pid: Some(42),
+                vrchat_main_window_size: None,
+                vrchat_main_window_ready: false,
+                method: None,
+            }
+            .source_states(),
+            crate::triggers::SourceStates {
+                hmd: true,
+                steamvr: false,
+                vrchat: true,
+            }
+        );
     }
 }

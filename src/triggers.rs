@@ -154,7 +154,8 @@ impl TriggerScheduler {
     }
 
     /// Whether a delayed event or condition action is still waiting.
-    /// A process handoff must not discard these in-memory deadlines.
+    /// The deadlines live in the app state, so closing the window
+    /// into a background phase does not discard them.
     pub fn has_pending_actions(&self) -> bool {
         !self.pending.is_empty() || !self.rule_pending.is_empty()
     }

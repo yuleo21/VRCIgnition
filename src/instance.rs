@@ -19,16 +19,17 @@ static EXIT_EVENT_HANDLE: OnceLock<usize> = OnceLock::new();
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const EXIT_EVENT_NAME: &str = "Local\\VRCIgnitionExitRequest";
 
-/// A second launch while headless requests a return to the GUI. The
-/// headless process creates this auto-reset event; a duplicate GUI
-/// launch signals it and exits, and the service hands runtime state
-/// back to a GUI process after releasing the single-instance lock.
+/// A second launch while the app is in its background phase asks
+/// for the window. The background loop creates this auto-reset
+/// event; a duplicate launch signals it and exits, and the
+/// background loop recreates the window in the same process.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const OPEN_GUI_EVENT_NAME: &str = "Local\\VRCIgnitionOpenGuiRequest";
 
 /// Opens the process-wide Setup exit event early and keeps its handle
-/// alive. Manual reset keeps a request latched until every handoff child
-/// has opened the same event, even if the current watcher already woke.
+/// alive. Manual reset keeps a request latched until the running
+/// process has observed it, even if the request arrived before the
+/// current watcher started waiting.
 #[cfg(windows)]
 fn ensure_exit_request_event() -> Option<usize> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -105,8 +106,8 @@ pub fn check_single_instance() -> bool {
     true
 }
 
-/// Shows a small native notice when a duplicate GUI launch cannot be
-/// routed to an existing headless instance.
+/// Shows a small native notice when a duplicate launch cannot be
+/// routed to the running process's background phase.
 pub fn notify_already_running() {
     #[cfg(windows)]
     {
@@ -132,78 +133,7 @@ pub fn notify_already_running() {
     }
 }
 
-/// Waits for the previous process in a GUI/headless handoff to exit.
-/// The handoff child does not take the single-instance mutex until
-/// this returns, preventing both processes from reading/writing the
-/// shared config or owning the relay at once.
-#[cfg(windows)]
-pub fn wait_for_process_exit(pid: u32) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, HANDLE,
-    };
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-
-    let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-    if process.is_null() {
-        let error = unsafe { GetLastError() };
-        if error == ERROR_INVALID_PARAMETER {
-            // OpenProcess reports an invalid PID when the parent already
-            // exited before this child reached its first instruction.
-            return Ok(());
-        }
-        return Err(std::io::Error::from_raw_os_error(error as i32).to_string());
-    }
-    let waited = unsafe { WaitForSingleObject(process, u32::MAX) };
-    unsafe { CloseHandle(process as HANDLE) };
-    if waited == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().to_string())
-    }
-}
-
-#[cfg(not(windows))]
-pub fn wait_for_process_exit(_pid: u32) -> Result<(), String> {
-    Err("process handoff is only supported on Windows".to_string())
-}
-
-/// Starts the other runtime mode, configured to wait for this process
-/// to exit and then take over its single-instance lock. This function
-/// is called only for graceful GUI/headless transitions, never for a
-/// normal app start.
-pub fn spawn_after_current_exit(
-    start_headless: bool,
-    handoff: &crate::handoff::RuntimeHandoff,
-) -> Result<(), String> {
-    use std::process::{Command, Stdio};
-
-    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    let mut command = Command::new(exe);
-    if start_headless {
-        command.arg("--headless");
-    }
-    command
-        .arg("--wait-for-parent")
-        .arg(std::process::id().to_string())
-        .arg("--handoff-state")
-        .arg(handoff.encode())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    return Err("process handoff is only supported on Windows".to_string());
-    #[cfg(windows)]
-    command.spawn().map(|_| ()).map_err(|err| err.to_string())
-}
-
-/// A handle to the headless process's open-GUI request event.
+/// A handle to the background phase's open-GUI request event.
 pub struct OpenGuiRequestEvent {
     #[cfg(windows)]
     handle: usize,
@@ -232,8 +162,8 @@ impl Drop for OpenGuiRequestEvent {
     }
 }
 
-/// Creates the auto-reset event polled by headless mode. Non-Windows
-/// platforms have no Windows launch/reopen integration.
+/// Creates the auto-reset event polled by the background loop.
+/// Non-Windows platforms have no Windows launch/reopen integration.
 pub fn create_open_gui_request_event() -> Option<OpenGuiRequestEvent> {
     #[cfg(windows)]
     {
@@ -250,8 +180,9 @@ pub fn create_open_gui_request_event() -> Option<OpenGuiRequestEvent> {
     }
 }
 
-/// Signals an already-running headless process to switch back to the
-/// GUI. Returns false when no headless event is registered.
+/// Signals a process in its background phase to recreate its
+/// window. Returns false when no background phase has the event
+/// registered.
 pub fn request_open_gui() -> bool {
     #[cfg(windows)]
     {
@@ -273,12 +204,12 @@ pub fn request_open_gui() -> bool {
 }
 
 /// Creates the exit-request event and starts the thread that
-/// waits on it. Called once from the app's constructor, in every
-/// configuration — tray or no tray — because Setup can ask any
-/// running install to exit. When the event cannot be created the
-/// watcher simply does not run: Setup then falls back to its
-/// close-signal flow, exactly as it does for an older app without
-/// the event.
+/// waits on it. Called once, at the app's first window attach,
+/// in every configuration — tray or no tray — because Setup can
+/// ask any running install to exit. When the event cannot be
+/// created the watcher simply does not run: Setup then falls
+/// back to its close-signal flow, exactly as it does for an
+/// older app without the event.
 #[cfg(windows)]
 pub fn spawn_exit_request_watcher(
     channel: std::sync::Arc<crate::tray::TrayChannel>,
@@ -312,35 +243,6 @@ fn exit_request_loop(
         // only needs to dispatch the app's normal exit sequence once.
         return;
     }
-}
-
-/// Creates the same named event for a headless runtime. Unlike the GUI
-/// handler, a headless process has no eframe window to wake: Setup's
-/// request sets its service stop flag so normal shutdown can stop
-/// launched apps, the tray, the relay, and the process watcher.
-#[cfg(windows)]
-pub fn spawn_headless_exit_request_watcher(
-    stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> bool {
-    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-
-    let Some(handle) = ensure_exit_request_event() else {
-        return false;
-    };
-    std::thread::spawn(move || {
-        if unsafe { WaitForSingleObject(handle as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
-            stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-    true
-}
-
-#[cfg(not(windows))]
-pub fn spawn_headless_exit_request_watcher(
-    _stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> bool {
-    true
 }
 
 #[cfg(not(windows))]

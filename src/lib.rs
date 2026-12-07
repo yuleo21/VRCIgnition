@@ -4,8 +4,6 @@ pub mod automation;
 pub mod config;
 pub mod exit_lifecycle;
 pub mod fonts;
-pub mod handoff;
-pub mod headless;
 pub mod i18n;
 pub mod icon;
 pub mod instance;

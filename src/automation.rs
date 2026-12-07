@@ -1,4 +1,4 @@
-//! Automation execution shared by the GUI and the headless
+//! Automation execution shared by the GUI and the background loop
 //! runtime: applying one trigger action, running a source
 //! transition through the scheduler, and evaluating condition
 //! rules. The two runtimes differ only in how an entry id maps

@@ -75,10 +75,10 @@ struct TrayShared {
     // is set). It is the app's real context, but a repaint request
     // alone cannot make a hidden window run a frame, so the Win32
     // wake in wake_main_window is the one the delivery relies on.
-    // Headless mode has no GUI context; it uses the tray solely to
-    // request the existing process handoff and stop the service.
+    // A tray spawned for a background phase has no context at all;
+    // its Show/Exit only set the channel flags the background loop
+    // polls.
     ctx: Option<eframe::egui::Context>,
-    headless_stop_requested: Option<Arc<std::sync::atomic::AtomicBool>>,
     channel: Arc<TrayChannel>,
     // Tray failures (a failed registration, a failed hook
     // install) are pushed here.
@@ -132,27 +132,11 @@ impl TrayIcon {
         channel: Arc<TrayChannel>,
         logger: crate::logger::Logger,
     ) -> Option<Self> {
-        Self::spawn_inner(ctx, None, channel, logger)
-    }
-
-    /// Starts the native icon without an eframe context. Show asks the
-    /// Headless service to hand runtime state to a GUI process; Exit
-    /// stops the service through its normal exit path.
-    pub fn spawn_headless(
-        stop_requested: Arc<std::sync::atomic::AtomicBool>,
-        logger: crate::logger::Logger,
-    ) -> Option<Self> {
-        Self::spawn_inner(
-            None,
-            Some(stop_requested),
-            Arc::new(TrayChannel::new()),
-            logger,
-        )
+        Self::spawn_inner(ctx, channel, logger)
     }
 
     fn spawn_inner(
         ctx: Option<eframe::egui::Context>,
-        headless_stop_requested: Option<Arc<std::sync::atomic::AtomicBool>>,
         channel: Arc<TrayChannel>,
         logger: crate::logger::Logger,
     ) -> Option<Self> {
@@ -168,7 +152,6 @@ impl TrayIcon {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let shared = Box::new(TrayShared {
             ctx,
-            headless_stop_requested,
             channel,
             logger,
             guard: std::sync::Mutex::new(GuardShared::default()),
@@ -937,15 +920,9 @@ fn cursor_position() -> (i32, i32) {
 /// the wake that makes a frame run for that poll.
 #[cfg(windows)]
 fn request_show(shared: &TrayShared) {
-    if shared.headless_stop_requested.is_some() {
-        if !crate::instance::request_open_gui() {
-            shared.logger.push(crate::i18n::tf(
-                "log.headless.gui_handoff_failed",
-                &[("error", "request event unavailable")],
-            ));
-        }
-        return;
-    }
+    // With no window (a background phase) activate_main_window
+    // reports NoWindow and the flag below stays set: the
+    // background loop polls it and recreates the window.
     let outcome = activate_main_window(shared);
     shared.channel.show_activation.store(
         activation_code(outcome),
@@ -968,10 +945,6 @@ fn request_show(shared: &TrayShared) {
 /// no-flash wake (see exit_from_hidden).
 #[cfg(windows)]
 fn request_exit(shared: &TrayShared) {
-    if let Some(stop_requested) = &shared.headless_stop_requested {
-        stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        return;
-    }
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
@@ -1009,7 +982,6 @@ pub(crate) fn request_exit_installer(
 ) {
     let shared = TrayShared {
         ctx: Some(ctx.clone()),
-        headless_stop_requested: None,
         channel: Arc::clone(channel),
         logger: logger.clone(),
         guard: std::sync::Mutex::new(GuardShared::default()),

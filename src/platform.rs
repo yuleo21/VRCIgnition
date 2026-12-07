@@ -56,7 +56,8 @@ pub(crate) fn read_ip_table(
 
 /// Attaches a GUI-subsystem process to the console that launched it.
 /// The release executable is detached from parent consoles by default,
-/// so headless mode must do this before registering its Ctrl+C handler.
+/// so a process that has to report an error on the terminal (a bad
+/// argument, a failed start) must do this before printing.
 #[cfg(windows)]
 pub fn attach_parent_console() -> bool {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};

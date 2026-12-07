@@ -151,13 +151,6 @@ impl TrayIcon {
         None
     }
 
-    pub fn spawn_headless(
-        _stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        _logger: crate::logger::Logger,
-    ) -> Option<Self> {
-        None
-    }
-
     pub fn is_alive(&self) -> bool {
         false
     }

@@ -89,9 +89,6 @@ struct ManagedProcess {
     // Always None on other platforms.
     #[cfg_attr(not(windows), allow(dead_code))]
     job: Option<usize>,
-    /// Named job object for reopening ownership in the next runtime.
-    #[cfg(windows)]
-    job_name: Option<String>,
     // True only for a process started through the error-740 retry,
     // which runs with administrator rights. This launcher cannot
     // terminate such a process; the stop log says so instead of
@@ -298,7 +295,7 @@ fn job_for_process(
     process: windows_sys::Win32::Foundation::HANDLE,
     app_id: u64,
     pid: u32,
-) -> Option<(usize, String)> {
+) -> Option<usize> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -320,17 +317,7 @@ fn job_for_process(
         unsafe { CloseHandle(job) };
         return None;
     }
-    Some((job as usize, job_name))
-}
-
-#[cfg(windows)]
-fn open_job_object(name: &str) -> Option<usize> {
-    use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
-    const JOB_OBJECT_TERMINATE: u32 = 0x0008;
-
-    let wide_name: Vec<u16> = crate::platform::wide(name);
-    let job = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE, 0, wide_name.as_ptr()) };
-    (!job.is_null()).then_some(job as usize)
+    Some(job as usize)
 }
 
 #[cfg(windows)]
@@ -993,10 +980,9 @@ pub struct Launcher {
     /// per instance — and each adopts only a process outside its
     /// own baseline.
     vrchat_adoptions: Vec<VrchatAdoption>,
-    /// The entries started as VRChat (through start_vrchat, or
-    /// reattached after a handoff and marked): their stop is the
-    /// graceful one. Entries leave the set when their instance
-    /// leaves tracking.
+    /// The entries started as VRChat (through start_vrchat):
+    /// their stop is the graceful one. Entries leave the set
+    /// when their instance leaves tracking.
     vrchat_entries: HashSet<u64>,
     /// The entry id VRChat launches are requested under (the
     /// panel's entry). Stopping it stops the newest instance,
@@ -1019,11 +1005,9 @@ pub struct Launcher {
     /// the instance spawns and removed when its tracking ends
     /// for good, so a freed block can be assigned again. A
     /// bootstrapper turning into an adoption keeps its record:
-    /// the launch continues under the same id. Instances
-    /// reattached after a handoff have no record — their ports
-    /// predate this process, so a later allocation does not
-    /// count them (their configured pair is still avoided in
-    /// practice: blocks start a full stride above it).
+    /// the launch continues under the same id. An instance
+    /// whose launch this process did not record has no entry
+    /// here; a later allocation does not count its ports.
     vrchat_instance_ports: HashMap<u64, (u16, u16)>,
     /// The number each tracked VRChat instance is known by, by
     /// tracking id: assigned when the instance is spawned (the
@@ -1035,9 +1019,8 @@ pub struct Launcher {
     /// How each tracked VRChat instance was launched (see
     /// VrchatLaunchOrigin), by tracking id: recorded at its
     /// launch — at fire time for a deferred launch — and removed
-    /// with its number. An instance reattached after a handoff
-    /// has no record: how it was launched predates this process,
-    /// like its port pair.
+    /// with its number. An instance whose launch this process
+    /// did not record has no entry here either.
     vrchat_instance_origins: HashMap<u64, VrchatLaunchOrigin>,
     /// The panel rows for the tracked VRChat instances, rebuilt
     /// when the tracking state changes (see
@@ -1102,29 +1085,6 @@ impl Launcher {
     /// still pending.
     pub fn vrchat_stopping(&self) -> bool {
         !self.vrchat_graceful_stops.is_empty()
-    }
-
-    /// Marks a reattached entry as a VRChat entry, so its stop
-    /// is the graceful one like a launch through start_vrchat.
-    /// Called by the handoff restore paths for the process they
-    /// adopted as VRChat.
-    pub fn mark_vrchat_entry(&mut self, id: u64) {
-        self.vrchat_entries.insert(id);
-        if self.vrchat_primary.is_none() {
-            self.vrchat_primary = Some(id);
-        }
-        if !self.vrchat_instance_order.contains(&id) {
-            self.vrchat_instance_order.push(id);
-        }
-        // The handoff carries no instance number, so a reattached
-        // instance takes the next free one here; on its own it is
-        // #1, like a first launch.
-        if !self.vrchat_instance_numbers.contains_key(&id) {
-            let used: Vec<u64> = self.vrchat_instance_numbers.values().copied().collect();
-            let number = next_instance_number(&used);
-            self.vrchat_instance_numbers.insert(id, number);
-        }
-        self.refresh_vrchat_instances_cache();
     }
 
     /// The name one VRChat instance's log lines carry: "VRChat"
@@ -1381,7 +1341,6 @@ impl Launcher {
                         pid,
                         display_name.clone(),
                         adoption.game_exe.clone(),
-                        None,
                     ) {
                         Ok(()) => {
                             logger.push(i18n::tf(
@@ -1544,9 +1503,7 @@ impl Launcher {
         if !is_direct_executable(exe) {
             match shell_start(exe, &args, working_dir) {
                 Ok(shell) => {
-                    let (job, job_name) = job_for_process(shell.handle(), id, shell.pid)
-                        .map(|(handle, name)| (Some(handle), Some(name)))
-                        .unwrap_or((None, None));
+                    let job = job_for_process(shell.handle(), id, shell.pid);
                     self.register_started(
                         id,
                         ManagedProcess {
@@ -1554,7 +1511,6 @@ impl Launcher {
                             exe_path: exe.to_string(),
                             backend: ProcessBackend::Shell(shell),
                             job,
-                            job_name,
                             elevated: false,
                         },
                         logger,
@@ -1684,8 +1640,8 @@ impl Launcher {
     /// Spawns one VRChat instance and tracks it. The tracking id
     /// is the entry id while it is free (no process tracked under
     /// it, no adoption waiting for it), so the single-instance
-    /// case keeps the entry's own id — the handoff carries that
-    /// one — and a synthetic id once it is taken. A bootstrapper
+    /// case keeps the entry's own id, and a synthetic id once it
+    /// is taken. A bootstrapper
     /// spawn is marked with the launch's baseline: the
     /// bootstrapper exits as soon as it has started the game, and
     /// that exit opens the adoption window (see poll_exits)
@@ -1807,15 +1763,13 @@ impl Launcher {
         match cmd.spawn() {
             Ok(child) => {
                 #[cfg(windows)]
-                let (job, job_name) = {
+                let job = {
                     use std::os::windows::io::AsRawHandle;
                     job_for_process(
                         child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
                         id,
                         child.id(),
                     )
-                    .map(|(handle, name)| (Some(handle), Some(name)))
-                    .unwrap_or((None, None))
                 };
                 #[cfg(not(windows))]
                 let job = None;
@@ -1826,8 +1780,6 @@ impl Launcher {
                         exe_path: exe.to_string(),
                         backend: ProcessBackend::Child(child),
                         job,
-                        #[cfg(windows)]
-                        job_name,
                         elevated: false,
                     },
                     logger,
@@ -1844,9 +1796,7 @@ impl Launcher {
                 if err.raw_os_error() == Some(740) {
                     match shell_start(exe, args, working_dir) {
                         Ok(shell) => {
-                            let (job, job_name) = job_for_process(shell.handle(), id, shell.pid)
-                                .map(|(handle, name)| (Some(handle), Some(name)))
-                                .unwrap_or((None, None));
+                            let job = job_for_process(shell.handle(), id, shell.pid);
                             self.register_started(
                                 id,
                                 ManagedProcess {
@@ -1854,7 +1804,6 @@ impl Launcher {
                                     exe_path: exe.to_string(),
                                     backend: ProcessBackend::Shell(shell),
                                     job,
-                                    job_name,
                                     elevated: true,
                                 },
                                 logger,
@@ -1888,30 +1837,16 @@ impl Launcher {
         ids
     }
 
-    /// The tracked app IDs and process IDs, used only during a
-    /// same-user handoff to another VRC Ignition process.
-    pub fn running_processes(&self) -> Vec<(u64, u32, Option<String>)> {
-        self.processes
-            .iter()
-            .map(|(&id, proc)| {
-                #[cfg(windows)]
-                let job_name = proc.job_name.clone();
-                #[cfg(not(windows))]
-                let job_name = None;
-                (id, proc.pid(), job_name)
-            })
-            .collect()
-    }
-
-    /// Reattaches management to an already-running process after a
-    /// GUI/headless transition. The process itself is not restarted.
+    /// Reattaches management to an already-running process; the
+    /// process itself is not restarted. The VRChat launch path
+    /// uses this when the game process appears after its
+    /// bootstrapper exited.
     pub fn adopt_existing(
         &mut self,
         id: u64,
         pid: u32,
         name: String,
         exe_path: String,
-        job_name: Option<String>,
     ) -> Result<(), String> {
         if self.processes.contains_key(&id) {
             return Ok(());
@@ -1931,8 +1866,6 @@ impl Launcher {
             if handle.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            let job = job_name.as_deref().and_then(open_job_object);
-            let job_name = if job.is_some() { job_name } else { None };
             self.processes.insert(
                 id,
                 ManagedProcess {
@@ -1942,10 +1875,9 @@ impl Launcher {
                         handle: handle as usize,
                         pid,
                     }),
-                    // Reopen the named job when it survived the handoff;
-                    // a missing job falls back to per-process management.
-                    job,
-                    job_name,
+                    // No job: the adopted process is managed
+                    // per-process, not as a tree.
+                    job: None,
                     elevated: false,
                 },
             );
@@ -1954,7 +1886,7 @@ impl Launcher {
         }
         #[cfg(not(windows))]
         {
-            let _ = (pid, name, exe_path, job_name);
+            let _ = (pid, name, exe_path);
             Err("process adoption is only supported on Windows".to_string())
         }
     }
@@ -1965,8 +1897,8 @@ impl Launcher {
         // dropped with the runtime, like pending adoptions are.
         self.vrchat_deferred.clear();
         // Every VRChat instance stops through its graceful path
-        // even here: stop_all runs on the way out (app exit,
-        // headless shutdown), where no exit poll runs again, so
+        // even here: stop_all runs on the way out (app exit),
+        // where no exit poll runs again, so
         // each wait is finished synchronously instead of being
         // left pending. Newest first, like the entry's own stop.
         self.prune_vrchat_instances();

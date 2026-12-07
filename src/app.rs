@@ -26,7 +26,7 @@ use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
     VrchatArgs, VrchatProfile,
 };
-use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
+use crate::exit_lifecycle::{decide_background_flow, BackgroundFlow};
 use crate::i18n;
 use crate::launcher::{vrchat_launch_origin, Launcher, VrchatLaunchOrigin, VrchatPortContext};
 use crate::logger::Logger;
@@ -167,6 +167,30 @@ fn port_text_valid(text: &str) -> bool {
         .is_ok_and(|p| p > 0)
 }
 
+/// What the end of a window means for the process, decided by
+/// the close handling in logic() and read by main() once the
+/// window is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseIntent {
+    /// The process exits: the window's end runs the full
+    /// shutdown.
+    Exit,
+    /// The window is destroyed and the same process keeps the
+    /// runtime in a background phase (see run_background).
+    Background,
+}
+
+/// How a background phase ended (see OscRelayApp::run_background).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundExit {
+    /// The window was asked for: main() recreates it in this
+    /// process.
+    ShowWindow,
+    /// An exit was requested: main() shuts the runtime down and
+    /// the process ends.
+    Quit,
+}
+
 pub struct OscRelayApp {
     config_path: PathBuf,
     // The saved settings, held as one AppConfig. Its destinations
@@ -241,14 +265,25 @@ pub struct OscRelayApp {
     // Start-on-launch apps still waiting to be started. Drained one per
     // frame so a slow launch cannot stall the UI for the rest of them.
     pending_launch_ids: std::collections::VecDeque<u64>,
-    // State passed by a headless process returning to the GUI. When
-    // present, launch actions are resumed from the inherited PIDs rather
-    // than re-running the normal start-on-launch queue.
-    runtime_handoff: Option<RuntimeHandoff>,
-    handoff_trigger_seed_pending: bool,
-    // A close-to-background transition intentionally leaves managed apps
-    // alive; ordinary Exit still honors stop_apps_on_exit.
-    handing_off_to_headless: bool,
+    // What the end of the current window means (see CloseIntent).
+    // Defaults to Exit, so a window that ends for any other
+    // reason — an OS shutdown, an eframe failure — still takes
+    // the full exit path. A close-to-background transition
+    // intentionally leaves managed apps alive; ordinary Exit
+    // still honors stop_apps_on_exit.
+    close_intent: CloseIntent,
+    // Whether the first window attach has run: the tray seeding
+    // and the installer exit watcher happen there, once, because
+    // both outlive any one window.
+    first_attach_done: bool,
+    // Whether the startup update check still has to run. It runs
+    // from the first window's frames (its events are polled
+    // there), so a process that starts in a background phase
+    // leaves this set until a window exists.
+    update_check_pending: bool,
+    // Set by shutdown_runtime: the cleanup runs once, whichever
+    // phase ends the process.
+    runtime_stopped: bool,
     // Apps of a launched profile still waiting to be started, with
     // the profile's log context. Drained one per frame through the
     // same staggering as the start-on-launch queue, so a profile
@@ -388,11 +423,26 @@ fn prepare_startup_config(mut config: AppConfig) -> (AppConfig, Vec<DestinationC
 }
 
 impl OscRelayApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, runtime_handoff: Option<RuntimeHandoff>) -> Self {
+    /// Builds the runtime — config, relay, watcher, launcher —
+    /// with no window: the window is a phase over this state, so
+    /// its context is attached per window by attach_window.
+    /// `log_to_file` is the --headless start: no window is
+    /// guaranteed to ever open, so log lines also go to
+    /// headless.log beside the config (the in-memory buffer
+    /// still fills for the log panel if a window opens later).
+    pub fn new(log_to_file: bool) -> Result<Self, String> {
         let logger = Logger::new();
-        logger.set_egui_ctx(cc.egui_ctx.clone());
 
         let loaded = config::load_config();
+        if log_to_file {
+            let log_path = loaded.path.with_file_name("headless.log");
+            rotate_background_log_if_oversized(&log_path);
+            // English on purpose: this error returns before i18n
+            // is initialized and reaches only the terminal.
+            logger
+                .set_log_file(&log_path)
+                .map_err(|err| format!("could not open log file {}: {err}", log_path.display()))?;
+        }
         if let Some(warning) = &loaded.warning {
             logger.push(warning.clone());
         }
@@ -401,24 +451,13 @@ impl OscRelayApp {
         // profiles existed have none, so assign them now and save
         // once at startup (the debounced save below).
         let config_needs_save = loaded.needs_save;
-        let (mut config, startup_destinations, startup_fixups_changed) =
+        let (config, startup_destinations, startup_fixups_changed) =
             prepare_startup_config(loaded.config);
-        // A handoff can carry a still-owed notice (the headless
-        // process had no tray icon to show it on). Honour it over
-        // the startup classification in prepare_startup_config:
-        // the notice has not been shown, so the record must not
-        // claim it has.
-        let handoff_notice_pending = runtime_handoff
-            .as_ref()
-            .is_some_and(|handoff| handoff.tray_notice_pending);
-        if handoff_notice_pending {
-            config.tray_notice_shown = false;
-        }
         // Decided from the loaded config, before any app is added
         // this run: prepare_startup_config has already recorded
         // the notice as dealt with for an existing config.
-        let notice_pending = handoff_notice_pending
-            || tray_notice_pending(config.tray_notice_shown, !startup_destinations.is_empty());
+        let notice_pending =
+            tray_notice_pending(config.tray_notice_shown, !startup_destinations.is_empty());
         let detected_vrchat_exe = vrchat::detect_vrchat_exe(&config.vrchat.exe_path_override);
         let vrchat_override_missing = {
             let trimmed = config.vrchat.exe_path_override.trim();
@@ -449,17 +488,13 @@ impl OscRelayApp {
             installer_value.as_deref(),
             platform::os_is_japanese(),
         ));
-        // Fonts go in after the logger and the locale exist, so
-        // a skipped (unparsable) candidate can be logged in the
-        // user's language; nothing has painted yet at this point
-        // in new(), so the later set_fonts is not a visible one.
-        setup_fonts(&cc.egui_ctx, &logger);
         let cached_advertised_ip =
             crate::oscquery::resolve_advertised(&config.advertised_address_override).ip;
 
-        // Keep the Run registry value pointing at this exe. Done before
-        // the first frame; it is a single registry read (and a write
-        // only when the exe moved), and failures only log.
+        // Keep the Run registry value pointing at this exe. Done
+        // before the first frame; it is a single registry read
+        // (and a write only when the exe moved), and failures
+        // only log.
         platform::reconcile_start_on_login(
             config.start_on_login,
             config.start_headless_on_login,
@@ -478,7 +513,10 @@ impl OscRelayApp {
 
         let cached_app_ports: Vec<u16> = destinations.iter().map(|d| d.config.port).collect();
 
-        let relay = RelayController::new(logger.clone(), Some(cc.egui_ctx.clone()));
+        // No window context yet: the repaint targets are attached
+        // with the first window (attach_window) and rebound on
+        // every recreation.
+        let relay = RelayController::new(logger.clone(), None);
         let targets: Vec<RelayTarget> = destinations
             .iter()
             .filter(|d| d.config.use_osc && d.config.enabled)
@@ -488,28 +526,7 @@ impl OscRelayApp {
             targets.iter().map(|t| (t.host.clone(), t.port)).collect();
         relay.update_targets(targets);
 
-        let watcher = HmdWatcher::start(
-            config.watch_interval_ms,
-            logger.clone(),
-            Some(cc.egui_ctx.clone()),
-        );
-        let (
-            last_hmd_connected,
-            last_steamvr_running,
-            last_vrchat_running,
-            handoff_trigger_seed_pending,
-        ) = if runtime_handoff.is_some() {
-            let initial_poll_ready = watcher.wait_for_initial_poll(Duration::from_secs(2));
-            let initial = watcher.status();
-            (
-                initial.hmd_connected,
-                initial.steamvr_running,
-                initial.vrchat_running,
-                !initial_poll_ready,
-            )
-        } else {
-            (false, false, false, false)
-        };
+        let watcher = HmdWatcher::start(config.watch_interval_ms, logger.clone(), None);
 
         let vrchat_editor = VrchatArgsEditor::from_args(config.vrchat.args.clone());
         let listen_port_text = config.listen_port.to_string();
@@ -526,8 +543,8 @@ impl OscRelayApp {
             frame_hmd_status: Arc::new(HmdStatus::default()),
             cached_app_ports,
             last_poll_exits_at: None,
-            last_hmd_connected,
-            last_steamvr_running,
+            last_hmd_connected: false,
+            last_steamvr_running: false,
             logger,
             cached_advertised_ip,
             tray: None,
@@ -543,9 +560,10 @@ impl OscRelayApp {
             deleted_stack: Vec::new(),
             launch_actions_pending: true,
             pending_launch_ids: std::collections::VecDeque::new(),
-            runtime_handoff,
-            handoff_trigger_seed_pending,
-            handing_off_to_headless: false,
+            close_intent: CloseIntent::Exit,
+            first_attach_done: false,
+            update_check_pending: true,
+            runtime_stopped: false,
             pending_profile_start_ids: std::collections::VecDeque::new(),
             synced_target_keys,
             tray_hide_notice_logged: false,
@@ -555,7 +573,7 @@ impl OscRelayApp {
             vrchat_editor,
             detected_vrchat_exe,
             vrchat_override_missing,
-            last_vrchat_running,
+            last_vrchat_running: false,
             trigger_scheduler: TriggerScheduler::new(),
             started_at: Instant::now(),
             selected_profile: None,
@@ -570,10 +588,6 @@ impl OscRelayApp {
             side_column_placed: false,
         };
 
-        if let Some(handoff) = app.runtime_handoff.clone() {
-            app.adopt_handoff_processes(&handoff);
-        }
-
         if startup_fixups_changed || config_needs_save {
             app.mark_config_dirty();
         }
@@ -582,34 +596,59 @@ impl OscRelayApp {
             app.logger.push(i18n::t("log.app.no_apps"));
         }
 
-        // Seed the tray channel's foreground history with the
-        // window the user was on when the process started
-        // (captured in main() before this window existed; see
-        // tray.rs), so the first hide into the tray already has
-        // a hand-off candidate.
-        #[cfg(windows)]
-        crate::tray::seed_startup_foreground(&app.tray_channel);
+        Ok(app)
+    }
 
-        if app.config.minimize_to_tray {
-            app.tray = TrayIcon::spawn(
-                Some(cc.egui_ctx.clone()),
-                Arc::clone(&app.tray_channel),
-                app.logger.clone(),
+    /// Attaches a freshly created window's context, called by
+    /// main() from the eframe creation closure every time the
+    /// window is (re)created. The logger, relay and watcher
+    /// repaint targets move to the new context and the fonts are
+    /// installed into it. The tray and the installer exit watcher
+    /// start at the first attach only: both outlive any one
+    /// window. (A tray that already exists keeps the context it
+    /// was spawned with — its repaint requests are only a
+    /// best-effort wake beside the Win32 one; see tray.rs. A
+    /// request that arrives while no window exists is also polled
+    /// directly by the background loop, so the watcher starting
+    /// here leaves no gap.)
+    pub fn attach_window(&mut self, cc: &eframe::CreationContext<'_>) {
+        self.logger.set_egui_ctx(cc.egui_ctx.clone());
+        // Fonts go in after the logger and the locale exist, so
+        // a skipped (unparsable) candidate can be logged in the
+        // user's language; nothing has painted yet at this point,
+        // so the later set_fonts is not a visible one.
+        setup_fonts(&cc.egui_ctx, &self.logger);
+        self.relay.set_repaint_ctx(Some(cc.egui_ctx.clone()));
+        self.watcher.set_repaint_ctx(Some(cc.egui_ctx.clone()));
+        if !self.first_attach_done {
+            self.first_attach_done = true;
+            // Seed the tray channel's foreground history with the
+            // window the user was on when the process started
+            // (captured in main() before this window existed; see
+            // tray.rs), so the first hide into the tray already
+            // has a hand-off candidate.
+            #[cfg(windows)]
+            crate::tray::seed_startup_foreground(&self.tray_channel);
+            // Setup asks a running install to exit through a named
+            // event (see instance.rs); the watcher runs in every
+            // configuration, tray or no tray, so the request
+            // reaches the same exit path the tray menu uses.
+            crate::instance::spawn_exit_request_watcher(
+                Arc::clone(&self.tray_channel),
+                cc.egui_ctx.clone(),
+                self.logger.clone(),
             );
-            if app.tray.is_none() {
-                app.logger.push(i18n::t("log.app.tray_icon_failed"));
+        }
+        if self.config.minimize_to_tray && self.tray.is_none() {
+            self.tray = TrayIcon::spawn(
+                Some(cc.egui_ctx.clone()),
+                Arc::clone(&self.tray_channel),
+                self.logger.clone(),
+            );
+            if self.tray.is_none() {
+                self.logger.push(i18n::t("log.app.tray_icon_failed"));
             }
         }
-        // Setup asks a running install to exit through a named
-        // event (see instance.rs); the watcher runs in every
-        // configuration, tray or no tray, so the request reaches
-        // the same exit path the tray menu uses.
-        crate::instance::spawn_exit_request_watcher(
-            Arc::clone(&app.tray_channel),
-            cc.egui_ctx.clone(),
-            app.logger.clone(),
-        );
-        app
     }
 
     /// Whether a working tray icon exists right now: its thread is
@@ -633,80 +672,6 @@ impl OscRelayApp {
     /// remaining apps.
     fn queue_launch_apps(&mut self) {
         self.pending_launch_ids = start_on_launch_ids(&self.destinations).into();
-    }
-
-    /// Reattaches management to processes inherited from headless mode.
-    /// Existing apps are never started again during a runtime handoff.
-    fn adopt_handoff_processes(&mut self, handoff: &RuntimeHandoff) {
-        let destination_ids: Vec<(String, u64)> = self
-            .destinations
-            .iter()
-            .map(|entry| (entry.config.id.clone(), entry.id))
-            .collect();
-        for (id, pid, job_name) in &handoff.processes {
-            let Some(runtime_id) =
-                handoff::runtime_id_for_entry(id, VRCHAT_ENTRY_ID, &destination_ids)
-            else {
-                continue;
-            };
-            let (name, exe_path) = match id {
-                HandoffEntryId::VrChat => {
-                    let configured = self.config.vrchat.exe_path_override.trim();
-                    (
-                        "VRChat".to_string(),
-                        if configured.is_empty() {
-                            "VRChat.exe".to_string()
-                        } else {
-                            configured.to_string()
-                        },
-                    )
-                }
-                HandoffEntryId::Destination(config_id) => {
-                    let Some(destination) = self
-                        .destinations
-                        .iter()
-                        .find(|entry| &entry.config.id == config_id)
-                    else {
-                        continue;
-                    };
-                    (
-                        destination.config.name.clone(),
-                        destination.config.exe_path.clone(),
-                    )
-                }
-            };
-
-            match self
-                .launcher
-                .adopt_existing(runtime_id, *pid, name, exe_path, job_name.clone())
-            {
-                Ok(()) => {
-                    if matches!(id, HandoffEntryId::VrChat) {
-                        self.launcher.mark_vrchat_entry(runtime_id);
-                    }
-                }
-                Err(error) => {
-                    self.logger.push(i18n::tf(
-                        "log.launcher.handoff_adopt_failed",
-                        &[("pid", &pid.to_string()), ("error", &error)],
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Converts this process's runtime IDs to stable config IDs for handoff.
-    fn handoff_processes(&self) -> Vec<(HandoffEntryId, u32, Option<String>)> {
-        let destination_ids: Vec<(u64, String)> = self
-            .destinations
-            .iter()
-            .map(|entry| (entry.id, entry.config.id.clone()))
-            .collect();
-        handoff::stable_processes(
-            self.launcher.running_processes(),
-            VRCHAT_ENTRY_ID,
-            &destination_ids,
-        )
     }
 
     /// Starts the next queued start-on-launch app that is not already
@@ -1839,7 +1804,7 @@ impl OscRelayApp {
     }
 
     /// Applies a Start/Stop to one app, through the automation
-    /// execution shared with the headless runtime.
+    /// execution shared with the background loop.
     fn apply_trigger_action(
         &mut self,
         entry_id: u64,
@@ -1869,22 +1834,21 @@ impl OscRelayApp {
         self.started_at.elapsed()
     }
 
-    /// One logic pass of automation against the frame's watcher
-    /// snapshot: the three source transitions, the condition
-    /// rules, and the delayed actions that came due (SPEC 2.4),
-    /// through the automation execution shared with the headless
-    /// runtime. The (id, config) entry list is built at most once
-    /// here, and only when this pass can use it: a source changed
-    /// state, an app has a condition rule, or a delayed action is
-    /// due. A pass with none of those only re-arms the repaint for
-    /// the next deadline. This runs in logic(): since eframe
-    /// 0.34, a logic pass also runs while the window is hidden in
-    /// the tray whenever a repaint was requested (throttled to a
-    /// 100 ms floor), and the repaint armed for the next deadline
-    /// is such a request, so transitions, rules and due actions
-    /// are all handled while hidden too, at most the throttle
-    /// interval late.
-    fn run_automation_frame(&mut self, status: &HmdStatus, ctx: &egui::Context) {
+    /// One pass of automation against a watcher snapshot: the
+    /// three source transitions, the condition rules, and the
+    /// delayed actions that came due (SPEC 2.4), through the
+    /// automation execution shared with the background loop. The
+    /// (id, config) entry list is built at most once here, and
+    /// only when this pass can use it: a source changed state,
+    /// an app has a condition rule, or a delayed action is due.
+    /// Returns the delay until the next deadline, for the caller
+    /// to arm its next wake with (a repaint for the window, a
+    /// sleep for the background loop). Both callers run this
+    /// while no window is painted — logic() also runs while the
+    /// window is hidden in the tray, throttled by eframe — so
+    /// transitions, rules and due actions are handled in every
+    /// phase, at most the caller's cadence late.
+    fn run_automation_frame(&mut self, status: &HmdStatus) -> Option<Duration> {
         let was_hmd = self.last_hmd_connected;
         let was_steamvr = self.last_steamvr_running;
         let was_vrchat = self.last_vrchat_running;
@@ -1904,12 +1868,7 @@ impl OscRelayApp {
             .next_deadline()
             .is_some_and(|deadline| deadline <= now);
         if !any_transition && !has_rules && !due_exists {
-            if self.trigger_scheduler.has_pending_actions() {
-                if let Some(delay) = self.trigger_scheduler.next_delay(now) {
-                    ctx.request_repaint_after(delay);
-                }
-            }
-            return;
+            return self.trigger_scheduler.next_delay(now);
         }
         let entries: Vec<(u64, &DestinationConfig)> = self
             .destinations
@@ -1993,18 +1952,214 @@ impl OscRelayApp {
                     Some(&item.context),
                 );
             }
-            if let Some(delay) = self.trigger_scheduler.next_delay(now) {
-                ctx.request_repaint_after(delay);
+        }
+        self.trigger_scheduler.next_delay(now)
+    }
+
+    /// One hint per relay run when nothing arrives for a while:
+    /// the usual cause is OSC being off in VRChat, which otherwise
+    /// looks like a relay that silently does nothing. Returns the
+    /// time until the 30-second check comes due, for the window
+    /// caller to arm a frame with; the background loop ignores it
+    /// (its own cadence passes far more often).
+    fn update_relay_no_packet_hint(&mut self) -> Option<Duration> {
+        if !self.relay.is_running() {
+            self.relay_start_mark = None;
+            return None;
+        }
+        match self.relay_start_mark {
+            None => {
+                self.relay_start_mark = Some((Instant::now(), self.relay.stats().rx()));
+                self.relay_rx_hint_done = false;
+                None
+            }
+            Some((started, rx_at_start)) => {
+                if self.relay_rx_hint_done {
+                    return None;
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= Duration::from_secs(30) {
+                    if self.relay.stats().rx() == rx_at_start {
+                        self.logger.push(i18n::t("log.app.no_packets"));
+                    }
+                    self.relay_rx_hint_done = true;
+                    None
+                } else {
+                    Some(Duration::from_secs(30) - elapsed)
+                }
             }
         }
     }
+
+    /// Runs one background phase: the window is gone (closed into
+    /// the background), or was never created (a --headless
+    /// start), and this same process keeps the runtime — relay,
+    /// watcher, automation, tray — until the tray or a second
+    /// launch asks for the window, or an exit is requested. The
+    /// loop takes the exit/show decision first (an installer exit
+    /// wins over a show request; see exit_lifecycle), then runs
+    /// one automation pass over a watcher snapshot, the process
+    /// poll on the window's 250 ms cadence, and the config save
+    /// debounce, and sleeps until whichever of those comes due
+    /// first (10 ms floor, 250 ms cap, so the tray's flags are
+    /// noticed within a quarter second). Every wait is bounded;
+    /// the automation pass shares the window's execution, whose
+    /// stop waits carry the freeze fix's bound.
+    pub fn run_background(&mut self) -> BackgroundExit {
+        self.enter_background();
+        // A second launch while backgrounded signals this event
+        // to ask for the window (see instance.rs); it exists only
+        // for the background phase, as it did under the headless
+        // process.
+        let open_gui_event = crate::instance::create_open_gui_request_event();
+        loop {
+            let exit_requested = crate::instance::exit_request_is_signaled()
+                || self.tray_channel.exit_requested.load(Ordering::SeqCst);
+            let show_requested = open_gui_event.as_ref().is_some_and(|event| event.poll())
+                || self
+                    .tray_channel
+                    .show_requested
+                    .swap(false, Ordering::SeqCst);
+            match decide_background_flow(exit_requested, show_requested) {
+                BackgroundFlow::Exit => return BackgroundExit::Quit,
+                BackgroundFlow::ShowWindow => return BackgroundExit::ShowWindow,
+                BackgroundFlow::Stay => {}
+            }
+
+            let status = self.watcher.status();
+            if self
+                .last_poll_exits_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+            {
+                self.last_poll_exits_at = Some(Instant::now());
+                self.refresh_cached_app_ports();
+                self.launcher.poll_exits(
+                    &self.logger,
+                    &status.vrchat_pids,
+                    status.vrchat_launch_busy(),
+                    self.config.listen_port,
+                    &self.cached_app_ports,
+                );
+            }
+            let next_delay = self.run_automation_frame(&status);
+            self.update_relay_no_packet_hint();
+
+            let mut sleep_for = Duration::from_millis(250);
+            if let Some(delay) = next_delay {
+                sleep_for = sleep_for.min(delay);
+            }
+            if let Some(deadline) = self.save_deadline {
+                if Instant::now() >= deadline {
+                    self.flush_config_save();
+                } else {
+                    sleep_for = sleep_for.min(deadline.saturating_duration_since(Instant::now()));
+                }
+            }
+            std::thread::sleep(sleep_for.max(Duration::from_millis(10)));
+        }
+    }
+
+    /// Prepares a background phase: logs the switch, makes sure
+    /// the tray exists when minimize-to-tray is on (spawned
+    /// without a window context; the tray's Show/Exit reach this
+    /// loop through the channel flags), shows a still-owed
+    /// first-run tray notice on it, and runs the launch actions
+    /// a fresh start owes — relay auto-start and the
+    /// start-on-launch queue, drained at once here (the window's
+    /// one-per-frame staggering exists only to let its first
+    /// frame paint). The startup update check is not run: its
+    /// events are polled by window frames, so it stays pending
+    /// for the first window (see update_check_pending).
+    fn enter_background(&mut self) {
+        self.logger.push(i18n::t("log.app.background_started"));
+        if self.config.minimize_to_tray && self.tray.is_none() {
+            self.tray = TrayIcon::spawn(None, Arc::clone(&self.tray_channel), self.logger.clone());
+            if self.tray.is_none() {
+                self.logger.push(i18n::t("log.app.tray_icon_failed"));
+            }
+        }
+        match tray_notice_action(self.tray_notice_pending, self.tray.is_some()) {
+            TrayNoticeAction::Fire => {
+                self.tray_notice_pending = false;
+                self.config.tray_notice_shown = true;
+                self.mark_config_dirty();
+                if let Some(tray) = &self.tray {
+                    tray.show_balloon(i18n::t("tray.notice_title"), i18n::t("tray.notice_text"));
+                }
+                self.logger.push(i18n::t("log.app.tray_notice"));
+            }
+            TrayNoticeAction::SkipNoTray => {
+                self.logger.push(i18n::t("log.app.tray_notice_skipped"));
+            }
+            TrayNoticeAction::NotPending => {}
+        }
+        if self.launch_actions_pending {
+            self.launch_actions_pending = false;
+            if self.config.auto_start_relay {
+                self.start_relay_on_launch();
+            }
+            self.queue_launch_apps();
+            while self.start_next_launch_app() {}
+        }
+    }
+
+    /// What the end of the current window means (see
+    /// CloseIntent): main() reads this once the window is gone,
+    /// to choose between exiting and a background phase.
+    pub fn close_intent(&self) -> CloseIntent {
+        self.close_intent
+    }
+
+    /// The window is gone. A background transition keeps
+    /// everything running: only a pending config save is flushed
+    /// and the tray channel's window handle is cleared, so the
+    /// tray thread's wake paths see no window (their no-window
+    /// branches leave the request flags set for the background
+    /// loop to poll). A real exit runs the full shutdown.
+    fn on_window_exit(&mut self) {
+        match self.close_intent {
+            CloseIntent::Background => {
+                self.flush_config_save();
+                self.tray_channel.main_hwnd.store(0, Ordering::SeqCst);
+            }
+            CloseIntent::Exit => self.shutdown_runtime(),
+        }
+    }
+
+    /// Stops the runtime for good: the relay explicitly (so the
+    /// OSCQuery goodbye goes out here, not only when the
+    /// controller drops), the managed apps when the setting says
+    /// so, the tray, and any config change still waiting out the
+    /// save debounce. Runs once, whichever phase ends the
+    /// process.
+    pub fn shutdown_runtime(&mut self) {
+        if self.runtime_stopped {
+            return;
+        }
+        self.runtime_stopped = true;
+        self.relay.stop();
+        if self.config.stop_apps_on_exit {
+            self.launcher.stop_all(&self.logger);
+        }
+        // No exit hand-off is waited for here: a tray Exit out
+        // of the hidden state runs its foreground sequence
+        // entirely on the tray thread, before the wake that
+        // produced this exit (see tray.rs). Waiting here for
+        // the tray thread to confirm would deadlock against the
+        // tray thread's own wake, so nothing is waited for.
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown();
+        }
+        // Do not lose changes still waiting out the save debounce.
+        self.flush_config_save();
+    }
 }
 
-/// Whether a close request now reaching the app hides the window
-/// into the tray instead of exiting: only while minimize-to-tray is
-/// on, a live tray icon exists to bring the window back, and no exit
-/// has been latched (by the tray Exit poll or the self-update
-/// hand-off).
+/// Whether a close request now reaching the app keeps the
+/// process running (a tray hide, or a background phase) instead
+/// of exiting: only while minimize-to-tray is on, a live tray
+/// icon exists to bring the window back, and no exit has been
+/// latched (by the tray Exit poll or the self-update hand-off).
 /// Minimum content width the apps list keeps in the
 /// two-column layout (see PROTOTYPE.md); the side column's
 /// clamp leaves at least this much for the list before the
@@ -2096,6 +2251,39 @@ fn tray_notice_pending(notice_shown: bool, had_apps_at_load: bool) -> bool {
     !notice_shown && !had_apps_at_load
 }
 
+/// What a background phase does with a first-run tray notice
+/// that is still owed: show it on its tray icon, skip it when
+/// there is no tray icon to show it on (the notice stays owed),
+/// or nothing when no notice is owed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayNoticeAction {
+    Fire,
+    SkipNoTray,
+    NotPending,
+}
+
+fn tray_notice_action(notice_pending: bool, tray_available: bool) -> TrayNoticeAction {
+    match (notice_pending, tray_available) {
+        (true, true) => TrayNoticeAction::Fire,
+        (true, false) => TrayNoticeAction::SkipNoTray,
+        (false, _) => TrayNoticeAction::NotPending,
+    }
+}
+
+/// Keeps one previous background log: when headless.log has
+/// grown past the logger's cap it is renamed to headless.log.old
+/// (replacing the older one) before this run opens the file, so
+/// the pair stays bounded however many runs accumulate.
+fn rotate_background_log_if_oversized(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= crate::logger::LOG_FILE_CAP_BYTES {
+        return;
+    }
+    let _ = std::fs::rename(path, path.with_extension("log.old"));
+}
+
 /// Whether update() should act on the tray channel's exit flag in
 /// this frame: the flag is set and the exit is not latched yet.
 /// Acting latches it, which also keeps the observation log line
@@ -2115,7 +2303,7 @@ fn cap_ui_texture_side(raw_input: &mut egui::RawInput) {
     raw_input.max_texture_side = Some(supported.min(MAX_UI_TEXTURE_SIDE));
 }
 
-impl eframe::App for OscRelayApp {
+impl OscRelayApp {
     // The per-frame work is split the way eframe 0.34 divides it:
     // logic() holds everything that is not painting — tray channel
     // and exit handling, watcher transitions, the trigger and
@@ -2126,7 +2314,8 @@ impl eframe::App for OscRelayApp {
     // hidden in the tray whenever a repaint was requested
     // (throttled to a 100 ms floor by eframe), so the schedulers
     // and the exit path keep working while hidden; ui() runs only
-    // for frames that are actually painted.
+    // for frames that are actually painted. GuiSession forwards
+    // the eframe::App calls here.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         cap_ui_texture_side(raw_input);
     }
@@ -2245,11 +2434,19 @@ impl eframe::App for OscRelayApp {
         let status = self.watcher.status();
         self.frame_hmd_status = Arc::clone(&status);
 
-        // With minimize-to-tray on, a window close hands the runtime
-        // to the lightweight process. If a delayed action is pending
-        // or the child cannot start, the established tray-hide path is
-        // retained. A tray-menu Exit has allow_exit latched above and
-        // remains a real exit; without a live tray there is no handoff.
+        // The close decision (see close_should_hide): with
+        // minimize-to-tray on and a live tray, a close keeps the
+        // process running. While a delayed action is pending it
+        // takes the established tray hide — the hidden window's
+        // throttled logic passes keep the scheduler's state, so
+        // the pending actions are not interrupted. Otherwise the
+        // close proceeds and destroys the window, and this same
+        // process continues in a background phase (run_background);
+        // on_window_exit only flushes the config save for it. A
+        // tray-menu Exit has allow_exit latched above and remains
+        // a real exit; without a live tray there is nothing to
+        // bring the window back or quit from, so the close exits
+        // as usual.
         if ctx.input(|i| i.viewport().close_requested()) {
             let allow_exit = self.allow_exit.load(Ordering::SeqCst);
             let hide = close_should_hide(
@@ -2258,59 +2455,8 @@ impl eframe::App for OscRelayApp {
                 allow_exit,
             );
             if hide {
-                let mut fallback_to_tray = false;
                 if self.trigger_scheduler.has_pending_actions() {
-                    self.logger
-                        .push(i18n::t("log.app.headless_handoff_deferred"));
-                    fallback_to_tray = true;
-                } else {
-                    // The close path polls at once, not on the
-                    // periodic poll's 250 ms cadence.
-                    self.refresh_cached_app_ports();
-                    self.last_poll_exits_at = Some(Instant::now());
-                    self.launcher.poll_exits(
-                        &self.logger,
-                        &status.vrchat_pids,
-                        status.vrchat_launch_busy(),
-                        self.config.listen_port,
-                        &self.cached_app_ports,
-                    );
-                    let handoff = RuntimeHandoff {
-                        relay_mode: if self.relay.is_running() {
-                            self.relay.mode()
-                        } else {
-                            None
-                        },
-                        processes: self.handoff_processes(),
-                        // A close that hands off never reaches the
-                        // tray-hide branch below, so a still-owed
-                        // first-run notice travels with the handoff
-                        // and the headless process shows it on its
-                        // tray icon instead.
-                        tray_notice_pending: self.tray_notice_pending,
-                    };
-                    match crate::instance::spawn_after_current_exit(true, &handoff) {
-                        Ok(()) => {
-                            // The new headless process waits for this GUI to
-                            // flush config and release the instance mutex.
-                            // Do not cancel the close request or stop managed
-                            // apps from on_exit.
-                            self.handing_off_to_headless = true;
-                            self.logger
-                                .push(i18n::t("log.app.headless_handoff_started"));
-                        }
-                        Err(error) => {
-                            self.logger.push(i18n::tf(
-                                "log.app.headless_handoff_failed",
-                                &[("error", &error)],
-                            ));
-                            fallback_to_tray = true;
-                        }
-                    }
-                }
-                if fallback_to_tray {
-                    // Preserve delayed automations and keep the existing
-                    // recovery route if the lightweight process failed.
+                    self.logger.push(i18n::t("log.app.background_deferred"));
                     #[cfg(windows)]
                     crate::tray::request_foreground_handoff(&self.tray_channel);
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2322,11 +2468,11 @@ impl eframe::App for OscRelayApp {
                         self.logger.push(i18n::t("log.app.tray_hidden"));
                     }
                     // The first-run notice fires here, at the first
-                    // actual hide into the tray: a close that hands
-                    // off to the headless process never reaches this
-                    // branch, so the balloon belongs to the tray
-                    // hide only. The flag is persisted before the
-                    // balloon is shown, so it fires at most once.
+                    // actual hide into the tray. (A close that goes
+                    // to a background phase shows it there instead;
+                    // see enter_background.) The flag is persisted
+                    // before the balloon is shown, so it fires at
+                    // most once.
                     if self.tray_notice_pending {
                         self.tray_notice_pending = false;
                         self.config.tray_notice_shown = true;
@@ -2339,6 +2485,23 @@ impl eframe::App for OscRelayApp {
                         }
                         self.logger.push(i18n::t("log.app.tray_notice"));
                     }
+                } else {
+                    // The close path polls at once, not on the
+                    // periodic poll's 250 ms cadence, so process
+                    // exits are on record before the window goes.
+                    // The close itself is not cancelled: the window
+                    // is destroyed and the process continues in the
+                    // background.
+                    self.refresh_cached_app_ports();
+                    self.last_poll_exits_at = Some(Instant::now());
+                    self.launcher.poll_exits(
+                        &self.logger,
+                        &status.vrchat_pids,
+                        status.vrchat_launch_busy(),
+                        self.config.listen_port,
+                        &self.cached_app_ports,
+                    );
+                    self.close_intent = CloseIntent::Background;
                 }
             }
         }
@@ -2351,18 +2514,13 @@ impl eframe::App for OscRelayApp {
         // ports from their arguments start.
         if self.launch_actions_pending {
             self.launch_actions_pending = false;
-            if let Some(handoff) = self.runtime_handoff.as_ref() {
-                match handoff.relay_mode {
-                    Some(crate::relay::RelayMode::Fixed) => self.start_relay_on_launch(),
-                    Some(crate::relay::RelayMode::OscQueryFallback) => self.start_fallback_flow(),
-                    None => {}
-                }
-            } else if self.config.auto_start_relay {
+            if self.config.auto_start_relay {
                 self.start_relay_on_launch();
             }
-            if self.runtime_handoff.is_none() {
-                self.queue_launch_apps();
-            }
+            self.queue_launch_apps();
+        }
+        if self.update_check_pending {
+            self.update_check_pending = false;
             if self.update_check_due() {
                 self.start_update_check(false, ctx);
             }
@@ -2402,46 +2560,12 @@ impl eframe::App for OscRelayApp {
             }
         }
 
-        if self.handoff_trigger_seed_pending
-            && self.watcher.wait_for_initial_poll(Duration::from_millis(0))
-        {
-            self.last_hmd_connected = status.hmd_connected;
-            self.last_steamvr_running = status.steamvr_running;
-            self.last_vrchat_running = status.vrchat_running;
-            self.handoff_trigger_seed_pending = false;
+        if let Some(delay) = self.run_automation_frame(&status) {
+            ctx.request_repaint_after(delay);
         }
 
-        if self.handoff_trigger_seed_pending {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        } else {
-            self.run_automation_frame(&status, ctx);
-        }
-
-        // One hint per relay run when nothing arrives for a while:
-        // the usual cause is OSC being off in VRChat, which otherwise
-        // looks like a relay that silently does nothing.
-        if self.relay.is_running() {
-            match self.relay_start_mark {
-                None => {
-                    self.relay_start_mark = Some((Instant::now(), self.relay.stats().rx()));
-                    self.relay_rx_hint_done = false;
-                }
-                Some((started, rx_at_start)) => {
-                    if !self.relay_rx_hint_done {
-                        let elapsed = started.elapsed();
-                        if elapsed >= Duration::from_secs(30) {
-                            if self.relay.stats().rx() == rx_at_start {
-                                self.logger.push(i18n::t("log.app.no_packets"));
-                            }
-                            self.relay_rx_hint_done = true;
-                        } else {
-                            ctx.request_repaint_after(Duration::from_secs(30) - elapsed);
-                        }
-                    }
-                }
-            }
-        } else {
-            self.relay_start_mark = None;
+        if let Some(delay) = self.update_relay_no_packet_hint() {
+            ctx.request_repaint_after(delay);
         }
 
         // The relay needs no timer: incoming packets and discovery
@@ -2854,25 +2978,37 @@ impl eframe::App for OscRelayApp {
             ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
         }
     }
+}
+
+/// One window's eframe session, borrowing the app: the app state
+/// lives outside the window (it survives the window's destruction
+/// into a background phase), so each window is a fresh session
+/// over the same state. main() creates one per window.
+pub struct GuiSession<'a> {
+    app: &'a mut OscRelayApp,
+}
+
+impl<'a> GuiSession<'a> {
+    pub fn new(app: &'a mut OscRelayApp) -> Self {
+        Self { app }
+    }
+}
+
+impl eframe::App for GuiSession<'_> {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.app.raw_input_hook(ctx, raw_input);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.app.logic(ctx, frame);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.app.ui(ui, frame);
+    }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Stop the relay explicitly so the OSCQuery goodbye goes out
-        // here, not only when the controller drops after on_exit.
-        self.relay.stop();
-        if self.config.stop_apps_on_exit && !self.handing_off_to_headless {
-            self.launcher.stop_all(&self.logger);
-        }
-        // No exit hand-off is waited for here: a tray Exit out
-        // of the hidden state runs its foreground sequence
-        // entirely on the tray thread, before the wake that
-        // produced this exit (see tray.rs). Waiting here for
-        // the tray thread to confirm would deadlock against the
-        // tray thread's own wake, so nothing is waited for.
-        if let Some(tray) = self.tray.take() {
-            tray.shutdown();
-        }
-        // Do not lose changes still waiting out the save debounce.
-        self.flush_config_save();
+        self.app.on_window_exit();
     }
 }
 
@@ -2963,6 +3099,23 @@ mod tests {
         assert!(!close_should_hide(false, false, true));
         assert!(!close_should_hide(false, true, true));
         assert!(!close_should_hide(true, false, true));
+    }
+
+    #[test]
+    fn tray_notice_fires_only_when_owed_and_a_tray_icon_exists() {
+        assert_eq!(tray_notice_action(true, true), TrayNoticeAction::Fire);
+        assert_eq!(
+            tray_notice_action(true, false),
+            TrayNoticeAction::SkipNoTray
+        );
+        assert_eq!(
+            tray_notice_action(false, true),
+            TrayNoticeAction::NotPending
+        );
+        assert_eq!(
+            tray_notice_action(false, false),
+            TrayNoticeAction::NotPending
+        );
     }
 
     #[test]
