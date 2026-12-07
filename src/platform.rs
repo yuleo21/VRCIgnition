@@ -135,43 +135,111 @@ pub fn reconcile_start_on_login(enabled: bool, headless: bool, logger: &crate::l
 #[cfg(not(windows))]
 pub fn reconcile_start_on_login(_enabled: bool, _headless: bool, _logger: &crate::logger::Logger) {}
 
-/// Opens the folder containing `file` in Explorer.
+/// Opens a path or URL with the shell's "open" verb. The error
+/// carries the ShellExecuteW result as a number (success is a value
+/// above 32); each caller words the failure for its own target.
 #[cfg(windows)]
-pub fn open_folder_of(file: &Path) -> Result<(), String> {
-    use std::ffi::OsStr;
+pub(crate) fn shell_open(target: &std::ffi::OsStr) -> Result<(), usize> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
-    let dir = file
-        .parent()
-        .ok_or_else(|| i18n::t("platform.no_parent").to_string())?;
-    let dir_w: Vec<u16> = OsStr::new(dir)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
     let verb = wide("open");
+    let target_w: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             verb.as_ptr(),
-            dir_w.as_ptr(),
+            target_w.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             1, // SW_SHOWNORMAL
         )
     };
-    // ShellExecuteW returns a value above 32 on success.
     if (result as usize) > 32 {
         Ok(())
     } else {
-        Err(i18n::tf(
+        Err(result as usize)
+    }
+}
+
+/// Reads one string value from HKCU through the two-pass
+/// RegQueryValueExW pattern (ask for the size, then read the
+/// bytes). The text is cut at the first NUL, as REG_SZ data is
+/// NUL-terminated. Shared by the Run value, the installer
+/// language, and the Steam path.
+#[cfg(windows)]
+pub(crate) fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+
+    let key_path = wide(subkey);
+    let mut key: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let value_name = wide(value_name);
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    let value = if status == ERROR_SUCCESS && size >= 2 {
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe { RegCloseKey(key) };
+    value
+}
+
+/// Opens the folder containing `file` in Explorer.
+#[cfg(windows)]
+pub fn open_folder_of(file: &Path) -> Result<(), String> {
+    let dir = file
+        .parent()
+        .ok_or_else(|| i18n::t("platform.no_parent").to_string())?;
+    shell_open(dir.as_os_str()).map_err(|code| {
+        i18n::tf(
             "platform.open_folder_failed",
             &[
                 ("path", &dir.display().to_string()),
-                ("code", &(result as usize).to_string()),
+                ("code", &code.to_string()),
             ],
-        ))
-    }
+        )
+    })
 }
 
 #[cfg(not(windows))]
@@ -250,60 +318,10 @@ fn set_run_value(enabled: bool, headless: bool, exe_path: &Path) -> Result<(), S
 
 #[cfg(windows)]
 fn get_run_value() -> Option<String> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-    };
-
-    let key_path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let mut key: HKEY = std::ptr::null_mut();
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            key_path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return None;
-    }
-    let value_name = wide(RUN_VALUE_NAME);
-    let mut size: u32 = 0;
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    };
-    let value = if status == ERROR_SUCCESS && size >= 2 {
-        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-        let status = unsafe {
-            RegQueryValueExW(
-                key,
-                value_name.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if status == ERROR_SUCCESS {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(String::from_utf16_lossy(&buf[..len]))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    unsafe { RegCloseKey(key) };
-    value
+    read_hkcu_string(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        RUN_VALUE_NAME,
+    )
 }
 
 /// The UI language the installer recorded for this install
@@ -314,60 +332,8 @@ fn get_run_value() -> Option<String> {
 /// ui_language yet (SPEC 2.12).
 #[cfg(windows)]
 pub fn installer_language() -> Option<String> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-    };
-
-    let key_path = wide(&format!("Software\\{}", crate::PRODUCT_NAME));
-    let mut key: HKEY = std::ptr::null_mut();
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            key_path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return None;
-    }
-    let value_name = wide("Language");
-    let mut size: u32 = 0;
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    };
-    let value = if status == ERROR_SUCCESS && size >= 2 {
-        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-        let status = unsafe {
-            RegQueryValueExW(
-                key,
-                value_name.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if status == ERROR_SUCCESS {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(String::from_utf16_lossy(&buf[..len]))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    unsafe { RegCloseKey(key) };
-    value.filter(|v| v == "en" || v == "ja")
+    read_hkcu_string(&format!("Software\\{}", crate::PRODUCT_NAME), "Language")
+        .filter(|v| v == "en" || v == "ja")
 }
 
 #[cfg(not(windows))]

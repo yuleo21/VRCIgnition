@@ -349,67 +349,14 @@ pub fn detect_vrchat_exe(override_path: &str) -> Option<PathBuf> {
 /// HKCU\Software\Valve\Steam "SteamPath". Windows only.
 #[cfg(windows)]
 fn steam_path() -> Option<PathBuf> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-    };
-
-    let key_path = crate::platform::wide("Software\\Valve\\Steam");
-    let mut key: HKEY = std::ptr::null_mut();
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            key_path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return None;
-    }
-    let value_name = crate::platform::wide("SteamPath");
-    let mut size: u32 = 0;
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    };
-    let value = if status == ERROR_SUCCESS && size >= 2 {
-        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-        let status = unsafe {
-            RegQueryValueExW(
-                key,
-                value_name.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if status == ERROR_SUCCESS {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            let text = String::from_utf16_lossy(&buf[..len]);
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                // The registry stores the path with forward slashes.
-                Some(PathBuf::from(trimmed.replace('/', "\\")))
-            }
-        } else {
-            None
-        }
-    } else {
+    let text = crate::platform::read_hkcu_string("Software\\Valve\\Steam", "SteamPath")?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         None
-    };
-    unsafe { RegCloseKey(key) };
-    value
+    } else {
+        // The registry stores the path with forward slashes.
+        Some(PathBuf::from(trimmed.replace('/', "\\")))
+    }
 }
 
 #[cfg(not(windows))]
@@ -422,32 +369,9 @@ fn steam_path() -> Option<PathBuf> {
 #[cfg(windows)]
 pub fn open_steam_url(url: &str) -> Result<(), String> {
     use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
-    let verb = crate::platform::wide("open");
-    let url_w: Vec<u16> = OsStr::new(url)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            url_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1, // SW_SHOWNORMAL
-        )
-    };
-    if (result as usize) > 32 {
-        Ok(())
-    } else {
-        Err(crate::i18n::tf(
-            "vrchat.steam_open_failed",
-            &[("code", &(result as usize).to_string())],
-        ))
-    }
+    crate::platform::shell_open(OsStr::new(url))
+        .map_err(|code| crate::i18n::tf("vrchat.steam_open_failed", &[("code", &code.to_string())]))
 }
 
 #[cfg(not(windows))]
