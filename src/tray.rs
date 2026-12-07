@@ -157,6 +157,8 @@ impl TrayIcon {
 
     pub fn show_balloon(&self, _title: &str, _text: &str) {}
 
+    pub fn release_ctx(&self) {}
+
     pub fn shutdown(self) {}
 }
 

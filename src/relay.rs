@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -134,12 +134,30 @@ struct RunningRelay {
     handle: std::thread::JoinHandle<()>,
 }
 
+/// The context repaint requests go to, behind a slot shared
+/// with the relay worker thread: the window is destroyed and
+/// recreated while the relay keeps running (background mode),
+/// and each recreation brings a new context. Sharing the slot
+/// (instead of handing the worker a clone at start) is what
+/// lets a background transition clear the last window's context
+/// out of the worker too — a retained context keeps its font
+/// atlas and widget state allocated for the whole phase.
+type RepaintCtxSlot = Arc<Mutex<Option<egui::Context>>>;
+
+fn repaint_ctx_slot(ctx: Option<egui::Context>) -> RepaintCtxSlot {
+    Arc::new(Mutex::new(ctx))
+}
+
+fn slot_ctx(slot: &RepaintCtxSlot) -> Option<egui::Context> {
+    slot.lock().ok().and_then(|guard| guard.clone())
+}
+
 pub struct RelayController {
     targets_tx: watch::Sender<Vec<RelayTarget>>,
     targets_generation: Arc<AtomicU64>,
     stats: RelayStats,
     logger: Logger,
-    repaint_ctx: Option<egui::Context>,
+    repaint_ctx: RepaintCtxSlot,
     running: Option<RunningRelay>,
 }
 
@@ -151,23 +169,24 @@ impl RelayController {
             targets_generation: Arc::new(AtomicU64::new(0)),
             stats: RelayStats::default(),
             logger,
-            repaint_ctx,
+            repaint_ctx: repaint_ctx_slot(repaint_ctx),
             running: None,
         }
     }
 
-    /// Rebinds the context repaint requests go to. The window is
-    /// destroyed and recreated while the relay keeps running
-    /// (background mode), and each recreation brings a new
-    /// context; a running fallback discovery is rebound with it.
-    /// The relay worker thread keeps the context it started with:
-    /// its requests only wake the packet counters, which the
-    /// ordinary frame schedule covers.
+    /// Rebinds the context repaint requests go to, or clears it
+    /// (None, at a background transition: the window is gone, and
+    /// every retained clone of its context would keep the
+    /// context alive). A running fallback discovery is rebound
+    /// or cleared with it, and the worker thread reads the same
+    /// slot, so it lets go at the same moment.
     pub fn set_repaint_ctx(&mut self, ctx: Option<egui::Context>) {
-        self.repaint_ctx = ctx;
+        if let Ok(mut guard) = self.repaint_ctx.lock() {
+            *guard = ctx.clone();
+        }
         if let Some(running) = &self.running {
-            if let (Some(ctx), Some(discovery)) = (&self.repaint_ctx, &running.discovery) {
-                discovery.set_repaint_ctx(ctx.clone());
+            if let Some(discovery) = &running.discovery {
+                discovery.set_repaint_ctx(ctx);
             }
         }
     }
@@ -357,8 +376,8 @@ impl RelayController {
             .port();
 
         let discovery: SharedDiscoveryState = Arc::new(DiscoveryState::new());
-        if let Some(ctx) = &self.repaint_ctx {
-            discovery.set_repaint_ctx(ctx.clone());
+        if let Some(ctx) = slot_ctx(&self.repaint_ctx) {
+            discovery.set_repaint_ctx(Some(ctx));
         }
         let oscquery = OscQueryService::start(
             ephemeral_port,
@@ -431,7 +450,7 @@ impl RelayController {
         let active_flag = Arc::clone(&is_active);
         let stats = self.stats.clone();
         let logger = self.logger.clone();
-        let repaint_ctx = self.repaint_ctx.clone();
+        let repaint_ctx = Arc::clone(&self.repaint_ctx);
         let loop_discovery = discovery.clone();
 
         // The relay is a single task, so it runs on a current-thread
@@ -771,7 +790,7 @@ async fn relay_loop(
     mut stop_rx: oneshot::Receiver<()>,
     stats: RelayStats,
     logger: Logger,
-    repaint_ctx: Option<egui::Context>,
+    repaint_ctx: RepaintCtxSlot,
     discovery: Option<SharedDiscoveryState>,
     blocked: Option<(u16, std::net::Ipv4Addr)>,
 ) {
@@ -881,9 +900,14 @@ async fn relay_loop(
                             }
                         }
 
-                        if let Some(ref ctx) = repaint_ctx {
-                            if last_repaint.elapsed() >= TRAFFIC_REPAINT_INTERVAL {
-                                last_repaint = Instant::now();
+                        // The slot is read only when a repaint
+                        // is due (at most once a second): it holds
+                        // the current window's context, or none
+                        // while backgrounded, in which case the
+                        // counters simply wait for the next window.
+                        if last_repaint.elapsed() >= TRAFFIC_REPAINT_INTERVAL {
+                            last_repaint = Instant::now();
+                            if let Some(ctx) = slot_ctx(&repaint_ctx) {
                                 ctx.request_repaint();
                             }
                         }
@@ -914,6 +938,23 @@ async fn relay_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_the_repaint_ctx_empties_the_shared_slot() {
+        // The background transition clears the context so the
+        // dead window's context is freed: the worker thread reads
+        // this same slot, so the clear must reach it — a clone
+        // handed out at relay start would keep the context (and
+        // its font atlas) alive for the relay's whole run.
+        let mut controller = RelayController::new(Logger::new(), Some(egui::Context::default()));
+        assert!(slot_ctx(&controller.repaint_ctx).is_some());
+
+        controller.set_repaint_ctx(None);
+        assert!(slot_ctx(&controller.repaint_ctx).is_none());
+
+        controller.set_repaint_ctx(Some(egui::Context::default()));
+        assert!(slot_ctx(&controller.repaint_ctx).is_some());
+    }
 
     #[test]
     fn targets_updated_before_relay_starts_are_available_to_later_subscribers() {

@@ -44,10 +44,12 @@ impl DiscoveryState {
     }
 
     /// Gives stage changes a way to wake the UI, so the app does not
-    /// need to poll the stage on a timer.
-    pub fn set_repaint_ctx(&self, ctx: eframe::egui::Context) {
+    /// need to poll the stage on a timer. None clears the target
+    /// (background mode: the window is gone, and a retained context
+    /// would keep its allocations alive).
+    pub fn set_repaint_ctx(&self, ctx: Option<eframe::egui::Context>) {
         if let Ok(mut guard) = self.repaint_ctx.lock() {
-            *guard = Some(ctx);
+            *guard = ctx;
         }
     }
 

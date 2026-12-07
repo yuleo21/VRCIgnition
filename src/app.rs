@@ -276,6 +276,12 @@ pub struct OscRelayApp {
     // and the installer exit watcher happen there, once, because
     // both outlive any one window.
     first_attach_done: bool,
+    // The window context the installer exit watcher may wake,
+    // in a slot attach fills and a background transition clears
+    // (see instance::ExitWatcherCtxSlot): the watcher thread
+    // outlives every window, so a context it held outright
+    // would keep the first window's allocations alive.
+    exit_watcher_ctx: crate::instance::ExitWatcherCtxSlot,
     // Whether the startup update check still has to run. It runs
     // from the first window's frames (its events are polled
     // there), so a process that starts in a background phase
@@ -562,6 +568,7 @@ impl OscRelayApp {
             pending_launch_ids: std::collections::VecDeque::new(),
             close_intent: CloseIntent::Exit,
             first_attach_done: false,
+            exit_watcher_ctx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             update_check_pending: true,
             runtime_stopped: false,
             pending_profile_start_ids: std::collections::VecDeque::new(),
@@ -606,11 +613,12 @@ impl OscRelayApp {
     /// installed into it. The tray and the installer exit watcher
     /// start at the first attach only: both outlive any one
     /// window. (A tray that already exists keeps the context it
-    /// was spawned with — its repaint requests are only a
-    /// best-effort wake beside the Win32 one; see tray.rs. A
-    /// request that arrives while no window exists is also polled
-    /// directly by the background loop, so the watcher starting
-    /// here leaves no gap.)
+    /// was spawned with until a background transition releases
+    /// it — its repaint requests are only a best-effort wake
+    /// beside the Win32 one; see tray.rs. A request that arrives
+    /// while no window exists is also polled directly by the
+    /// background loop, so the watcher starting here leaves no
+    /// gap.)
     pub fn attach_window(&mut self, cc: &eframe::CreationContext<'_>) {
         self.logger.set_egui_ctx(cc.egui_ctx.clone());
         // Fonts go in after the logger and the locale exist, so
@@ -620,6 +628,9 @@ impl OscRelayApp {
         setup_fonts(&cc.egui_ctx, &self.logger);
         self.relay.set_repaint_ctx(Some(cc.egui_ctx.clone()));
         self.watcher.set_repaint_ctx(Some(cc.egui_ctx.clone()));
+        if let Ok(mut guard) = self.exit_watcher_ctx.lock() {
+            *guard = Some(cc.egui_ctx.clone());
+        }
         if !self.first_attach_done {
             self.first_attach_done = true;
             // Seed the tray channel's foreground history with the
@@ -632,10 +643,12 @@ impl OscRelayApp {
             // Setup asks a running install to exit through a named
             // event (see instance.rs); the watcher runs in every
             // configuration, tray or no tray, so the request
-            // reaches the same exit path the tray menu uses.
+            // reaches the same exit path the tray menu uses. It
+            // reads the context slot when the event fires, so no
+            // window's context is captured for its lifetime.
             crate::instance::spawn_exit_request_watcher(
                 Arc::clone(&self.tray_channel),
-                cc.egui_ctx.clone(),
+                Arc::clone(&self.exit_watcher_ctx),
                 self.logger.clone(),
             );
         }
@@ -2012,6 +2025,12 @@ impl OscRelayApp {
         // for the background phase, as it did under the headless
         // process.
         let open_gui_event = crate::instance::create_open_gui_request_event();
+        // The settled memory reading: taken once, a few seconds
+        // in, after the release at entry has had its effect, so
+        // the log shows the background phase's real footprint
+        // next to the at-close reading.
+        let entered_at = Instant::now();
+        let mut settled_memory_logged = false;
         loop {
             let exit_requested = crate::instance::exit_request_is_signaled()
                 || self.tray_channel.exit_requested.load(Ordering::SeqCst);
@@ -2024,6 +2043,11 @@ impl OscRelayApp {
                 BackgroundFlow::Exit => return BackgroundExit::Quit,
                 BackgroundFlow::ShowWindow => return BackgroundExit::ShowWindow,
                 BackgroundFlow::Stay => {}
+            }
+            if !settled_memory_logged && entered_at.elapsed() >= Duration::from_secs(5) {
+                settled_memory_logged = true;
+                platform::release_unused_memory();
+                self.log_memory("log.app.memory_when_background_settled");
             }
 
             let status = self.watcher.status();
@@ -2072,6 +2096,14 @@ impl OscRelayApp {
     /// for the first window (see update_check_pending).
     fn enter_background(&mut self) {
         self.logger.push(i18n::t("log.app.background_started"));
+        // The window's resources are dropped by now (a close
+        // released the retained contexts in on_window_exit, and
+        // eframe's own teardown ran when its loop returned):
+        // hand the freed memory back to the OS, so the background
+        // phase does not sit on the window phase's peak for the
+        // process's whole life. For a --headless start there is
+        // nothing to hand back and the call is a no-op in effect.
+        platform::release_unused_memory();
         if self.config.minimize_to_tray && self.tray.is_none() {
             self.tray = TrayIcon::spawn(None, Arc::clone(&self.tray_channel), self.logger.clone());
             if self.tray.is_none() {
@@ -2110,20 +2142,75 @@ impl OscRelayApp {
         self.close_intent
     }
 
-    /// The window is gone. A background transition keeps
-    /// everything running: only a pending config save is flushed
-    /// and the tray channel's window handle is cleared, so the
-    /// tray thread's wake paths see no window (their no-window
-    /// branches leave the request flags set for the background
-    /// loop to poll). A real exit runs the full shutdown.
+    /// The window is gone. A background transition keeps the
+    /// runtime running but drops everything only the window
+    /// needed (see release_window_resources), flushes a pending
+    /// config save, and clears the tray channel's window handle,
+    /// so the tray thread's wake paths see no window (their
+    /// no-window branches leave the request flags set for the
+    /// background loop to poll). A real exit runs the full
+    /// shutdown.
     fn on_window_exit(&mut self) {
         match self.close_intent {
             CloseIntent::Background => {
+                // Read before the release: this is the footprint
+                // the window phase leaves behind, the baseline
+                // the settled reading in run_background compares
+                // against.
+                self.log_memory("log.app.memory_when_background");
+                self.release_window_resources();
                 self.flush_config_save();
                 self.tray_channel.main_hwnd.store(0, Ordering::SeqCst);
             }
             CloseIntent::Exit => self.shutdown_runtime(),
         }
+    }
+
+    /// Drops every reference to the dead window's egui context
+    /// the runtime still holds, so the context — its font atlas,
+    /// texture registry and widget state — is freed with the
+    /// window instead of being kept for the whole background
+    /// phase: the logger's repaint target, the relay controller's
+    /// and worker's shared slot (and the fallback discovery's),
+    /// the watcher's slot, the installer exit watcher's slot,
+    /// and the tray's retained context. Everything the background
+    /// phase runs on — relay, watcher, automation, tray — works
+    /// without a context; a recreated window re-attaches its own
+    /// at attach_window.
+    fn release_window_resources(&mut self) {
+        self.logger.clear_egui_ctx();
+        self.relay.set_repaint_ctx(None);
+        self.watcher.set_repaint_ctx(None);
+        if let Ok(mut guard) = self.exit_watcher_ctx.lock() {
+            *guard = None;
+        }
+        if let Some(tray) = &self.tray {
+            tray.release_ctx();
+        }
+    }
+
+    /// Logs the process's memory counters under the given
+    /// "when" label, so a close's effect is readable in the log
+    /// panel instead of Task Manager. Readings that the platform
+    /// does not provide are left out of the line.
+    fn log_memory(&self, when_key: &'static str) {
+        let Some(memory) = platform::process_memory() else {
+            return;
+        };
+        let mb = |bytes: Option<u64>| -> String {
+            bytes
+                .map(|b| format!("{:.1}", b as f64 / 1_048_576.0))
+                .unwrap_or_else(|| "-".to_string())
+        };
+        self.logger.push(i18n::tf(
+            "log.app.memory",
+            &[
+                ("when", i18n::t(when_key)),
+                ("pws", &mb(memory.private_working_set)),
+                ("ws", &mb(memory.working_set)),
+                ("pb", &mb(memory.private_bytes)),
+            ],
+        ));
     }
 
     /// Stops the runtime for good: the relay explicitly (so the
@@ -2457,6 +2544,12 @@ impl OscRelayApp {
             if hide {
                 if self.trigger_scheduler.has_pending_actions() {
                     self.logger.push(i18n::t("log.app.background_deferred"));
+                    // The window survives this path (hidden, not
+                    // destroyed), so nothing is released; the
+                    // reading is logged so the two close paths
+                    // can be told apart by their numbers as well
+                    // as their lines.
+                    self.log_memory("log.app.memory_when_tray_hide");
                     #[cfg(windows)]
                     crate::tray::request_foreground_handoff(&self.tray_channel);
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

@@ -77,8 +77,11 @@ struct TrayShared {
     // wake in wake_main_window is the one the delivery relies on.
     // A tray spawned for a background phase has no context at all;
     // its Show/Exit only set the channel flags the background loop
-    // polls.
-    ctx: Option<eframe::egui::Context>,
+    // polls. Behind a lock because the app clears it when a
+    // background phase starts (MSG_TRAY_RELEASE_CTX): a retained
+    // context would keep the first window's font atlas and widget
+    // state allocated for the process's whole life.
+    ctx: std::sync::Mutex<Option<eframe::egui::Context>>,
     channel: Arc<TrayChannel>,
     // Tray failures (a failed registration, a failed hook
     // install) are pushed here.
@@ -93,8 +96,20 @@ struct TrayShared {
 #[cfg(windows)]
 impl TrayShared {
     fn request_repaint(&self) {
-        if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
+        if let Ok(guard) = self.ctx.lock() {
+            if let Some(ctx) = &*guard {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn has_ctx(&self) -> bool {
+        self.ctx.lock().is_ok_and(|guard| guard.is_some())
+    }
+
+    fn release_ctx(&self) {
+        if let Ok(mut guard) = self.ctx.lock() {
+            *guard = None;
         }
     }
 }
@@ -151,7 +166,7 @@ impl TrayIcon {
             .icon_registered
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let shared = Box::new(TrayShared {
-            ctx,
+            ctx: std::sync::Mutex::new(ctx),
             channel,
             logger,
             guard: std::sync::Mutex::new(GuardShared::default()),
@@ -208,6 +223,25 @@ impl TrayIcon {
         copy_into(&mut data.szInfoTitle, title);
         copy_into(&mut data.szInfo, text);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut data) };
+    }
+
+    /// Asks the tray thread to drop the window context it
+    /// retained, because a background phase is starting and the
+    /// context's allocations should go with the window. Posted,
+    /// not called through: the TrayShared lives on the tray
+    /// thread. Losing the message costs nothing but the release
+    /// itself — the Win32 wake carries Show/Exit either way.
+    pub fn release_ctx(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        unsafe {
+            PostMessageW(
+                self.hwnd as windows_sys::Win32::Foundation::HWND,
+                MSG_TRAY_RELEASE_CTX,
+                0,
+                0,
+            )
+        };
     }
 
     /// Asks the tray thread to remove the icon and end. The icon is
@@ -484,6 +518,12 @@ const MSG_TRAY_SHUTDOWN: u32 = 0x8000 + 2; // WM_APP + 2
 const MSG_TRAY_HANDOFF: u32 = 0x8000 + 3; // WM_APP + 3
 #[cfg(windows)]
 const MSG_TRAY_GUARD_CHECK: u32 = 0x8000 + 4; // WM_APP + 4
+/// Posted by the app when a background phase starts: the tray
+/// drops the window context it retained (see TrayShared.ctx).
+/// The Win32 wake carries Show/Exit delivery from then on, as
+/// it does for a tray spawned without a context.
+#[cfg(windows)]
+const MSG_TRAY_RELEASE_CTX: u32 = 0x8000 + 5; // WM_APP + 5
 /// The tray window's timer while a hand-off guard runs: it
 /// enforces the guard's deadline and polls for changes the
 /// hook missed (see guard_on_timer).
@@ -623,8 +663,11 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     // Only GUI mode needs foreground history to hand focus back when
     // it hides its window. Headless mode has no app window and skips
-    // both the hook and its callback state entirely.
-    let fg_hook = if shared_ref.ctx.is_some() {
+    // both the hook and its callback state entirely. The hook is
+    // judged here, at spawn: a context released later for a
+    // background phase does not uninstall it, so a window recreated
+    // afterwards still gets its hand-off history.
+    let fg_hook = if shared_ref.has_ctx() {
         FOREGROUND_HOOK_SHARED.store(shared_ptr, std::sync::atomic::Ordering::SeqCst);
         let hook = unsafe {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(
@@ -814,6 +857,16 @@ fn tray_wnd_proc(
             }
             0
         }
+        m if m == MSG_TRAY_RELEASE_CTX => {
+            // A background phase started: drop the retained window
+            // context so its allocations go with the window (see
+            // TrayShared.ctx). Nothing else changes: the icon, the
+            // menu and the Win32 wake all keep working.
+            if let Some(shared) = unsafe { shared_ptr.as_ref() } {
+                shared.release_ctx();
+            }
+            0
+        }
         m if m == WM_TIMER && wparam == GUARD_TIMER_ID => {
             // The guard's clock: deadline enforcement and the
             // poll for changes the hook missed (see
@@ -977,11 +1030,11 @@ fn request_exit(shared: &TrayShared) {
 #[cfg(windows)]
 pub(crate) fn request_exit_installer(
     channel: &Arc<TrayChannel>,
-    ctx: &eframe::egui::Context,
+    ctx: Option<eframe::egui::Context>,
     logger: &crate::logger::Logger,
 ) {
     let shared = TrayShared {
-        ctx: Some(ctx.clone()),
+        ctx: std::sync::Mutex::new(ctx),
         channel: Arc::clone(channel),
         logger: logger.clone(),
         guard: std::sync::Mutex::new(GuardShared::default()),

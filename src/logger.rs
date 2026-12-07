@@ -101,6 +101,17 @@ impl Logger {
         }
     }
 
+    /// Drops the retained window context (background mode: the
+    /// window is gone, and keeping the context would keep its
+    /// font atlas and widget state allocated for the whole
+    /// background phase). Lines keep buffering and writing to
+    /// the file; they just stop asking a window to repaint.
+    pub fn clear_egui_ctx(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.ctx = None;
+        }
+    }
+
     /// While disabled, push() still buffers and writes lines but does
     /// not request a repaint for each one. The app disables this while
     /// the window is hidden in the tray, so log lines do not keep

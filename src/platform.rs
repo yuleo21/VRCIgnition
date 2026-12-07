@@ -8,6 +8,97 @@ use crate::i18n;
 #[cfg(windows)]
 pub const RUN_VALUE_NAME: &str = crate::PRODUCT_NAME;
 
+/// This process's memory footprint, read for the background
+/// mode's log lines: how much of the window phase's memory the
+/// process still carries once the window is gone. Byte counts;
+/// the log formats them. A field is None when the platform does
+/// not report it (the app ships on Windows, where all three are
+/// read from the process memory counters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessMemory {
+    pub private_working_set: Option<u64>,
+    pub working_set: Option<u64>,
+    pub private_bytes: Option<u64>,
+}
+
+/// Reads the current process's memory counters. Windows:
+/// PROCESS_MEMORY_COUNTERS_EX2 (private working set, working
+/// set, private commit). Elsewhere only a resident figure is
+/// available through sysinfo, reported as the working set.
+#[cfg(windows)]
+pub fn process_memory() -> Option<ProcessMemory> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2
+                as *mut windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS,
+            counters.cb,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some(ProcessMemory {
+        private_working_set: Some(counters.PrivateWorkingSetSize as u64),
+        working_set: Some(counters.WorkingSetSize as u64),
+        private_bytes: Some(counters.PrivateUsage as u64),
+    })
+}
+
+/// Reads the current process's memory counters (non-Windows
+/// development builds only; see the Windows version).
+#[cfg(not(windows))]
+pub fn process_memory() -> Option<ProcessMemory> {
+    let mut sys = sysinfo::System::new();
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    sys.refresh_process(pid);
+    let process = sys.process(pid)?;
+    Some(ProcessMemory {
+        private_working_set: None,
+        working_set: Some(process.memory()),
+        private_bytes: None,
+    })
+}
+
+/// Hands memory the process no longer needs back to the OS, as
+/// far as the OS lets it: the process heap compacts (free blocks
+/// coalesce and unused committed pages decommit, lowering the
+/// private commit), then the working set is emptied (resident
+/// private pages are paged out, lowering the private working
+/// set). Called when a background phase starts, after the
+/// window's resources have been dropped: the window phase's peak
+/// is otherwise kept for the process's whole life, because the
+/// heap does not return freed pages on its own. The paged-out
+/// pages cost faults if the window reopens and touches them
+/// again; in the background nothing does.
+#[cfg(windows)]
+pub fn release_unused_memory() {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            HeapCompact(heap, 0);
+        }
+        EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// Hands unused memory back to the OS (non-Windows development
+/// builds only; there is nothing equivalent to call, and the
+/// resident figure there is not the shipped metric).
+#[cfg(not(windows))]
+pub fn release_unused_memory() {}
+
 /// A NUL-terminated UTF-16 copy of `s`, the shape most Win32
 /// wide-string parameters take. The one shared copy of this
 /// conversion: the registry, shell and WinHTTP callers across
@@ -397,6 +488,24 @@ pub fn os_is_japanese() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_memory_reports_a_working_set() {
+        // The background mode's log lines rest on this reading;
+        // it must exist and be nonzero on any machine that runs
+        // the tests (the shipped Windows build reads all three
+        // counters; the development fallback reports the resident
+        // figure as the working set).
+        let memory = process_memory().expect("the process's own counters are readable");
+        assert!(memory.working_set.is_some_and(|ws| ws > 0));
+    }
+
+    #[test]
+    fn release_unused_memory_is_callable() {
+        // A no-op in effect on a test process; the point is that
+        // the call itself never fails the caller.
+        release_unused_memory();
+    }
 
     #[test]
     fn run_value_data_quotes_the_path() {

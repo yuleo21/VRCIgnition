@@ -203,6 +203,16 @@ pub fn request_open_gui() -> bool {
     }
 }
 
+/// The window context the exit watcher may wake, held in a
+/// slot the app fills at each window attach and clears at each
+/// background transition: the watcher thread outlives every
+/// window, and a context it captured outright would keep the
+/// first window's allocations alive for the process's life.
+/// While backgrounded the slot is empty and the exit runs
+/// through the channel flag the background loop polls — the
+/// context is only the windowed wake's best-effort extra.
+pub type ExitWatcherCtxSlot = std::sync::Arc<std::sync::Mutex<Option<eframe::egui::Context>>>;
+
 /// Creates the exit-request event and starts the thread that
 /// waits on it. Called once, at the app's first window attach,
 /// in every configuration — tray or no tray — because Setup can
@@ -213,21 +223,21 @@ pub fn request_open_gui() -> bool {
 #[cfg(windows)]
 pub fn spawn_exit_request_watcher(
     channel: std::sync::Arc<crate::tray::TrayChannel>,
-    ctx: eframe::egui::Context,
+    ctx_slot: ExitWatcherCtxSlot,
     logger: crate::logger::Logger,
 ) {
     let Some(handle) = ensure_exit_request_event() else {
         logger.push(crate::i18n::t("log.instance.exit_event_failed"));
         return;
     };
-    std::thread::spawn(move || exit_request_loop(handle, channel, ctx, logger));
+    std::thread::spawn(move || exit_request_loop(handle, channel, ctx_slot, logger));
 }
 
 #[cfg(windows)]
 fn exit_request_loop(
     handle: usize,
     channel: std::sync::Arc<crate::tray::TrayChannel>,
-    ctx: eframe::egui::Context,
+    ctx_slot: ExitWatcherCtxSlot,
     logger: crate::logger::Logger,
 ) {
     use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -238,7 +248,8 @@ fn exit_request_loop(
         if result != WAIT_OBJECT_0 {
             return;
         }
-        crate::tray::request_exit_installer(&channel, &ctx, &logger);
+        let ctx = ctx_slot.lock().ok().and_then(|guard| guard.clone());
+        crate::tray::request_exit_installer(&channel, ctx, &logger);
         // The event is manual-reset and remains signaled; this watcher
         // only needs to dispatch the app's normal exit sequence once.
         return;
@@ -248,7 +259,7 @@ fn exit_request_loop(
 #[cfg(not(windows))]
 pub fn spawn_exit_request_watcher(
     _channel: std::sync::Arc<crate::tray::TrayChannel>,
-    _ctx: eframe::egui::Context,
+    _ctx_slot: ExitWatcherCtxSlot,
     _logger: crate::logger::Logger,
 ) {
 }
