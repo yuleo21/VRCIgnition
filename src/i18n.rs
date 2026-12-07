@@ -573,6 +573,7 @@ pub const KEYS: &[&str] = &[
     "common.unknown",
     "log.headless.ctrlc_failed",
     "log.instance.exit_event_failed",
+    "log.instance.mutex_failed",
 ];
 
 #[cfg(test)]

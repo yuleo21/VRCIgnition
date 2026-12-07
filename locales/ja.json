@@ -379,5 +379,6 @@
   "app_state.deleted_app": "{id}（削除したアプリ「{name}」）",
   "common.unknown": "不明",
   "log.headless.ctrlc_failed": "Ctrl+C ハンドラを設定できませんでした: {error}",
-  "log.instance.exit_event_failed": "セットアップの終了要求イベントを作成できませんでした。"
+  "log.instance.exit_event_failed": "セットアップの終了要求イベントを作成できませんでした。",
+  "log.instance.mutex_failed": "単一インスタンスのミューテックスを作成できませんでした（{error}）"
 }

@@ -45,9 +45,16 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
         installer_language.as_deref(),
         platform::os_is_japanese(),
     ));
-    if !instance::check_single_instance() {
-        logger.push(i18n::t("instance.already_running"));
-        return Ok(());
+    match instance::check_single_instance() {
+        instance::SingleInstance::Acquired => {}
+        instance::SingleInstance::AlreadyRunning => {
+            logger.push(i18n::t("instance.already_running"));
+            return Ok(());
+        }
+        instance::SingleInstance::Failed(message) => {
+            logger.push(&message);
+            return Err(message);
+        }
     }
 
     // Start watching before loading settings or preparing runtime services.

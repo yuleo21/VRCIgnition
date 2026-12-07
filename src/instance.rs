@@ -90,8 +90,19 @@ pub fn exit_request_is_signaled() -> bool {
     }
 }
 
+/// The outcome of taking the single-instance mutex. A creation
+/// failure is distinct from "already running": proceeding without
+/// the mutex would let two processes share the config and the
+/// relay, so the callers treat it as a startup error instead of
+/// as a successful take.
+pub enum SingleInstance {
+    Acquired,
+    AlreadyRunning,
+    Failed(String),
+}
+
 #[cfg(windows)]
-pub fn check_single_instance() -> bool {
+pub fn check_single_instance() -> SingleInstance {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
@@ -99,17 +110,25 @@ pub fn check_single_instance() -> bool {
 
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
-        return true;
+        let error = std::io::Error::last_os_error();
+        return SingleInstance::Failed(crate::i18n::tf(
+            "log.instance.mutex_failed",
+            &[("error", &error.to_string())],
+        ));
     }
     let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     // Keep the handle open for the lifetime of the process.
     let _ = MUTEX_HANDLE.set(handle as usize);
-    !already_exists
+    if already_exists {
+        SingleInstance::AlreadyRunning
+    } else {
+        SingleInstance::Acquired
+    }
 }
 
 #[cfg(not(windows))]
-pub fn check_single_instance() -> bool {
-    true
+pub fn check_single_instance() -> SingleInstance {
+    SingleInstance::Acquired
 }
 
 /// Shows a small native notice when a duplicate GUI launch cannot be

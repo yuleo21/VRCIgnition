@@ -379,5 +379,6 @@
   "app_state.deleted_app": "{id} (deleted app \"{name}\")",
   "common.unknown": "unknown",
   "log.headless.ctrlc_failed": "Could not install Ctrl+C handler: {error}",
-  "log.instance.exit_event_failed": "Could not create the Setup exit-request event."
+  "log.instance.exit_event_failed": "Could not create the Setup exit-request event.",
+  "log.instance.mutex_failed": "Could not create the single-instance mutex ({error})"
 }

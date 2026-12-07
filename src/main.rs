@@ -159,11 +159,19 @@ fn main() {
 }
 
 fn run_gui(handoff: Option<RuntimeHandoff>) -> eframe::Result<()> {
-    if !instance::check_single_instance() {
-        if !instance::request_open_gui() {
-            instance::notify_already_running();
+    match instance::check_single_instance() {
+        instance::SingleInstance::Acquired => {}
+        instance::SingleInstance::AlreadyRunning => {
+            if !instance::request_open_gui() {
+                instance::notify_already_running();
+            }
+            return Ok(());
         }
-        return Ok(());
+        instance::SingleInstance::Failed(message) => {
+            platform::attach_parent_console();
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
     }
     // Capture the window the user is on now, before this process
     // creates its own window, as the tray focus hand-off's first
