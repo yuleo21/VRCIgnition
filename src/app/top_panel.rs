@@ -23,7 +23,9 @@ impl OscRelayApp {
                         .desired_width(64.0)
                         .text_color_opt(port_color),
                 );
-                let port_resp = port_resp.on_hover_text(i18n::t("top.listen_port_hover"));
+                let port_resp = port_resp
+                    .on_hover_text(i18n::t("top.listen_port_hover"))
+                    .on_disabled_hover_text(i18n::t("top.listen_port_disabled_hover"));
                 if port_resp.changed() {
                     if let Ok(p) = self.listen_port_text.trim().parse::<u16>() {
                         if p > 0 {
@@ -255,7 +257,10 @@ impl OscRelayApp {
                                 i18n::t("settings.start_headless_on_login"),
                             ),
                         )
-                        .on_hover_text(i18n::t("settings.start_headless_on_login_hover"));
+                        .on_hover_text(i18n::t("settings.start_headless_on_login_hover"))
+                        .on_disabled_hover_text(i18n::t(
+                            "settings.start_headless_on_login_disabled_hover",
+                        ));
                     if headless_login_resp.changed() {
                         // Start-on-login is on here (the checkbox is
                         // disabled otherwise), so this rewrites the
@@ -343,6 +348,7 @@ impl OscRelayApp {
                 if ui
                     .add_enabled(!checking, egui::Button::new(i18n::t("update.check_button")))
                     .on_hover_text(i18n::t("update.check_hover"))
+                    .on_disabled_hover_text(i18n::t("update.check_disabled_hover"))
                     .clicked()
                 {
                     self.start_update_check(true, ui.ctx());

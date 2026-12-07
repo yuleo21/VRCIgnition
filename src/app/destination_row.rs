@@ -280,6 +280,7 @@ pub(super) fn show_destination(
             if ui
                 .add_enabled(can_move_up, egui::Button::new(i18n::t("row.up")))
                 .on_hover_text(i18n::t("row.up_hover"))
+                .on_disabled_hover_text(i18n::t("row.up_disabled_hover"))
                 .clicked()
             {
                 move_up = true;
@@ -287,6 +288,7 @@ pub(super) fn show_destination(
             if ui
                 .add_enabled(can_move_down, egui::Button::new(i18n::t("row.down")))
                 .on_hover_text(i18n::t("row.down_hover"))
+                .on_disabled_hover_text(i18n::t("row.down_disabled_hover"))
                 .clicked()
             {
                 move_down = true;
@@ -471,6 +473,7 @@ pub(super) fn show_destination(
                     if ui
                         .add_enabled(automation_dirty, egui::Button::new(i18n::t("row.apply")))
                         .on_hover_text(i18n::t("row.apply_hover"))
+                        .on_disabled_hover_text(i18n::t("row.apply_disabled_hover"))
                         .clicked()
                     {
                         apply_draft = true;
@@ -478,6 +481,7 @@ pub(super) fn show_destination(
                     if ui
                         .add_enabled(automation_dirty, egui::Button::new(i18n::t("row.discard")))
                         .on_hover_text(i18n::t("row.discard_hover"))
+                        .on_disabled_hover_text(i18n::t("row.apply_disabled_hover"))
                         .clicked()
                     {
                         discard_draft = true;
