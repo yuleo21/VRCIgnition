@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -814,25 +814,14 @@ fn backup_broken_config(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(config).map_err(|err| {
-        i18n::tf(
-            "log.config.serialize_failed",
-            &[("error", &err.to_string())],
-        )
-    })?;
     // Write to a temp file in the same directory and rename it over the
     // target, so a crash mid-write cannot leave a truncated config.
+    // The JSON streams into the file instead of being built as one
+    // string first; the bytes written are the same pretty-printed
+    // form, and the error keys split the same way (a write failure is
+    // a save failure, anything else a serialize failure).
     let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, json).map_err(|err| {
-        i18n::tf(
-            "log.config.save_failed",
-            &[
-                ("path", &tmp_path.display().to_string()),
-                ("error", &err.to_string()),
-            ],
-        )
-    })?;
-    std::fs::rename(&tmp_path, path).map_err(|err| {
+    let save_failed = |path: &Path, err: &dyn std::fmt::Display| {
         i18n::tf(
             "log.config.save_failed",
             &[
@@ -840,7 +829,21 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
                 ("error", &err.to_string()),
             ],
         )
-    })
+    };
+    let file = std::fs::File::create(&tmp_path).map_err(|err| save_failed(&tmp_path, &err))?;
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, config).map_err(|err| {
+        if err.is_io() {
+            save_failed(&tmp_path, &err)
+        } else {
+            i18n::tf(
+                "log.config.serialize_failed",
+                &[("error", &err.to_string())],
+            )
+        }
+    })?;
+    writer.flush().map_err(|err| save_failed(&tmp_path, &err))?;
+    std::fs::rename(&tmp_path, path).map_err(|err| save_failed(path, &err))
 }
 
 #[cfg(test)]
