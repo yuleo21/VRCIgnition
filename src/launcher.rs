@@ -1103,11 +1103,11 @@ impl Launcher {
     /// The tracked VRChat instances, in launch order, as the
     /// panel lists them: one row per instance, with the facts
     /// its row shows and the id its Stop acts on. This returns
-    /// the cached snapshot (see refresh_vrchat_instances_cache),
-    /// so reading it — the panel does so on every redraw — costs
-    /// one clone of the cached rows and no window scan.
-    pub fn vrchat_instances(&self) -> Vec<VrchatInstanceInfo> {
-        self.vrchat_instances_cache.clone()
+    /// the cached snapshot (see refresh_vrchat_instances_cache)
+    /// itself, so reading it — the panel does so on every
+    /// redraw — costs no clone and no window scan.
+    pub fn vrchat_instances(&self) -> &[VrchatInstanceInfo] {
+        &self.vrchat_instances_cache
     }
 
     /// Rebuilds the cached panel rows from the current tracking
