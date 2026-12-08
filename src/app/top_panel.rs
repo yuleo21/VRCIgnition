@@ -263,8 +263,8 @@ impl OscRelayApp {
                         ));
                     if headless_login_resp.changed() {
                         // Start-on-login is on here (the checkbox is
-                        // disabled otherwise), so this rewrites the
-                        // Run value with the new command at once.
+                        // disabled otherwise), so this re-registers
+                        // the logon task with the new command at once.
                         match platform::set_start_on_login(
                             true,
                             self.config.start_headless_on_login,
