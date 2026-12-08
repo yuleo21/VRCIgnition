@@ -23,6 +23,7 @@
   "common.not_connected": "未接続",
   "common.not_running": "未起動",
   "common.ok": "OK",
+  "common.port_invalid": "ポートは 1〜65535 の数字で入れてください",
   "common.running": "実行中",
   "common.stopped": "停止中",
   "common.stopping": "終了中",

@@ -308,6 +308,18 @@ pub(super) fn show_destination(
                 })
                 .inner;
             natural_inner = natural_inner.max(line_w);
+            // While the port text does not parse, say so in
+            // words under the field: the restore on focus loss
+            // is logged, but a line here is what the user sees
+            // while they can still fix the input.
+            if !port_text_valid(&entry.port_text) {
+                let hint = ui.label(
+                    egui::RichText::new(i18n::t("common.port_invalid"))
+                        .color(status_color(ui, Status::Error))
+                        .small(),
+                );
+                natural_inner = natural_inner.max(hint.rect.width());
+            }
         }
         let mut file_growth = 0.0_f32;
         // The file line's natural width is summed from its

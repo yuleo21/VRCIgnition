@@ -216,6 +216,7 @@ pub const KEYS: &[&str] = &[
     "common.not_connected",
     "common.not_running",
     "common.ok",
+    "common.port_invalid",
     "common.running",
     "common.stopped",
     "common.stopping",

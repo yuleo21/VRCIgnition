@@ -119,6 +119,16 @@ impl OscRelayApp {
             }
         });
 
+        // While the listen port text does not parse, say so
+        // in words under the field, like the app rows do.
+        if !port_text_valid(&self.listen_port_text) {
+            ui.label(
+                egui::RichText::new(i18n::t("common.port_invalid"))
+                    .color(status_color(ui, Status::Error))
+                    .small(),
+            );
+        }
+
         if is_relay_running && relay_mode == Some(RelayMode::OscQueryFallback) {
             ui.horizontal(|ui| {
                 if let Some(stage) = discovery_stage {

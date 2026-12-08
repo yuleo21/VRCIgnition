@@ -23,6 +23,7 @@
   "common.not_connected": "Not connected",
   "common.not_running": "Not running",
   "common.ok": "OK",
+  "common.port_invalid": "Enter a port number from 1 to 65535",
   "common.running": "Running",
   "common.stopped": "Stopped",
   "common.stopping": "Stopping",
