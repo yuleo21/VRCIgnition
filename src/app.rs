@@ -28,7 +28,9 @@ use crate::config::{
 };
 use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
-use crate::launcher::{vrchat_launch_origin, Launcher, VrchatLaunchOrigin, VrchatPortContext};
+use crate::launcher::{
+    vrchat_launch_origin, Launcher, VrchatLaunchOrigin, VrchatPortContext, VRCHAT_ENTRY_ID,
+};
 use crate::logger::Logger;
 use crate::model::{AutomationDraft, DestinationEntry};
 use crate::platform;
@@ -38,10 +40,6 @@ use crate::triggers::{TriggerScheduler, TriggerSource};
 use crate::update::ReleaseInfo;
 use crate::vrchat;
 use crate::watcher::{HmdStatus, HmdWatcher};
-
-/// Launcher tracking id for VRChat itself. Registered apps use small
-/// sequential ids, so u64::MAX can never collide with one.
-const VRCHAT_ENTRY_ID: u64 = u64::MAX;
 
 /// Runtime text buffers for the numeric fields of one VrchatArgs.
 /// String fields and toggles edit the args directly; numbers go

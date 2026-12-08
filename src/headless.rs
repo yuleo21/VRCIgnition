@@ -8,7 +8,7 @@ use crate::exit_lifecycle::{decide_headless_flow, HeadlessFlow};
 use crate::handoff::{self, HandoffEntryId, RuntimeHandoff};
 use crate::i18n;
 use crate::instance;
-use crate::launcher::Launcher;
+use crate::launcher::{Launcher, VRCHAT_ENTRY_ID};
 use crate::logger::Logger;
 use crate::oscquery;
 use crate::platform;
@@ -148,7 +148,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
             .collect();
         for (entry_id, pid, job_name) in &handoff.processes {
             let Some(runtime_id) =
-                handoff::runtime_id_for_entry(entry_id, u64::MAX, &destination_ids)
+                handoff::runtime_id_for_entry(entry_id, VRCHAT_ENTRY_ID, &destination_ids)
             else {
                 continue;
             };
@@ -299,7 +299,7 @@ pub fn run(handoff: Option<RuntimeHandoff>) -> Result<(), String> {
                 relay_mode,
                 processes: handoff::stable_processes(
                     launcher.running_processes(),
-                    u64::MAX,
+                    VRCHAT_ENTRY_ID,
                     &destination_ids,
                 ),
             };
