@@ -153,6 +153,37 @@ impl OscRelayApp {
             ));
         });
 
+        // The port relationship in one line, with the
+        // current numbers: the hovers used to be the only
+        // place that explained which port is whose.
+        let mut target_ports: Vec<u16> = self
+            .destinations
+            .iter()
+            .filter(|d| d.config.use_osc && d.config.enabled)
+            .map(|d| d.config.port)
+            .collect();
+        target_ports.sort_unstable();
+        target_ports.dedup();
+        let targets = if target_ports.is_empty() {
+            i18n::t("common.none").to_string()
+        } else {
+            target_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        ui.label(
+            egui::RichText::new(i18n::tf(
+                "top.flow",
+                &[
+                    ("listen", &self.config.listen_port.to_string()),
+                    ("targets", &targets),
+                ],
+            ))
+            .weak(),
+        );
+
         ui.horizontal(|ui| {
             ui.label(i18n::t("top.hmd"));
             if hmd_status.hmd_connected {

@@ -250,6 +250,7 @@
   "stage.receiving": "Receiving packets",
   "stage.waiting": "Waiting for VRChat to look for us",
   "top.connected_method": "Connected ({method})",
+  "top.flow": "VRChat → {listen} → VRC Ignition → apps: {targets}",
   "top.hmd": "HMD",
   "top.listen_port": "Relay listen port",
   "top.listen_port_hover": "Port VRChat sends OSC to (default 9001). The Relay listens here and forwards to apps below. VRChat's own receive port is 9000.",

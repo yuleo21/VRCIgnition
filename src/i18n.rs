@@ -443,6 +443,7 @@ pub const KEYS: &[&str] = &[
     "stage.receiving",
     "stage.waiting",
     "top.connected_method",
+    "top.flow",
     "top.hmd",
     "top.listen_port",
     "top.listen_port_hover",
