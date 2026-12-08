@@ -1526,6 +1526,24 @@ impl OscRelayApp {
             if self.destinations.is_empty() {
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new(i18n::t("apps.empty")).weak());
+                // The first-run guide: the steps to a
+                // working relay, in order. The steps this
+                // state can already see done carry a check
+                // mark; registering an app replaces the
+                // guide with the list.
+                ui.add_space(6.0);
+                for (done, key) in [
+                    (false, "apps.guide_step1"),
+                    (self.relay.is_running(), "apps.guide_step2"),
+                    (self.relay.stats().rx() > 0, "apps.guide_step3"),
+                ] {
+                    let text = i18n::t(key);
+                    if done {
+                        ui.label(format!("✓ {text}"));
+                    } else {
+                        ui.label(text);
+                    }
+                }
                 return;
             }
 
