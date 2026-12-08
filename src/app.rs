@@ -656,11 +656,17 @@ impl OscRelayApp {
     }
 
     fn next_available_port(&self) -> u16 {
+        // The used set is built once; the candidate walk below
+        // used to rescan every destination per candidate.
+        let used: std::collections::HashSet<u16> = self
+            .destinations
+            .iter()
+            .map(|d| d.config.port)
+            .chain(std::iter::once(self.config.listen_port))
+            .collect();
         let mut port = 9001_u16;
         for _ in 0..1000 {
-            let used = port == self.config.listen_port
-                || self.destinations.iter().any(|d| d.config.port == port);
-            if !used {
+            if !used.contains(&port) {
                 return port;
             }
             port = port.saturating_add(1);
