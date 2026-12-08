@@ -219,6 +219,8 @@
   "row.relay": "中継",
   "row.relay_hover": "中継がこのアプリへパケットを送るかどうかです。「OSC を使う」と「中継」の両方がオンのときに送ります",
   "row.remove": "削除",
+  "row.running_unstoppable": "実行中（このソフトからは止められません）",
+  "row.stop_elevated_hover": "管理者権限で動いているため、このソフトからは止められません。アプリ自身から終了してください",
   "row.select_hover": "一括開始・停止用に選択します",
   "row.use_osc": "OSC を使う",
   "row.use_osc_hover": "このアプリが OSC を受け取る場合にオンにします。オンにすると、送り先のホストとポートの欄が出ます",

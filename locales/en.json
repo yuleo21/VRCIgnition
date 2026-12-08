@@ -219,6 +219,8 @@
   "row.relay": "Relay",
   "row.relay_hover": "Whether the relay sends packets to this app. Packets are sent only while both Use OSC and Relay are on",
   "row.remove": "Remove",
+  "row.running_unstoppable": "Running (cannot be stopped from VRC Ignition)",
+  "row.stop_elevated_hover": "This app runs with administrator rights, so VRC Ignition cannot stop it. Quit it from the app itself",
   "row.select_hover": "Select for bulk start/stop",
   "row.use_osc": "Use OSC",
   "row.use_osc_hover": "Turn this on when the app receives OSC. Turning it on shows the host and port fields for the address packets are sent to",

@@ -61,6 +61,7 @@ pub(super) fn show_destination(
     entry: &mut DestinationEntry,
     folders: &[String],
     is_proc_running: bool,
+    is_proc_elevated: bool,
     can_move_up: bool,
     can_move_down: bool,
     owner_hwnd: usize,
@@ -186,14 +187,30 @@ pub(super) fn show_destination(
                     }
 
                     if is_proc_running {
-                        let stop_resp = ui.button(i18n::t("common.stop"));
+                        // A process running with administrator
+                        // rights cannot be stopped from here:
+                        // the button is disabled with the reason
+                        // on hover and the status says so, instead
+                        // of the click failing into the log.
+                        let stop_resp = ui.add_enabled(
+                            !is_proc_elevated,
+                            egui::Button::new(i18n::t("common.stop")),
+                        );
+                        let stop_resp = if is_proc_elevated {
+                            stop_resp.on_disabled_hover_text(i18n::t("row.stop_elevated_hover"))
+                        } else {
+                            stop_resp
+                        };
                         name_fixed += stop_resp.rect.width();
                         if stop_resp.clicked() {
                             actions.stop = true;
                         }
-                        name_fixed += status_label(ui, Status::Running, i18n::t("common.running"))
-                            .rect
-                            .width();
+                        let status_text = if is_proc_elevated {
+                            i18n::t("row.running_unstoppable")
+                        } else {
+                            i18n::t("common.running")
+                        };
+                        name_fixed += status_label(ui, Status::Running, status_text).rect.width();
                     } else {
                         let start_resp = ui.button(i18n::t("common.start"));
                         name_fixed += start_resp.rect.width();
@@ -970,8 +987,16 @@ mod tests {
                                     let origin = ui.max_rect().min;
                                     let mut frames = Vec::new();
                                     for entry in entries.iter_mut() {
-                                        let actions =
-                                            show_destination(ui, entry, &[], false, true, true, 0);
+                                        let actions = show_destination(
+                                            ui,
+                                            entry,
+                                            &[],
+                                            false,
+                                            false,
+                                            true,
+                                            true,
+                                            0,
+                                        );
                                         frames.push(egui::Rect::from_min_max(
                                             egui::pos2(
                                                 actions.rect.min.x - origin.x,

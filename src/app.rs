@@ -1357,6 +1357,7 @@ impl OscRelayApp {
         for &idx in idxs {
             let entry_id = self.destinations[idx].id;
             let is_proc_running = self.launcher.is_running(entry_id);
+            let is_proc_elevated = is_proc_running && self.launcher.is_elevated(entry_id);
             // Reorder acts on the whole list, not the visible section.
             let can_move_up = idx > 0;
             let can_move_down = idx + 1 < self.destinations.len();
@@ -1367,6 +1368,7 @@ impl OscRelayApp {
                 entry,
                 &self.config.folders,
                 is_proc_running,
+                is_proc_elevated,
                 can_move_up,
                 can_move_down,
                 owner_hwnd,

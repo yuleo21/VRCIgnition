@@ -1066,6 +1066,15 @@ impl Launcher {
         self.processes.contains_key(&id) || self.vrchat_adoptions.iter().any(|a| a.id == id)
     }
 
+    /// Whether the tracked process for `id` runs with
+    /// administrator rights. Such a process cannot be
+    /// terminated from this launcher; the row shows that
+    /// state instead of letting a stop click fail into the
+    /// log.
+    pub fn is_elevated(&self, id: u64) -> bool {
+        self.processes.get(&id).is_some_and(|p| p.elevated)
+    }
+
     /// Whether anything VRChat is tracked or pending under the
     /// primary entry: an instance process, an adoption window, or
     /// a deferred launch. The panel's tracked state reads this, so
