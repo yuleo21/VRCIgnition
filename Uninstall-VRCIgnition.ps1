@@ -38,6 +38,17 @@ if ((Test-Path $shortcutFolder) -and -not (Get-ChildItem $shortcutFolder -Force)
 $regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\VRCIgnition'
 if (Test-Path $regPath) { Remove-Item $regPath -Recurse -Force }
 
+# The login start is a per-user scheduled task of the same name
+# (the Run value below is what older versions wrote instead).
+# Delete the task only when its action runs this install's exe,
+# under the same condition as the Run value: a portable copy
+# elsewhere registers the same task name for its own path, and
+# its login start must survive this uninstall.
+$loginTask = Get-ScheduledTask -TaskName 'VRC Ignition' -ErrorAction SilentlyContinue
+if ($loginTask -and $loginTask.Actions.Execute -like "*$installDir*") {
+    Unregister-ScheduledTask -TaskName 'VRC Ignition' -Confirm:$false
+}
+
 $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runValue = Get-ItemProperty -Path $runPath -Name 'VRC Ignition' -ErrorAction SilentlyContinue
 if ($runValue -and $runValue.'VRC Ignition' -like "*$installDir*") {

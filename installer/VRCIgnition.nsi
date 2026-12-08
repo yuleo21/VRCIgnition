@@ -55,9 +55,11 @@
 ;   about 30 seconds), installs over the existing folder, and
 ;   relaunches the app at the end.
 ; - Uninstall removes the program files, the shortcuts, the
-;   uninstall registration, and the app's Start-on-login Run value
-;   (only when that value points at this install's exe; a portable
-;   copy elsewhere may own it). A page before the uninstall asks
+;   uninstall registration, and the app's Start-on-login task
+;   (only when the task's action points at this install's exe; a
+;   portable copy elsewhere may own the task name), along with a
+;   Start-on-login Run value left by an older version under the
+;   same condition. A page before the uninstall asks
 ;   whether to keep the settings (config.json) with a checkbox,
 ;   checked by default; unchecking removes config.json (and its
 ;   .bak and .tmp) with the program files, while keeping them
@@ -601,7 +603,24 @@ Section "Uninstall"
   ; login start must survive this uninstall.
   ReadRegStr $0 HKCU "${RUN_KEY}" "${PRODUCT_NAME}"
   ${If} $0 == '"$INSTDIR\${EXE_NAME}"'
+  ${OrIf} $0 == '"$INSTDIR\${EXE_NAME}" --headless'
     DeleteRegValue HKCU "${RUN_KEY}" "${PRODUCT_NAME}"
+  ${EndIf}
+
+  ; The login start itself is a per-user scheduled task of the
+  ; same name (the Run value above is what versions before the
+  ; task wrote). Read the task's action through PowerShell — the
+  ; schtasks XML export does not fit in an NSIS string — and
+  ; delete the task only when its action runs this install's
+  ; exe, under the same condition as the Run value: a portable
+  ; copy elsewhere registers the same task name for its own
+  ; path, and its login start must survive this uninstall.
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "[Console]::Write((Get-ScheduledTask -TaskName '${PRODUCT_NAME}' -ErrorAction SilentlyContinue).Actions.Execute)"`
+  Pop $0
+  Pop $1
+  ${If} $1 == "$INSTDIR\${EXE_NAME}"
+    nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "${PRODUCT_NAME}" /F'
+    Pop $0
   ${EndIf}
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "${INSTALL_KEY}"
