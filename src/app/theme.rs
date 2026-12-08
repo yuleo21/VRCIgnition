@@ -14,6 +14,8 @@ pub(super) enum Status {
     Connected,
     NotConnected,
     Warning,
+    Accent,
+    Conflict,
 }
 
 impl Status {
@@ -38,6 +40,24 @@ impl Status {
                     egui::Color32::GRAY
                 } else {
                     egui::Color32::from_rgb(95, 95, 95)
+                }
+            }
+            // The drag-and-drop highlight blue: the drop hint, the
+            // drag insertion line, and the folder drop outline.
+            Self::Accent => {
+                if dark_mode {
+                    egui::Color32::from_rgb(90, 170, 255)
+                } else {
+                    egui::Color32::from_rgb(25, 95, 180)
+                }
+            }
+            // The port-conflict banner's paler yellow, kept apart
+            // from Warning's deeper one.
+            Self::Conflict => {
+                if dark_mode {
+                    egui::Color32::from_rgb(230, 200, 90)
+                } else {
+                    egui::Color32::from_rgb(148, 112, 0)
                 }
             }
         }
@@ -114,6 +134,14 @@ mod tests {
         assert_eq!(Status::Stopped.color(true), egui::Color32::GRAY);
         assert_eq!(Status::NotRunning.color(true), egui::Color32::GRAY);
         assert_eq!(Status::NotConnected.color(true), egui::Color32::GRAY);
+        assert_eq!(
+            Status::Accent.color(true),
+            egui::Color32::from_rgb(90, 170, 255)
+        );
+        assert_eq!(
+            Status::Conflict.color(true),
+            egui::Color32::from_rgb(230, 200, 90)
+        );
     }
 
     #[test]
@@ -140,6 +168,8 @@ mod tests {
             Status::Connected,
             Status::NotConnected,
             Status::Warning,
+            Status::Accent,
+            Status::Conflict,
         ] {
             assert_ne!(status.color(false), status.color(true));
         }

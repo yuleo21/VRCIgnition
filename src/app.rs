@@ -1900,10 +1900,7 @@ impl eframe::App for OscRelayApp {
                             }
                         }
                         if is_hovering_files {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(90, 170, 255),
-                                i18n::t("apps.drop_hint"),
-                            );
+                            status_label(ui, Status::Accent, i18n::t("apps.drop_hint"));
                         } else {
                             ui.label(egui::RichText::new(i18n::t("apps.drop_hint")).weak());
                         }
@@ -2256,7 +2253,7 @@ impl eframe::App for OscRelayApp {
                                             line_y,
                                             egui::Stroke::new(
                                                 2.0_f32,
-                                                egui::Color32::from_rgb(90, 170, 255),
+                                                status_color(ui, Status::Accent),
                                             ),
                                         );
                                         if ctx.input(|i| i.pointer.any_released()) {

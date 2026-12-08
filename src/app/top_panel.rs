@@ -460,7 +460,7 @@ impl OscRelayApp {
                             &[("port", &conflict.port.to_string())],
                         ));
                     }
-                    ui.colored_label(egui::Color32::from_rgb(230, 200, 90), text);
+                    status_label(ui, Status::Conflict, text);
                     if ui.button(i18n::t("conflict.use_fallback")).clicked() {
                         self.start_fallback_flow();
                     }

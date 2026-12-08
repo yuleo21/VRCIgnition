@@ -658,7 +658,7 @@ pub(super) fn section_drop(
     ui.painter().rect_stroke(
         rect,
         4.0_f32,
-        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 170, 255)),
+        egui::Stroke::new(2.0_f32, status_color(ui, Status::Accent)),
         egui::StrokeKind::Middle,
     );
     if ui.ctx().input(|i| i.pointer.any_released()) {
