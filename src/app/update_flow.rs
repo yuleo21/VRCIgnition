@@ -252,7 +252,7 @@ impl OscRelayApp {
                             // relaunches it. Flush pending config
                             // changes first; on_exit runs as usual.
                             self.flush_config_save();
-                            self.allow_exit.store(true, Ordering::SeqCst);
+                            self.allow_exit = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Err(err) => {

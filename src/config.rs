@@ -660,12 +660,12 @@ impl Default for AppConfig {
     }
 }
 
-/// The next free "app-N" id for a list of destinations.
-pub fn fresh_destination_id(destinations: &[DestinationConfig]) -> String {
+/// The next free "app-N" id outside the given existing ids.
+pub fn fresh_destination_id(existing_ids: &[&str]) -> String {
     let mut n = 1_u32;
     loop {
         let candidate = format!("app-{n}");
-        if destinations.iter().all(|d| d.id != candidate) {
+        if existing_ids.iter().all(|id| *id != candidate) {
             return candidate;
         }
         n += 1;
@@ -1540,17 +1540,8 @@ mod tests {
 
     #[test]
     fn fresh_destination_id_skips_used_numbers() {
-        let destinations = vec![
-            DestinationConfig {
-                id: "app-1".to_string(),
-                ..Default::default()
-            },
-            DestinationConfig {
-                id: "custom".to_string(),
-                ..Default::default()
-            },
-        ];
-        assert_eq!(fresh_destination_id(&destinations), "app-2");
+        let existing = vec!["app-1", "custom"];
+        assert_eq!(fresh_destination_id(&existing), "app-2");
         assert_eq!(fresh_destination_id(&[]), "app-1");
     }
 

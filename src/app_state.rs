@@ -242,9 +242,8 @@ pub fn toggle_profile_app_id(app_ids: &mut Vec<String>, dest_id: &str, selected:
 /// apps, so a stale id shows up only between an app's removal and
 /// the next save, or in a hand-edited config; a preset launch logs
 /// these instead of dropping them silently.
-pub fn missing_preset_app_ids(app_ids: &[String], existing_ids: &[String]) -> Vec<String> {
-    let existing: std::collections::HashSet<&str> =
-        existing_ids.iter().map(String::as_str).collect();
+pub fn missing_preset_app_ids(app_ids: &[String], existing_ids: &[&str]) -> Vec<String> {
+    let existing: std::collections::HashSet<&str> = existing_ids.iter().copied().collect();
     app_ids
         .iter()
         .filter(|id| !existing.contains(id.as_str()))
@@ -683,7 +682,7 @@ mod tests {
 
     #[test]
     fn missing_preset_app_ids_reports_only_gone_ids_in_order() {
-        let existing = vec!["app-1".to_string(), "app-3".to_string()];
+        let existing: Vec<&str> = vec!["app-1", "app-3"];
         let app_ids = vec![
             "app-1".to_string(),
             "app-2".to_string(),
@@ -695,7 +694,8 @@ mod tests {
             vec!["app-2".to_string(), "app-9".to_string()]
         );
         // Nothing missing, and an empty start set, both report none.
-        assert!(missing_preset_app_ids(&existing, &existing).is_empty());
+        let present = vec!["app-1".to_string(), "app-3".to_string()];
+        assert!(missing_preset_app_ids(&present, &existing).is_empty());
         assert!(missing_preset_app_ids(&[], &existing).is_empty());
     }
 

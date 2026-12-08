@@ -1541,7 +1541,7 @@ impl Launcher {
             return;
         }
 
-        self.spawn_direct(id, &cfg.name.clone(), exe, &args, working_dir, logger);
+        self.spawn_direct(id, &cfg.name, exe, &args, working_dir, logger);
         if self.processes.contains_key(&id) {
             self.app_instance_ports.insert(id, cfg.port);
         }

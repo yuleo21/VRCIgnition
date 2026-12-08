@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -200,15 +200,18 @@ pub struct OscRelayApp {
     tray_channel: Arc<TrayChannel>,
     // Latched by update() when it acts on the channel's exit flag,
     // and by the self-update hand-off, so the close handler knows
-    // the close now reaching it is a real exit, not a hide.
-    allow_exit: AtomicBool,
+    // the close now reaching it is a real exit, not a hide. Plain
+    // bools, not atomics: the app lives on the UI thread alone —
+    // the tray thread talks through tray_channel, never through
+    // these fields.
+    allow_exit: bool,
     // True while the main window is hidden into the tray: set by the
     // close handler when it hides the window, cleared when the
     // window is shown again (the tray Show poll, or the tray-lost
     // recovery in update()). If the tray thread dies while this is
     // set, update() shows the window again, so the app is never left
     // running with no way to reach it.
-    window_hidden: AtomicBool,
+    window_hidden: bool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
     new_folder_text: String,
@@ -452,8 +455,8 @@ impl OscRelayApp {
             cached_advertised_ip,
             tray: None,
             tray_channel: Arc::new(TrayChannel::new()),
-            allow_exit: AtomicBool::new(false),
-            window_hidden: AtomicBool::new(false),
+            allow_exit: false,
+            window_hidden: false,
             pending_conflict: None,
             fallback_ephemeral_port: None,
             new_folder_text: String::new(),
@@ -908,13 +911,16 @@ impl OscRelayApp {
             cfg.port = self.next_available_port();
         }
         if cfg.id.trim().is_empty() {
-            let mut existing: Vec<DestinationConfig> =
-                self.destinations.iter().map(|d| d.config.clone()).collect();
+            let mut existing: Vec<&str> = self
+                .destinations
+                .iter()
+                .map(|d| d.config.id.as_str())
+                .collect();
             // The undo stack keeps its ids; do not hand one of those
             // ids to a new app, or a later undo would restore a
             // duplicate.
             for (snapshot, _) in &self.deleted_stack {
-                existing.push(snapshot.clone());
+                existing.push(snapshot.id.as_str());
             }
             cfg.id = config::fresh_destination_id(&existing);
         }
@@ -1042,10 +1048,10 @@ impl OscRelayApp {
         // Start-set ids that no longer name an app are logged, not
         // dropped silently: they can linger between an app's removal
         // and the next save, or come from a hand-edited config.
-        let existing_ids: Vec<String> = self
+        let existing_ids: Vec<&str> = self
             .destinations
             .iter()
-            .map(|d| d.config.id.clone())
+            .map(|d| d.config.id.as_str())
             .collect();
         let missing = missing_preset_app_ids(&profile.app_ids, &existing_ids);
         if !missing.is_empty() {
@@ -1232,8 +1238,6 @@ impl OscRelayApp {
     }
 
     fn handle_dropped_files(&mut self, dropped_files: Vec<egui::DroppedFile>) {
-        let mut changed = false;
-
         for file in dropped_files {
             let Some(path) = file.path else {
                 continue;
@@ -1248,18 +1252,14 @@ impl OscRelayApp {
             // dropped app then shared one id, so the preset editor's
             // per-app checkboxes (keyed on the config id) all
             // toggled together.
+            // add_destination already syncs the relay targets and
+            // marks the config dirty for each app it adds.
             let cfg = destination_from_file(&path, self.next_available_port());
             self.add_destination(cfg);
             self.logger.push(i18n::tf(
                 "log.app.added_app",
                 &[("name", &stem), ("path", &path_str)],
             ));
-            changed = true;
-        }
-
-        if changed {
-            self.sync_relay_targets();
-            self.mark_config_dirty();
         }
     }
 
@@ -1536,9 +1536,9 @@ impl eframe::App for OscRelayApp {
         // already set when this frame's close request is judged.
         if should_act_on_exit_request(
             self.tray_channel.exit_requested.load(Ordering::SeqCst),
-            self.allow_exit.load(Ordering::SeqCst),
+            self.allow_exit,
         ) {
-            self.allow_exit.store(true, Ordering::SeqCst);
+            self.allow_exit = true;
             // The tray thread runs the whole exit foreground
             // sequence itself when the Exit is picked from the
             // hidden state (see tray.rs): it activates the
@@ -1558,7 +1558,7 @@ impl eframe::App for OscRelayApp {
             .show_requested
             .swap(false, Ordering::SeqCst)
         {
-            self.window_hidden.store(false, Ordering::SeqCst);
+            self.window_hidden = false;
             self.logger.set_repaint_enabled(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             // The tray thread already unhid the window and tried
@@ -1598,8 +1598,8 @@ impl eframe::App for OscRelayApp {
                 }
             }
             self.logger.push(i18n::t("log.app.tray_lost"));
-            if self.window_hidden.load(Ordering::SeqCst) {
-                self.window_hidden.store(false, Ordering::SeqCst);
+            if self.window_hidden {
+                self.window_hidden = false;
                 self.logger.set_repaint_enabled(true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1618,7 +1618,7 @@ impl eframe::App for OscRelayApp {
         // retained. A tray-menu Exit has allow_exit latched above and
         // remains a real exit; without a live tray there is no handoff.
         if ctx.input(|i| i.viewport().close_requested()) {
-            let allow_exit = self.allow_exit.load(Ordering::SeqCst);
+            let allow_exit = self.allow_exit;
             let hide = close_should_hide(
                 self.config.minimize_to_tray,
                 self.tray_available(),
@@ -1676,7 +1676,7 @@ impl eframe::App for OscRelayApp {
                     crate::tray::request_foreground_handoff(&self.tray_channel);
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    self.window_hidden.store(true, Ordering::SeqCst);
+                    self.window_hidden = true;
                     self.logger.set_repaint_enabled(false);
                     if !self.tray_hide_notice_logged {
                         self.tray_hide_notice_logged = true;
