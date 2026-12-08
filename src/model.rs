@@ -201,7 +201,7 @@ mod tests {
         assert_eq!(
             compute_automation_summary(&cfg),
             "Connect HMD Start, Stop SteamVR Start, \
-                 Start VRChat Start, Exit VRChat Stop"
+                 Start VRChat (detected) Start, Stop VRChat Stop"
         );
     }
 
