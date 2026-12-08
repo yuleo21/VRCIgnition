@@ -952,7 +952,7 @@ mod tests {
                                 .id_salt("apps_scroll")
                                 .auto_shrink([false, false])
                                 .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                                 )
                                 .show(ui, |ui| {
                                     let origin = ui.max_rect().min;

@@ -177,8 +177,9 @@ row is its settled stored natural width):
 At the starting widths — the cards column at the even split,
 632 px at the default window size — every card fits without
 horizontal scrolling, and an app row needs only a small
-sideways scroll at most. The per-column horizontal bars stay
-as the safety net for anything wider.
+sideways scroll at most. The per-column horizontal bars are
+the safety net for anything wider, and each appears only
+when the content actually overflows its column.
 
 ## No stacked fallback
 
@@ -242,9 +243,11 @@ entry's fields sit at their minimums by construction.
 
 ## Scrolling inside the columns
 
-Each column scrolls in both directions, and both scroll bars are
-always shown — the horizontal bar sits at the bottom of each
-column. Content wider than its column is reached by scrolling that
+Each column scrolls in both directions. A scroll bar shows only
+when the content overflows in its direction — the horizontal bar
+sits at the bottom of a column only while something is wider than
+that column, and a column whose content fits shows no bar at all.
+Content wider than its column is reached by scrolling that
 column sideways; after the verticalization above, that is the
 exception rather than the rule.
 

@@ -2752,10 +2752,11 @@ impl OscRelayApp {
             // the list's minimum is never given up to the
             // divider. The apps list takes what remains on the
             // right. Each column scrolls on its own in both
-            // directions, with both bars always shown: content
-            // wider than its column is reached by scrolling
-            // sideways instead of being clipped at the column's
-            // edge.
+            // directions, and a bar shows only when the content
+            // overflows in that direction: content wider than
+            // its column is reached by scrolling sideways
+            // instead of being clipped at the column's edge,
+            // and a column whose content fits shows no bar.
             // Both columns share COLUMN_INNER_MARGIN inside
             // them: this panel's frame is the usual side
             // panel frame with its horizontal margin pinned
@@ -2774,7 +2775,7 @@ impl OscRelayApp {
                         .id_salt("side_scroll")
                         .auto_shrink([false, false])
                         .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                         )
                         .show(ui, |ui| {
                             self.show_side_cards(
@@ -2804,7 +2805,7 @@ impl OscRelayApp {
                         .id_salt("apps_scroll")
                         .auto_shrink([false, false])
                         .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                         )
                         .show(ui, |ui| {
                             self.show_apps_section(
