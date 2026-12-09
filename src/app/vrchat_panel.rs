@@ -148,13 +148,34 @@ impl OscRelayApp {
         }
 
         ui.label(i18n::t("vrchat.launcher_label"));
-        ui.horizontal(|ui| {
+        // The row is laid out in a strip as wide as the wider
+        // of the available width and the row's natural width
+        // (measured on an earlier frame and kept on the app),
+        // the same treatment as the app rows: Browse anchors
+        // to the right edge with a right-to-left layout, which
+        // in a strip narrower than the natural width would keep
+        // placing leftwards past the strip's left edge — inside
+        // the side column's scroll area that region is left of
+        // the content origin, where no scroll offset can bring
+        // it back. In a strip at least the natural width the
+        // layout is the natural one, and a wider strip only
+        // grows the path field.
+        let strip_width = ui.available_width().max(self.vrchat_path_natural_width);
+        let strip_rect = egui::Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(strip_width, ui.available_height()),
+        );
+        let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(strip_rect));
+        let mut browse_width = 0.0_f32;
+        let row = strip_ui.horizontal(|ui| {
             // Browse anchors to the right edge and the path
             // field takes the width that remains (at least its
             // minimum), so the line's width follows the card
             // instead of a fixed field width setting it.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(i18n::t("common.browse")).clicked() {
+                let browse_resp = ui.button(i18n::t("common.browse"));
+                browse_width = browse_resp.rect.width();
+                if browse_resp.clicked() {
                     if let Some(path) =
                         pick_file_dialog(self.tray_channel.main_hwnd.load(Ordering::SeqCst))
                     {
@@ -178,6 +199,18 @@ impl OscRelayApp {
                 }
             });
         });
+        ui.allocate_rect(row.response.rect, egui::Sense::hover());
+        // The row's natural width: Browse at its own width, the
+        // path field at its minimum, and the gap between them.
+        // A changed measurement asks for a repaint, so a row
+        // first drawn in a too-narrow column is laid out again
+        // at its natural width on the next frame instead of
+        // staying spilled.
+        let natural = browse_width + ui.spacing().item_spacing.x + 120.0;
+        if (natural - self.vrchat_path_natural_width).abs() > 0.5 {
+            self.vrchat_path_natural_width = natural;
+            ui.ctx().request_repaint();
+        }
         let override_missing = self.vrchat_override_missing;
         let target_text = match &self.detected_vrchat_exe {
             Some(exe) => {

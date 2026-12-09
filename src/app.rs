@@ -329,6 +329,12 @@ pub struct OscRelayApp {
     // share or a spun-down disk would stall the UI on every mouse
     // move).
     vrchat_override_missing: bool,
+    // The launcher path row's natural width, measured on an
+    // earlier frame: the row is laid out in a strip at least
+    // this wide (see show_vrchat_controls), so its
+    // right-to-left layout never spills past the side column's
+    // scroll origin when the divider squeezes the column.
+    vrchat_path_natural_width: f32,
     last_vrchat_running: bool,
     // Delayed trigger actions (SPEC 2.4) waiting for their
     // deadline, and the clock they are scheduled against: the
@@ -587,6 +593,7 @@ impl OscRelayApp {
             vrchat_editor,
             detected_vrchat_exe,
             vrchat_override_missing,
+            vrchat_path_natural_width: 0.0,
             last_vrchat_running: false,
             trigger_scheduler: TriggerScheduler::new(),
             started_at: Instant::now(),
