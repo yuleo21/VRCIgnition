@@ -43,8 +43,10 @@ impl OscRelayApp {
             self.show_launch_presets(ui, config_dirty, profile_actions);
         });
         card(ui, Some(i18n::t("card.settings")), |ui| {
+            self.show_update_banner(ui);
             self.show_settings_controls(ui);
             self.show_update_controls(ui);
+            self.show_quit_row(ui);
         });
     }
 
@@ -286,6 +288,12 @@ impl OscRelayApp {
     /// language, the advanced block, the exit, login, and tray
     /// toggles, and the config file path.
     fn show_settings_controls(&mut self, ui: &mut egui::Ui) {
+        // The card's contents are grouped by nature: first
+        // the behavior the user steers day to day, then the
+        // set-once details. The update controls and the Quit
+        // button follow in their own functions (the banner
+        // is shown above this, at the card's top).
+        ui.label(egui::RichText::new(i18n::t("settings.group_operation")).strong());
         ui.horizontal(|ui| {
             if ui
                 .checkbox(
@@ -298,74 +306,6 @@ impl OscRelayApp {
                 self.mark_config_dirty();
             }
         });
-
-        // The UI language (SPEC 2.12): Auto follows the
-        // system, the other two fix the language. The change
-        // applies immediately and is persisted as the
-        // setting itself ("auto" / "en" / "ja"). The two
-        // fixed options are language names in their own
-        // script, not localized text, so the selector stays
-        // readable in either UI language.
-        ui.horizontal(|ui| {
-            ui.label(i18n::t("settings.language"));
-            let current = match self.config.ui_language.as_str() {
-                "en" => "en",
-                "ja" => "ja",
-                _ => "auto",
-            };
-            let mut selected = current;
-            egui::ComboBox::from_id_salt("ui_language_selector")
-                .selected_text(match current {
-                    "en" => "English",
-                    "ja" => "日本語",
-                    _ => i18n::t("settings.language_auto"),
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut selected, "auto", i18n::t("settings.language_auto"));
-                    ui.selectable_value(&mut selected, "en", "English");
-                    ui.selectable_value(&mut selected, "ja", "日本語");
-                });
-            if selected != current {
-                self.config.ui_language = selected.to_string();
-                let resolved =
-                    i18n::resolve_language(Some(selected), None, platform::os_is_japanese());
-                i18n::set_language(resolved);
-                self.mark_config_dirty();
-            }
-        });
-
-        egui::CollapsingHeader::new(i18n::t("settings.advanced"))
-            .id_salt("advanced_settings")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.config.auto_oscquery_fallback,
-                            i18n::t("settings.auto_fallback"),
-                        )
-                        .on_hover_text(i18n::t("settings.auto_fallback_hover"))
-                        .changed()
-                    {
-                        self.mark_config_dirty();
-                    }
-                });
-                ui.label(i18n::t("settings.advertised_override"));
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.config.advertised_address_override)
-                            .desired_width(120.0)
-                            .hint_text(i18n::t("settings.advertised_override_hint")),
-                    );
-                    let resp = resp.on_hover_text(i18n::t("settings.advertised_override_hover"));
-                    if resp.changed() {
-                        self.mark_config_dirty();
-                    }
-                    if resp.lost_focus() {
-                        self.refresh_advertised_ip();
-                    }
-                });
-            });
 
         // One toggle per line: the four used to share one
         // horizontal run, which set the card's natural width.
@@ -474,6 +414,75 @@ impl OscRelayApp {
             });
         }
 
+        ui.label(egui::RichText::new(i18n::t("settings.group_setup")).strong());
+        // The UI language (SPEC 2.12): Auto follows the
+        // system, the other two fix the language. The change
+        // applies immediately and is persisted as the
+        // setting itself ("auto" / "en" / "ja"). The two
+        // fixed options are language names in their own
+        // script, not localized text, so the selector stays
+        // readable in either UI language.
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("settings.language"));
+            let current = match self.config.ui_language.as_str() {
+                "en" => "en",
+                "ja" => "ja",
+                _ => "auto",
+            };
+            let mut selected = current;
+            egui::ComboBox::from_id_salt("ui_language_selector")
+                .selected_text(match current {
+                    "en" => "English",
+                    "ja" => "日本語",
+                    _ => i18n::t("settings.language_auto"),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, "auto", i18n::t("settings.language_auto"));
+                    ui.selectable_value(&mut selected, "en", "English");
+                    ui.selectable_value(&mut selected, "ja", "日本語");
+                });
+            if selected != current {
+                self.config.ui_language = selected.to_string();
+                let resolved =
+                    i18n::resolve_language(Some(selected), None, platform::os_is_japanese());
+                i18n::set_language(resolved);
+                self.mark_config_dirty();
+            }
+        });
+
+        egui::CollapsingHeader::new(i18n::t("settings.advanced"))
+            .id_salt("advanced_settings")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.config.auto_oscquery_fallback,
+                            i18n::t("settings.auto_fallback"),
+                        )
+                        .on_hover_text(i18n::t("settings.auto_fallback_hover"))
+                        .changed()
+                    {
+                        self.mark_config_dirty();
+                    }
+                });
+                ui.label(i18n::t("settings.advertised_override"));
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.config.advertised_address_override)
+                            .desired_width(120.0)
+                            .hint_text(i18n::t("settings.advertised_override_hint")),
+                    );
+                    let resp = resp.on_hover_text(i18n::t("settings.advertised_override_hover"));
+                    if resp.changed() {
+                        self.mark_config_dirty();
+                    }
+                    if resp.lost_focus() {
+                        self.refresh_advertised_ip();
+                    }
+                });
+            });
+
         // The config path is long; it gets its own line, with
         // the open-folder button under it.
         ui.label(
@@ -499,8 +508,8 @@ impl OscRelayApp {
     }
 
     /// The version lines with the manual update check and
-    /// the auto-check toggle, and the update banner below
-    /// them.
+    /// the auto-check toggle. (The update banner itself is
+    /// show_update_banner, at the card's top.)
     fn show_update_controls(&mut self, ui: &mut egui::Ui) {
         // Version and the manual update check (SPEC 2.11).
         ui.horizontal(|ui| {
@@ -537,21 +546,15 @@ impl OscRelayApp {
             {
                 self.mark_config_dirty();
             }
-            ui.separator();
-            // The permanent escape hatch: an app that can hide
-            // into the tray must always be quittable from its
-            // own window, even if the tray icon is unusable. It
-            // sets the same exit flag the tray menu sets; the
-            // poll at the top of update() turns it into a real
-            // exit on the next frame.
-            if ui.button(i18n::t("settings.quit")).clicked() {
-                self.tray_channel
-                    .exit_requested
-                    .store(true, Ordering::SeqCst);
-                ui.ctx().request_repaint();
-            }
         });
 
+    }
+
+    /// The update banner (SPEC 2.11), shown at the top of
+    /// the settings card: an available update is the one
+    /// thing in the card that asks for a decision, so it
+    /// does not sit under the set-once details.
+    fn show_update_banner(&mut self, ui: &mut egui::Ui) {
         // The update banner (SPEC 2.11): an available update,
         // a download in progress, or the installer hand-off.
         // Snapshotted first: the buttons mutate the state.
@@ -627,6 +630,24 @@ impl OscRelayApp {
             }
             UpdateBanner::None => {}
         }
+    }
+
+    /// The Quit button on its own row at the bottom of the
+    /// settings card: the permanent escape hatch — an app
+    /// that can hide into the tray must always be quittable
+    /// from its own window, even if the tray icon is
+    /// unusable. It sets the same exit flag the tray menu
+    /// sets; the poll at the top of update() turns it into
+    /// a real exit on the next frame.
+    fn show_quit_row(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(i18n::t("settings.quit")).clicked() {
+                self.tray_channel
+                    .exit_requested
+                    .store(true, Ordering::SeqCst);
+                ui.ctx().request_repaint();
+            }
+        });
     }
 
     /// The listen-port conflict banner, while a conflict is

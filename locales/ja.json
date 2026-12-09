@@ -236,6 +236,8 @@
   "settings.auto_start_relay": "起動時に中継を自動で開始",
   "settings.auto_start_relay_hover": "アプリの起動時に中継を開始します",
   "settings.config_path": "設定ファイル: {path}",
+  "settings.group_operation": "動作",
+  "settings.group_setup": "詳細と情報",
   "settings.language": "言語",
   "settings.language_auto": "自動",
   "settings.minimize_to_tray": "閉じたらトレイに最小化",

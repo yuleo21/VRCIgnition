@@ -429,6 +429,8 @@ pub const KEYS: &[&str] = &[
     "settings.auto_start_relay",
     "settings.auto_start_relay_hover",
     "settings.config_path",
+    "settings.group_operation",
+    "settings.group_setup",
     "settings.language",
     "settings.language_auto",
     "settings.minimize_to_tray",

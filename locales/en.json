@@ -236,6 +236,8 @@
   "settings.auto_start_relay": "Start Relay automatically on launch",
   "settings.auto_start_relay_hover": "Start Relay when the app launches",
   "settings.config_path": "Config file: {path}",
+  "settings.group_operation": "Behavior",
+  "settings.group_setup": "Details and info",
   "settings.language": "Language",
   "settings.language_auto": "Auto",
   "settings.minimize_to_tray": "Minimize to tray on close",
