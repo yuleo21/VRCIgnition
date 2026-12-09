@@ -271,7 +271,8 @@ pub struct OscRelayApp {
     // frame so a slow launch cannot stall the UI for the rest of them.
     pending_launch_ids: std::collections::VecDeque<u64>,
     // What the end of the current window means (see CloseIntent).
-    // Defaults to Exit, so a window that ends for any other
+    // Defaults to Exit — and attach_window restores that default
+    // for every new window — so a window that ends for any other
     // reason — an OS shutdown, an eframe failure — still takes
     // the full exit path. A close-to-background transition
     // intentionally leaves managed apps alive; ordinary Exit
@@ -626,6 +627,15 @@ impl OscRelayApp {
     /// background loop, so the watcher starting here leaves no
     /// gap.)
     pub fn attach_window(&mut self, cc: &eframe::CreationContext<'_>) {
+        // Every window starts from the default intent: the
+        // previous window's close may have set Background, and
+        // that decision belonged to that window's close alone.
+        // Left standing, it would send this window's real exits
+        // — a self-update hand-off, a tray Exit, a close with
+        // minimize-to-tray off — into a background phase instead
+        // of shutting down. logic() sets Background again when
+        // this window's own close earns it.
+        self.close_intent = CloseIntent::Exit;
         self.logger.set_egui_ctx(cc.egui_ctx.clone());
         // Fonts go in after the logger and the locale exist, so
         // a skipped (unparsable) candidate can be logged in the
