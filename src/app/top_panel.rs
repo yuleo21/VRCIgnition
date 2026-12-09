@@ -63,7 +63,9 @@ impl OscRelayApp {
                 !is_relay_running,
                 egui::TextEdit::singleline(&mut self.listen_port_text).desired_width(64.0),
             );
-            let port_resp = port_resp.on_hover_text(i18n::t("top.listen_port_hover"));
+            let port_resp = port_resp
+                .on_hover_text(i18n::t("top.listen_port_hover"))
+                .on_disabled_hover_text(i18n::t("top.listen_port_disabled_hover"));
             if port_resp.changed() {
                 let normalized = crate::normalize_fullwidth_digits(&self.listen_port_text);
                 if normalized != self.listen_port_text {
@@ -400,7 +402,9 @@ impl OscRelayApp {
                         ),
                     )
                     .on_hover_text(i18n::t("settings.start_headless_on_login_hover"))
-                    .on_disabled_hover_text(i18n::t("settings.start_headless_on_login_hover"));
+                    .on_disabled_hover_text(i18n::t(
+                        "settings.start_headless_on_login_disabled_hover",
+                    ));
                 if headless_login_resp.changed() {
                     // Start-on-login is on here (the checkbox is
                     // disabled otherwise), so this rewrites the
