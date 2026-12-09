@@ -256,6 +256,8 @@
   "stage.waiting": "VRChat が探しに来るのを待っています",
   "top.connected_method": "接続済み（{method}）",
   "top.flow": "VRChat → {listen} → VRC Ignition → 各アプリ: {targets}",
+  "top.flow_duplicate": "{port} が {count} つのアプリで重なっています",
+  "top.flow_fallback": "VRChat → 自動（{port}）→ VRC Ignition → 各アプリ: {targets}",
   "top.hmd": "HMD",
   "top.listen_port": "中継の受信ポート",
   "top.listen_port_hover": "VRChat が OSC を送るポートです（既定は 9001）。中継はここで受けて、下のアプリへ転送します。VRChat 自身の受信ポートは 9000 です",

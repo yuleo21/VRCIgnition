@@ -449,6 +449,8 @@ pub const KEYS: &[&str] = &[
     "stage.waiting",
     "top.connected_method",
     "top.flow",
+    "top.flow_duplicate",
+    "top.flow_fallback",
     "top.hmd",
     "top.listen_port",
     "top.listen_port_hover",

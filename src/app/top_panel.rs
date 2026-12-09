@@ -155,7 +155,12 @@ impl OscRelayApp {
 
         // The port relationship in one line, with the
         // current numbers: the hovers used to be the only
-        // place that explained which port is whose.
+        // place that explained which port is whose. In
+        // fallback mode the receive side is the ephemeral
+        // port the fallback actually bound — VRChat sends
+        // there, not to the configured listen port, which
+        // another process holds — so the line names that
+        // port as the automatic one instead.
         let mut target_ports: Vec<u16> = self
             .destinations
             .iter()
@@ -163,6 +168,21 @@ impl OscRelayApp {
             .map(|d| d.config.port)
             .collect();
         target_ports.sort_unstable();
+        // Ports more than one target app shares, counted
+        // before the list is deduplicated for the flow line:
+        // packets sent to a shared port reach every app on
+        // it, which the deduplicated list alone would hide.
+        let mut shared_ports: Vec<(u16, usize)> = Vec::new();
+        {
+            let mut rest = target_ports.as_slice();
+            while let Some((&port, tail)) = rest.split_first() {
+                let count = 1 + tail.iter().take_while(|&&p| p == port).count();
+                if count > 1 {
+                    shared_ports.push((port, count));
+                }
+                rest = &tail[count - 1..];
+            }
+        }
         target_ports.dedup();
         let targets = if target_ports.is_empty() {
             i18n::t("common.none").to_string()
@@ -173,16 +193,34 @@ impl OscRelayApp {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        ui.label(
-            egui::RichText::new(i18n::tf(
+        let flow_text = if is_relay_running && relay_mode == Some(RelayMode::OscQueryFallback) {
+            let ephemeral = self
+                .fallback_ephemeral_port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            i18n::tf(
+                "top.flow_fallback",
+                &[("port", &ephemeral), ("targets", &targets)],
+            )
+        } else {
+            i18n::tf(
                 "top.flow",
                 &[
                     ("listen", &self.config.listen_port.to_string()),
                     ("targets", &targets),
                 ],
-            ))
-            .weak(),
-        );
+            )
+        };
+        ui.label(egui::RichText::new(flow_text).weak());
+        for (port, count) in &shared_ports {
+            ui.label(
+                egui::RichText::new(i18n::tf(
+                    "top.flow_duplicate",
+                    &[("port", &port.to_string()), ("count", &count.to_string())],
+                ))
+                .color(status_color(ui, Status::Warning)),
+            );
+        }
 
         ui.horizontal(|ui| {
             ui.label(i18n::t("top.hmd"));
