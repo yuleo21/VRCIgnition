@@ -224,6 +224,36 @@ impl OscRelayApp {
             );
         }
 
+        // States the user can act on, which used to exist
+        // only as log lines: while any of these holds, the
+        // relay is running but nothing can arrive, or no app
+        // below can receive it. They sit in the card, where
+        // the user is already looking, and clear themselves
+        // once the state changes.
+        if is_relay_running {
+            let warn = status_color(ui, Status::Warning);
+            let no_packets = self.relay_start_mark.is_some_and(|(started, mark_rx)| {
+                started.elapsed() >= std::time::Duration::from_secs(30)
+                    && self.relay.stats().rx() == mark_rx
+            });
+            if no_packets {
+                ui.colored_label(warn, i18n::t("top.no_packets_hint"));
+            }
+            let has_target = self
+                .destinations
+                .iter()
+                .any(|d| d.config.use_osc && d.config.enabled);
+            if !has_target {
+                ui.colored_label(warn, i18n::t("top.no_targets_hint"));
+            }
+        }
+        if self.config.listen_port == 9000 {
+            ui.colored_label(
+                status_color(ui, Status::Warning),
+                i18n::t("top.stale_port_hint"),
+            );
+        }
+
         ui.horizontal(|ui| {
             ui.label(i18n::t("top.hmd"));
             if hmd_status.hmd_connected {
