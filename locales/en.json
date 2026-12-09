@@ -36,7 +36,7 @@
   "conflict.text": "Port {port} is used by {owner}. As-is, what VRChat sends will also reach that app.",
   "conflict.title": "The listen port is already in use",
   "conflict.fallback_note": "With the fallback, the relay starts on a different free port. You can also close the other app, or change the listen port above and press \"Start Relay\" again.",
-  "conflict.use_fallback": "Use OSCQuery fallback",
+  "conflict.use_fallback": "Start with OSCQuery fallback",
   "ctx.hmd_connect": "Connect HMD",
   "ctx.hmd_disconnect": "Disconnect HMD",
   "ctx.preset": "Launch preset {name}",
