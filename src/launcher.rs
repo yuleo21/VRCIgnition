@@ -1023,11 +1023,20 @@ pub struct Launcher {
     /// did not record has no entry here either.
     vrchat_instance_origins: HashMap<u64, VrchatLaunchOrigin>,
     /// The panel rows for the tracked VRChat instances, rebuilt
-    /// when the tracking state changes (see
-    /// refresh_vrchat_instances_cache). The panel reads this
-    /// snapshot, so a redraw neither rebuilds the rows nor scans
-    /// the desktop windows for each row's window check.
+    /// on the first read after the tracking state changes (see
+    /// vrchat_instances_dirty). The panel reads this snapshot,
+    /// so a redraw neither rebuilds the rows nor scans the
+    /// desktop windows for each row's window check.
     vrchat_instances_cache: Vec<VrchatInstanceInfo>,
+    /// Whether the tracking state changed since the instances
+    /// cache was last built. The state-change sites set this
+    /// instead of rebuilding: the rebuild runs a window scan
+    /// per instance, and the exit poll changes state every
+    /// 250 ms while VRChat runs, so rebuilding there rebuilt
+    /// the cache — and scanned — at that rate even in
+    /// background mode, where nothing ever reads it. Starts
+    /// set, so the first read builds the cache.
+    vrchat_instances_dirty: bool,
     /// The OSC port each tracked app instance was started with,
     /// by tracking id: the destination's port at its start time,
     /// which the config may have moved away from since. Removed
@@ -1055,6 +1064,7 @@ impl Default for Launcher {
             vrchat_instance_numbers: HashMap::new(),
             vrchat_instance_origins: HashMap::new(),
             vrchat_instances_cache: Vec::new(),
+            vrchat_instances_dirty: true,
             app_instance_ports: HashMap::new(),
             next_vrchat_instance_id: u64::MAX - 1,
         }
@@ -1125,19 +1135,24 @@ impl Launcher {
     /// The tracked VRChat instances, in launch order, as the
     /// panel lists them: one row per instance, with the facts
     /// its row shows and the id its Stop acts on. This returns
-    /// the cached snapshot (see refresh_vrchat_instances_cache),
-    /// so reading it — the panel does so on every redraw — costs
-    /// one clone of the cached rows and no window scan.
-    pub fn vrchat_instances(&self) -> Vec<VrchatInstanceInfo> {
-        self.vrchat_instances_cache.clone()
+    /// the cached snapshot, rebuilding it first when a
+    /// state-change site marked it dirty, so reading it — the
+    /// panel does so on every redraw — costs a window scan only
+    /// on the first read after a change, and nothing at all
+    /// while the state is unchanged.
+    pub fn vrchat_instances(&mut self) -> &[VrchatInstanceInfo] {
+        if self.vrchat_instances_dirty {
+            self.refresh_vrchat_instances_cache();
+        }
+        &self.vrchat_instances_cache
     }
 
     /// Rebuilds the cached panel rows from the current tracking
     /// state: one row per instance, in launch order, with each
     /// row's window check done here. Instance-order entries whose
-    /// instance is gone (not yet pruned) are skipped. Called
-    /// wherever the tracking state changes: the exit poll, a
-    /// launch, a stop, an adoption, and a handoff mark.
+    /// instance is gone (not yet pruned) are skipped. Runs only
+    /// from vrchat_instances, on the first read after a
+    /// state-change site marked the cache dirty.
     fn refresh_vrchat_instances_cache(&mut self) {
         let rows: Vec<VrchatInstanceInfo> = self
             .vrchat_instance_order
@@ -1173,6 +1188,7 @@ impl Launcher {
             })
             .collect();
         self.vrchat_instances_cache = rows;
+        self.vrchat_instances_dirty = false;
     }
 
     /// Brings the game window of exactly the instance tracked
@@ -1461,7 +1477,7 @@ impl Launcher {
             }
         }
 
-        self.refresh_vrchat_instances_cache();
+        self.vrchat_instances_dirty = true;
     }
 
     /// The tracked name of an entry, for log lines written where
@@ -1643,7 +1659,7 @@ impl Launcher {
             return;
         }
         self.launch_vrchat_tracked(entry_id, exe, args, ports, origin, game_pids, logger);
-        self.refresh_vrchat_instances_cache();
+        self.vrchat_instances_dirty = true;
     }
 
     /// Spawns one VRChat instance and tracks it. The tracking id
@@ -1890,7 +1906,7 @@ impl Launcher {
                     elevated: false,
                 },
             );
-            self.refresh_vrchat_instances_cache();
+            self.vrchat_instances_dirty = true;
             Ok(())
         }
         #[cfg(not(windows))]
@@ -1931,7 +1947,7 @@ impl Launcher {
         for (id, name) in targets {
             self.stop(id, &name, logger);
         }
-        self.refresh_vrchat_instances_cache();
+        self.vrchat_instances_dirty = true;
     }
 
     /// Stops one tracked process. Returns true when the app ended
@@ -2029,7 +2045,7 @@ impl Launcher {
             "log.launcher.stopped",
             &[("name", &display_name), ("path", &adoption.game_exe)],
         ));
-        self.refresh_vrchat_instances_cache();
+        self.vrchat_instances_dirty = true;
         true
     }
 
@@ -2048,7 +2064,7 @@ impl Launcher {
             } else {
                 match self.begin_graceful_stop(target, name, logger) {
                     GracefulBegin::AlreadyExited | GracefulBegin::Waiting => {
-                        self.refresh_vrchat_instances_cache();
+                        self.vrchat_instances_dirty = true;
                         return true;
                     }
                     GracefulBegin::Unavailable => {}
@@ -2164,7 +2180,7 @@ impl Launcher {
             }
             break;
         }
-        self.refresh_vrchat_instances_cache();
+        self.vrchat_instances_dirty = true;
     }
 
     /// The hard stop every entry except VRChat gets, and VRChat's
@@ -2230,7 +2246,7 @@ impl Launcher {
             self.vrchat_graceful_stops.retain(|s| s.id != id);
             self.forget_instance_records(id);
         }
-        self.refresh_vrchat_instances_cache();
+        self.vrchat_instances_dirty = true;
         stopped
     }
 }
@@ -3391,7 +3407,8 @@ mod tests {
             instances[0].has_window
         ));
         let lines = logger.snapshot().len();
-        assert!(!launcher.show_vrchat_instance_window(instances[0].id, &logger));
+        let instance_id = instances[0].id;
+        assert!(!launcher.show_vrchat_instance_window(instance_id, &logger));
         assert_eq!(logger.snapshot().len(), lines);
         launcher.stop_all(&logger);
     }
