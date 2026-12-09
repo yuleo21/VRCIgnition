@@ -13,10 +13,6 @@ pub(super) struct DestinationUiActions {
     pub(super) move_up: bool,
     pub(super) move_down: bool,
     pub(super) test_packet: bool,
-    /// Set when the port field's text was restored on focus
-    /// loss because it did not parse: the caller logs the
-    /// message, since the row has no logger.
-    pub(super) port_revert_notice: Option<String>,
     /// The Automation draft was applied this frame: the caller
     /// drops the app's waiting trigger actions and re-baselines
     /// its condition rules (SPEC 2.4).
@@ -37,7 +33,6 @@ impl Default for DestinationUiActions {
             move_up: false,
             move_down: false,
             test_packet: false,
-            port_revert_notice: None,
             automation_applied: false,
             rect: egui::Rect::NOTHING,
         }
@@ -329,24 +324,16 @@ pub(super) fn show_destination(
                                     }
                                 }
                             }
-                            if port_resp.lost_focus() {
-                                let restored = entry.config.port.to_string();
-                                if entry.port_text != restored {
-                                    actions.port_revert_notice = Some(i18n::tf(
-                                        "log.app.port_input_restored",
-                                        &[("text", entry.port_text.as_str()), ("port", &restored)],
-                                    ));
-                                    entry.port_text = restored;
-                                }
-                            }
                             ui.min_rect().width()
                         })
                         .inner;
                     natural_inner = natural_inner.max(line_w);
                     // While the port text does not parse, say so in
-                    // words under the field: the restore on focus loss
-                    // is logged, but a line here is what the user sees
-                    // while they can still fix the input.
+                    // words under the field. The invalid text stays
+                    // in the field (only a valid value is saved), so
+                    // this note stays with it until it is fixed —
+                    // leaving the field no longer restores the old
+                    // value over what was typed.
                     if !port_text_valid(&entry.port_text) {
                         let hint = ui.label(
                             egui::RichText::new(i18n::t("common.port_invalid"))

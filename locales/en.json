@@ -88,7 +88,6 @@
   "log.app.memory_when_tray_hide": "window hidden to tray",
   "log.app.memory_when_background": "window closed, background mode starting",
   "log.app.memory_when_background_settled": "5 seconds after background mode started",
-  "log.app.port_input_restored": "\"{text}\" is not a port number, so the field was restored to {port}",
   "log.app.tray_icon_failed": "Minimize to tray is enabled, but the tray icon could not be created",
   "log.app.tray_lost": "Tray icon stopped responding, so minimize to tray was disabled; closing the window will exit",
   "log.app.tray_notice": "Showed the first-run tray notice",

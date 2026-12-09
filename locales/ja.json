@@ -88,7 +88,6 @@
   "log.app.memory_when_tray_hide": "トレイに隠れた時点",
   "log.app.memory_when_background": "ウィンドウを閉じてバックグラウンドへ移行した時点",
   "log.app.memory_when_background_settled": "バックグラウンド開始から5秒後",
-  "log.app.port_input_restored": "入力された「{text}」はポート番号ではないため、{port} に戻しました",
   "log.app.tray_icon_failed": "トレイに最小化は有効ですが、トレイアイコンを作成できませんでした",
   "log.app.tray_lost": "トレイアイコンが応答しなくなったため、トレイへの最小化を解除しました。ウィンドウを閉じると終了します",
   "log.app.tray_notice": "初回のトレイ通知を表示しました",

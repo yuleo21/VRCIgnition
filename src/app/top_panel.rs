@@ -79,17 +79,11 @@ impl OscRelayApp {
                 }
             }
             if port_resp.lost_focus() {
-                let restored = self.config.listen_port.to_string();
-                if self.listen_port_text != restored {
-                    self.logger.push(i18n::tf(
-                        "log.app.port_input_restored",
-                        &[
-                            ("text", self.listen_port_text.as_str()),
-                            ("port", &restored),
-                        ],
-                    ));
-                    self.listen_port_text = restored;
-                }
+                // The text is not restored to the saved value:
+                // invalid input stays in the field with its note
+                // under it until it is fixed (only a valid value
+                // is saved). The stale-port hint below is about
+                // the saved value, so it still runs here.
                 if let Some(hint) = config::stale_listen_port_hint(self.config.listen_port) {
                     self.logger.push(hint);
                 }

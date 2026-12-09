@@ -1395,9 +1395,6 @@ impl OscRelayApp {
             if actions.changed {
                 *config_dirty = true;
             }
-            if let Some(notice) = actions.port_revert_notice {
-                self.logger.push(notice);
-            }
             if actions.automation_applied {
                 // Applying replaced the app's automation settings:
                 // waiting actions built from the old values are

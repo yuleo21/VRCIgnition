@@ -275,7 +275,6 @@ pub const KEYS: &[&str] = &[
     "log.app.stopped_selected",
     "log.app.tray_create_failed",
     "log.app.tray_hidden",
-    "log.app.port_input_restored",
     "log.app.tray_icon_failed",
     "log.app.tray_lost",
     "log.app.background_deferred",
