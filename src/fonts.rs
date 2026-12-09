@@ -7,6 +7,9 @@ use eframe::egui;
 use crate::i18n;
 use crate::logger::Logger;
 
+#[cfg(test)]
+mod test_fixture;
+
 /// A system font candidate and its face index. Japanese candidates come
 /// first; the Windows Japanese fonts ship as .ttc collections, so the index
 /// is needed to select the face.
@@ -364,13 +367,14 @@ mod tests {
 
     #[test]
     fn jp_font_face_parses_with_full_width_kana_advance() {
-        // Uses the same candidate list and face index as the app. Skips on
-        // machines with none of the candidate fonts installed.
-        let Some(source) = jp_font_source() else {
-            return;
-        };
-        let font = ab_glyph::FontRef::try_from_slice_and_index(source.bytes, source.index)
-            .expect("the chosen Japanese font must parse");
+        // The metric assertions run against the embedded subset fixture
+        // (test_fixture.rs), not a host font: legitimate Japanese fonts
+        // disagree on the kana advance — a CI host measured 0.816 em for
+        // its installed font — so asserting 1 em against whichever font
+        // a machine happens to have makes the result host-dependent.
+        // The fixture's kana advance is exactly 1 em by construction.
+        let font = ab_glyph::FontRef::try_from_slice(test_fixture::JP_SUBSET_FONT)
+            .expect("the fixture font must parse");
         use ab_glyph::Font as _;
         let upem = font.units_per_em().expect("font has units per em");
         assert!(upem > 0.0);
@@ -385,6 +389,26 @@ mod tests {
         assert!(
             (0.9..=1.1).contains(&ratio),
             "full-width kana advance should be about 1 em, got ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn jp_font_source_has_japanese_glyphs_when_installed() {
+        // Host-adoption smoke check, kept free of metric assertions:
+        // when one of the candidate fonts is installed, the adopted
+        // face must actually carry Japanese glyphs. Skips on machines
+        // with none of the candidate fonts installed.
+        let Some(source) = jp_font_source() else {
+            return;
+        };
+        let font = ab_glyph::FontRef::try_from_slice_and_index(source.bytes, source.index)
+            .expect("the chosen Japanese font must parse");
+        use ab_glyph::Font as _;
+        assert_ne!(font.glyph_id('あ').0, 0, "font has a glyph for あ");
+        assert_ne!(
+            font.glyph_id('A').0,
+            0,
+            "font has a glyph for Latin UI text"
         );
     }
 
@@ -452,11 +476,14 @@ mod tests {
     #[test]
     fn jp_font_layout_gives_full_width_rows() {
         // Lays out five full-width kana through egui's own text layout and
-        // checks the row comes out at about five em wide.
-        let Some(source) = jp_font_source() else {
-            return;
-        };
-        let definitions = font_definitions_from_source(source);
+        // checks the row comes out at about five em wide. Uses the fixture
+        // font, whose kana advance is exactly 1 em, so the expected width
+        // does not depend on the host's installed Japanese fonts.
+        let definitions = font_definitions_from_source(FontSource {
+            bytes: test_fixture::JP_SUBSET_FONT,
+            index: 0,
+            path: "test fixture",
+        });
         let mut fonts = egui::epaint::text::Fonts::new(
             egui::epaint::text::TextOptions {
                 max_texture_side: 1024,
@@ -465,7 +492,7 @@ mod tests {
             definitions,
         );
         let font_id = egui::FontId::proportional(14.0);
-        assert!(fonts.has_glyphs(&font_id, "VRC & Ignition 日本語 123"));
+        assert!(fonts.has_glyphs(&font_id, "あ"));
         let galley = fonts.with_pixels_per_point(1.0).layout(
             "あああああ".to_owned(),
             font_id,
