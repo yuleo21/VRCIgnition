@@ -547,7 +547,6 @@ impl OscRelayApp {
                 self.mark_config_dirty();
             }
         });
-
     }
 
     /// The update banner (SPEC 2.11), shown at the top of
