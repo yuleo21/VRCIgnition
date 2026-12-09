@@ -506,16 +506,16 @@ pub(super) fn show_destination(
                         if summary_empty {
                             ui.label(i18n::t("row.auto_note"));
                         }
-                        // One source per pair of lines — its connect
-                        // setting, then its disconnect setting — instead
-                        // of a three-column grid whose rows ran the
-                        // row's full old width.
+                        // One line per event, named for its own
+                        // source: the HMD connects and disconnects,
+                        // SteamVR and VRChat start and stop — one
+                        // shared label used to assert both verbs
+                        // at once, so neither event was pinned.
                         egui::Grid::new((entry.id, "automation_grid"))
-                            .num_columns(3)
+                            .num_columns(2)
                             .spacing([8.0, 4.0])
                             .show(ui, |ui| {
-                                ui.label(i18n::t("row.hmd"));
-                                ui.label(i18n::t("row.on_connect"));
+                                ui.label(i18n::t("row.on_hmd_connect"));
                                 trigger_combo_cell(
                                     ui,
                                     (entry.id, "hmd_connect"),
@@ -525,8 +525,7 @@ pub(super) fn show_destination(
                                 );
                                 ui.end_row();
 
-                                ui.label("");
-                                ui.label(i18n::t("row.on_disconnect"));
+                                ui.label(i18n::t("row.on_hmd_disconnect"));
                                 trigger_combo_cell(
                                     ui,
                                     (entry.id, "hmd_disconnect"),
@@ -536,8 +535,7 @@ pub(super) fn show_destination(
                                 );
                                 ui.end_row();
 
-                                ui.label("SteamVR");
-                                ui.label(i18n::t("row.on_connect"));
+                                ui.label(i18n::t("row.on_steamvr_start"));
                                 trigger_combo_cell(
                                     ui,
                                     (entry.id, "steamvr_start"),
@@ -547,8 +545,7 @@ pub(super) fn show_destination(
                                 );
                                 ui.end_row();
 
-                                ui.label("");
-                                ui.label(i18n::t("row.on_disconnect"));
+                                ui.label(i18n::t("row.on_steamvr_stop"));
                                 trigger_combo_cell(
                                     ui,
                                     (entry.id, "steamvr_stop"),
@@ -558,8 +555,7 @@ pub(super) fn show_destination(
                                 );
                                 ui.end_row();
 
-                                ui.label("VRChat");
-                                ui.label(i18n::t("row.on_connect"));
+                                ui.label(i18n::t("row.on_vrchat_start"));
                                 trigger_combo_cell(
                                     ui,
                                     (entry.id, "vrchat_start"),
@@ -569,8 +565,7 @@ pub(super) fn show_destination(
                                 );
                                 ui.end_row();
 
-                                ui.label("");
-                                ui.label(i18n::t("row.on_disconnect"));
+                                ui.label(i18n::t("row.on_vrchat_stop"));
                                 trigger_combo_cell(
                                     ui,
                                     (entry.id, "vrchat_stop"),
