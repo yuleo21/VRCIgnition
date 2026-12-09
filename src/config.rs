@@ -449,8 +449,8 @@ pub struct AppConfig {
     pub stop_apps_on_exit: bool,
     #[serde(default)]
     pub start_on_login: bool,
-    // Only meaningful while start_on_login is on: the Run value then
-    // carries --headless, so the login start runs without a window.
+    // Only meaningful while start_on_login is on: the logon task
+    // then carries --headless, so the login start runs without a window.
     // The stored value is kept while start_on_login is off; it just
     // has no effect and cannot be changed in the UI until then.
     // Config files without this field load as false.

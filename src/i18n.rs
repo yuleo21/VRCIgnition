@@ -391,6 +391,7 @@ pub const KEYS: &[&str] = &[
     "platform.reg_create_failed",
     "platform.reg_delete_failed",
     "platform.reg_set_failed",
+    "platform.task_user_failed",
     "preset.apps_label",
     "preset.clear_default",
     "preset.default_suffix",

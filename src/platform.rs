@@ -1,5 +1,6 @@
-//! Windows integration that does not fit elsewhere: the Run registry
-//! value for start-on-login, and opening the config folder in Explorer.
+//! Windows integration that does not fit elsewhere: the scheduled
+//! logon task for start-on-login (and the Run registry value it
+//! replaced), and opening the config folder in Explorer.
 
 use std::path::Path;
 
@@ -7,6 +8,13 @@ use crate::i18n;
 
 #[cfg(windows)]
 pub const RUN_VALUE_NAME: &str = crate::PRODUCT_NAME;
+
+/// The name of the per-user scheduled task that starts the app on
+/// login. The uninstallers delete a task of this name (when its
+/// action points at their install), so the name is part of the
+/// install contract, like the Run value name was.
+#[cfg(windows)]
+pub const LOGIN_TASK_NAME: &str = crate::PRODUCT_NAME;
 
 /// This process's memory footprint, read for the background
 /// mode's log lines: how much of the window phase's memory the
@@ -161,12 +169,16 @@ pub fn attach_parent_console() -> bool {
     true
 }
 
-/// The Run value data for the current start-on-login settings, or
-/// None when start-on-login is off and the value must be removed.
-/// The exe path is in double quotes, so a path containing spaces
+/// The Run value data for the start-on-login settings, or None
+/// when start-on-login is off and the value must be removed. The
+/// exe path is in double quotes, so a path containing spaces
 /// still starts correctly at login; with `headless`, the
 /// `--headless` argument follows the quoted path, so the login
-/// start runs without a window.
+/// start runs without a window. Since the logon task replaced the
+/// Run value as the start-on-login mechanism, this now describes
+/// the legacy data: the format the uninstaller checks before
+/// removing a leftover value, and what `set_run_value` writes if
+/// asked to (the app itself only asks it to remove the value).
 // Only called on Windows; kept for the unit tests on other platforms.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn run_value_data(enabled: bool, headless: bool, exe_path: &Path) -> Option<String> {
@@ -181,12 +193,132 @@ pub fn run_value_data(enabled: bool, headless: bool, exe_path: &Path) -> Option<
     }
 }
 
-/// Writes or removes the Run value so it matches the settings, using
-/// the current exe path. Returns an error message on failure.
+/// The argument the login task runs the exe with, or None for a
+/// plain windowed start. The same switch the Run value's command
+/// carried before the task replaced it.
+// Only called on Windows; kept for the unit tests on other platforms.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn login_task_arguments(headless: bool) -> Option<&'static str> {
+    if headless {
+        Some("--headless")
+    } else {
+        None
+    }
+}
+
+/// Escapes the five XML metacharacters for a text or attribute
+/// value in the generated task XML.
+// Only called on Windows; kept for the unit tests on other platforms.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// The Task Scheduler XML (schema 1.2) for the start-on-login
+/// task: a logon trigger for the current user only, firing at
+/// logon with no delay, running the exe as that user with the
+/// least privilege. An any-user trigger is not used: registering
+/// one takes an administrator, and the install is per-user. The
+/// execution time limit is zero (no limit); the schema default
+/// would stop the app after three days of continuous running.
+/// Pure function of the user's SID, the exe path and the headless
+/// setting, so the shape is unit-tested off Windows.
+// Only called on Windows; kept for the unit tests on other platforms.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn login_task_xml(user_id: &str, exe_path: &Path, headless: bool) -> String {
+    let user = xml_escape(user_id);
+    let exe = xml_escape(&exe_path.display().to_string());
+    let arguments = match login_task_arguments(headless) {
+        Some(arg) => format!("\n      <Arguments>{arg}</Arguments>"),
+        None => String::new(),
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+         \x20 <Triggers>\n\
+         \x20   <LogonTrigger>\n\
+         \x20     <Enabled>true</Enabled>\n\
+         \x20     <UserId>{user}</UserId>\n\
+         \x20   </LogonTrigger>\n\
+         \x20 </Triggers>\n\
+         \x20 <Principals>\n\
+         \x20   <Principal id=\"Author\">\n\
+         \x20     <UserId>{user}</UserId>\n\
+         \x20     <LogonType>InteractiveToken</LogonType>\n\
+         \x20     <RunLevel>LeastPrivilege</RunLevel>\n\
+         \x20   </Principal>\n\
+         \x20 </Principals>\n\
+         \x20 <Settings>\n\
+         \x20   <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+         \x20   <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+         \x20   <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+         \x20   <AllowHardTerminate>true</AllowHardTerminate>\n\
+         \x20   <StartWhenAvailable>false</StartWhenAvailable>\n\
+         \x20   <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n\
+         \x20   <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+         \x20   <Enabled>true</Enabled>\n\
+         \x20   <Hidden>false</Hidden>\n\
+         \x20   <RunOnlyIfIdle>false</RunOnlyIfIdle>\n\
+         \x20   <WakeToRun>false</WakeToRun>\n\
+         \x20   <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+         \x20   <Priority>7</Priority>\n\
+         \x20 </Settings>\n\
+         \x20 <Actions Context=\"Author\">\n\
+         \x20   <Exec>\n\
+         \x20     <Command>{exe}</Command>{arguments}\n\
+         \x20   </Exec>\n\
+         \x20 </Actions>\n\
+         </Task>\n"
+    )
+}
+
+/// Whether a task definition exported by schtasks (`/Query /XML`)
+/// already runs this exe with the arguments the settings call
+/// for, so the reconcile can leave a matching task alone. The
+/// exported form carries the registered command XML-escaped, the
+/// same escaping `login_task_xml` applies.
+// Only called on Windows; kept for the unit tests on other platforms.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn login_task_matches(exported_xml: &str, exe_path: &Path, headless: bool) -> bool {
+    let command = format!(
+        "<Command>{}</Command>",
+        xml_escape(&exe_path.display().to_string())
+    );
+    if !exported_xml.contains(&command) {
+        return false;
+    }
+    let has_headless_arg = match login_task_arguments(true) {
+        Some(arg) => exported_xml.contains(&format!("<Arguments>{arg}</Arguments>")),
+        None => false,
+    };
+    has_headless_arg == headless
+}
+
+/// Registers or removes the login task so it matches the settings,
+/// using the current exe path, and clears any Run value left by
+/// the versions that used the registry, so the two mechanisms
+/// never start the app twice. Returns an error message on failure.
 #[cfg(windows)]
 pub fn set_start_on_login(enabled: bool, headless: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    set_run_value(enabled, headless, &exe)
+    if enabled {
+        set_run_value(false, false, &exe)?;
+        register_login_task(headless, &exe)
+    } else {
+        delete_login_task()?;
+        set_run_value(false, false, &exe)
+    }
 }
 
 #[cfg(not(windows))]
@@ -195,11 +327,12 @@ pub fn set_start_on_login(_enabled: bool, _headless: bool) -> Result<(), String>
     Err(i18n::t("platform.login_windows_only").to_string())
 }
 
-/// If start-on-login is on but the Run value is missing or differs
-/// from the command the settings call for (the exe was moved, or the
-/// headless option changed outside the settings UI), rewrite it and
-/// say so in the log. When the setting is off the registry is not
-/// touched.
+/// If start-on-login is on but the login task is missing or its
+/// action differs from the command the settings call for (the exe
+/// was moved, or the headless option changed outside the settings
+/// UI), re-register it, clear any legacy Run value, and say so in
+/// the log. When the setting is off neither the scheduler nor the
+/// registry is touched.
 #[cfg(windows)]
 pub fn reconcile_start_on_login(enabled: bool, headless: bool, logger: &crate::logger::Logger) {
     if !enabled {
@@ -208,24 +341,188 @@ pub fn reconcile_start_on_login(enabled: bool, headless: bool, logger: &crate::l
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let expected = run_value_data(true, headless, &exe);
-    match get_run_value() {
-        current if current == expected => {}
-        _ => {
-            if let Err(err) = set_run_value(true, headless, &exe) {
-                logger.push(i18n::tf(
-                    "log.platform.login_update_failed",
-                    &[("error", &err)],
-                ));
-            } else {
-                logger.push(i18n::t("log.platform.login_updated"));
-            }
+    let legacy_value_present = get_run_value().is_some();
+    let task_matches = query_login_task_xml()
+        .map(|xml| login_task_matches(&xml, &exe, headless))
+        .unwrap_or(false);
+    if task_matches && !legacy_value_present {
+        return;
+    }
+    let registered = register_login_task(headless, &exe);
+    let cleaned = set_run_value(false, false, &exe);
+    match (registered, cleaned) {
+        (Ok(()), Ok(())) => {
+            logger.push(i18n::t("log.platform.login_updated"));
+        }
+        (Err(err), _) | (_, Err(err)) => {
+            logger.push(i18n::tf(
+                "log.platform.login_update_failed",
+                &[("error", &err)],
+            ));
         }
     }
 }
 
 #[cfg(not(windows))]
 pub fn reconcile_start_on_login(_enabled: bool, _headless: bool, _logger: &crate::logger::Logger) {}
+
+/// The current user's SID as a string (S-1-5-21-...), the form
+/// the task XML names the user by. A SID needs no resolution at
+/// logon and does not depend on the account's display name.
+#[cfg(windows)]
+fn current_user_sid() -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, HANDLE, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(i18n::tf(
+                "platform.task_user_failed",
+                &[("code", &GetLastError().to_string())],
+            ));
+        }
+        let mut size: u32 = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size);
+        let mut buffer = vec![0_u8; size as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        );
+        if ok == 0 {
+            let code = GetLastError();
+            CloseHandle(token);
+            return Err(i18n::tf(
+                "platform.task_user_failed",
+                &[("code", &code.to_string())],
+            ));
+        }
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let converted = ConvertSidToStringSidW(user.User.Sid, &mut text);
+        if converted == 0 {
+            let code = GetLastError();
+            CloseHandle(token);
+            return Err(i18n::tf(
+                "platform.task_user_failed",
+                &[("code", &code.to_string())],
+            ));
+        }
+        let mut len = 0_usize;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text as HLOCAL);
+        CloseHandle(token);
+        Ok(sid)
+    }
+}
+
+/// Runs schtasks with no console window and returns its combined
+/// output on success, or the output as the error on failure.
+/// schtasks prints its errors itself (localized by the OS), so the
+/// output is the most specific error text available.
+#[cfg(windows)]
+fn run_schtasks(args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = Command::new("schtasks.exe")
+        .args(args)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| err.to_string())?;
+    let stdout = decode_console_text(&output.stdout);
+    let stderr = decode_console_text(&output.stderr);
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        if detail.is_empty() {
+            Err(format!("schtasks {}", output.status))
+        } else {
+            Err(detail.to_string())
+        }
+    }
+}
+
+/// schtasks writes its XML export as UTF-16 when the output is a
+/// pipe and plain messages in the console code page; decode the
+/// UTF-16 form when the bytes look like it, and lossy UTF-8 (the
+/// ASCII-compatible subset covers the messages read here) otherwise.
+#[cfg(windows)]
+fn decode_console_text(bytes: &[u8]) -> String {
+    let body = if bytes.starts_with(&[0xFF, 0xFE]) {
+        &bytes[2..]
+    } else {
+        bytes
+    };
+    let looks_utf16 = body.len() >= 2 && body[1] == 0;
+    if looks_utf16 && body.len() % 2 == 0 {
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// Writes the generated task XML to a temp file the way schtasks
+/// reads it (UTF-16 with a byte order mark) and registers it,
+/// replacing any task of the same name.
+#[cfg(windows)]
+fn register_login_task(headless: bool, exe_path: &Path) -> Result<(), String> {
+    let sid = current_user_sid()?;
+    let xml = login_task_xml(&sid, exe_path, headless);
+    let mut bytes = vec![0xFF_u8, 0xFE];
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let file = std::env::temp_dir().join("VRCIgnition-login-task.xml");
+    std::fs::write(&file, &bytes).map_err(|err| err.to_string())?;
+    let file_arg = file.to_string_lossy().into_owned();
+    let result = run_schtasks(&["/Create", "/TN", LOGIN_TASK_NAME, "/XML", &file_arg, "/F"]);
+    let _ = std::fs::remove_file(&file);
+    result.map(|_| ())
+}
+
+/// Deletes the login task. A task that is already gone is the
+/// state the caller asked for, so a failed delete counts as
+/// success when the follow-up query finds nothing.
+#[cfg(windows)]
+fn delete_login_task() -> Result<(), String> {
+    match run_schtasks(&["/Delete", "/TN", LOGIN_TASK_NAME, "/F"]) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            if query_login_task_xml().is_none() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// The registered task's definition XML, or None when no task of
+/// the login task's name exists (or the query fails).
+#[cfg(windows)]
+fn query_login_task_xml() -> Option<String> {
+    run_schtasks(&["/Query", "/TN", LOGIN_TASK_NAME, "/XML"]).ok()
+}
 
 /// Opens the folder containing `file` in Explorer.
 #[cfg(windows)]
@@ -517,6 +814,65 @@ mod tests {
             run_value_data(true, false, Path::new(r"C:\tools\ignition.exe")),
             Some("\"C:\\tools\\ignition.exe\"".to_string())
         );
+    }
+
+    #[test]
+    fn login_task_xml_names_the_user_and_the_exe() {
+        let xml = login_task_xml(
+            "S-1-5-21-100-200-300-1001",
+            Path::new(r"C:\tools\VRC Ignition.exe"),
+            false,
+        );
+        // The trigger and the principal both name the current
+        // user only, by SID.
+        assert_eq!(xml.matches("S-1-5-21-100-200-300-1001").count(), 2);
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains("<Command>C:\\tools\\VRC Ignition.exe</Command>"));
+        // No headless argument, and no logon delay anywhere: the
+        // task fires at logon.
+        assert!(!xml.contains("<Arguments>"));
+        assert!(!xml.contains("Delay"));
+        // The schema default would stop the app after three days.
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    }
+
+    #[test]
+    fn login_task_xml_switches_the_headless_argument() {
+        let exe = Path::new(r"C:\tools\VRCIgnition.exe");
+        let plain = login_task_xml("S-1-5-21-1", exe, false);
+        let headless = login_task_xml("S-1-5-21-1", exe, true);
+        assert_eq!(login_task_arguments(false), None);
+        assert_eq!(login_task_arguments(true), Some("--headless"));
+        assert!(!plain.contains("--headless"));
+        assert!(headless.contains("<Arguments>--headless</Arguments>"));
+    }
+
+    #[test]
+    fn login_task_xml_escapes_the_user_id_and_the_path() {
+        let xml = login_task_xml(
+            "DOMAIN\\a&b<c>",
+            Path::new(r"C:\a&b<c>\VRCIgnition.exe"),
+            false,
+        );
+        assert!(xml.contains("DOMAIN\\a&amp;b&lt;c&gt;"));
+        assert!(xml.contains("<Command>C:\\a&amp;b&lt;c&gt;\\VRCIgnition.exe</Command>"));
+        assert!(!xml.contains("a&b<c>"));
+    }
+
+    #[test]
+    fn login_task_matches_reads_an_exported_definition() {
+        let exe = Path::new(r"C:\tools\VRC Ignition.exe");
+        let plain = login_task_xml("S-1-5-21-1", exe, false);
+        let headless = login_task_xml("S-1-5-21-1", exe, true);
+        assert!(login_task_matches(&plain, exe, false));
+        assert!(!login_task_matches(&plain, exe, true));
+        assert!(login_task_matches(&headless, exe, true));
+        assert!(!login_task_matches(&headless, exe, false));
+        // A different exe (the app moved) does not match.
+        let other = Path::new(r"D:\apps\VRCIgnition.exe");
+        assert!(!login_task_matches(&plain, other, false));
     }
 
     #[test]

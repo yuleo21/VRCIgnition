@@ -122,7 +122,7 @@ Headless mode reads the same `config.json`. It runs process monitoring, automati
 
 **Windows options.** The settings area has these Windows-only options:
 
-- "Start on Windows login" registers the app in the per-user Run key. It unregisters the app when turned off. If the exe moves, the entry is updated on the next start.
+- "Start on Windows login" registers the app as a per-user logon task in Task Scheduler. It removes the task when turned off. If the exe moves, the task is updated on the next start.
 - "Start in background mode" is available while "Start on Windows login" is on. With it on, the login start runs in background mode (no window) instead of opening the window. The window can be opened from the tray icon.
 - "Minimize to tray on close" is on by default. Closing the window hides it in the notification area while monitoring continues. Double-click the icon to bring the window back. The icon's menu has "Show" and "Exit". Turn the option off if the X button should exit the app instead.
 

@@ -509,10 +509,10 @@ impl OscRelayApp {
         let cached_advertised_ip =
             crate::oscquery::resolve_advertised(&config.advertised_address_override).ip;
 
-        // Keep the Run registry value pointing at this exe. Done
-        // before the first frame; it is a single registry read
-        // (and a write only when the exe moved), and failures
-        // only log.
+        // Keep the logon task pointing at this exe, and clear any
+        // Run value an older version left. Done before the first
+        // frame; it is a single task query (and a re-register only
+        // when the exe moved), and failures only log.
         platform::reconcile_start_on_login(
             config.start_on_login,
             config.start_headless_on_login,
