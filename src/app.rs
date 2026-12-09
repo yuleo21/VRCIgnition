@@ -677,6 +677,13 @@ impl OscRelayApp {
             if self.tray.is_none() {
                 self.logger.push(i18n::t("log.app.tray_icon_failed"));
             }
+        } else if let Some(tray) = &self.tray {
+            // A tray that already exists was spawned for a
+            // background phase (a --headless start) and skipped
+            // its foreground hook: tell it a window exists now,
+            // so the hook is installed before any hide of this
+            // window needs its hand-off history.
+            tray.notify_window_available();
         }
     }
 

@@ -91,6 +91,14 @@ struct TrayShared {
     // window proc, which runs the reactions and the deadline —
     // reach it through here, and both run on the tray thread.
     guard: std::sync::Mutex<GuardShared>,
+    // The foreground hook's handle (HWINEVENTHOOK as usize, 0
+    // while none is installed), behind a lock because the
+    // install can happen after the thread starts: a tray
+    // spawned without a window context skips it at spawn and
+    // installs it when the app reports a window
+    // (MSG_TRAY_WINDOW_AVAILABLE). Only the tray thread touches
+    // it — at spawn, in the window proc, and at teardown.
+    fg_hook: std::sync::Mutex<usize>,
 }
 
 #[cfg(windows)]
@@ -170,6 +178,7 @@ impl TrayIcon {
             channel,
             logger,
             guard: std::sync::Mutex::new(GuardShared::default()),
+            fg_hook: std::sync::Mutex::new(0),
         });
         let shared_ptr = Box::into_raw(shared) as usize;
         let handle = std::thread::Builder::new()
@@ -238,6 +247,25 @@ impl TrayIcon {
             PostMessageW(
                 self.hwnd as windows_sys::Win32::Foundation::HWND,
                 MSG_TRAY_RELEASE_CTX,
+                0,
+                0,
+            )
+        };
+    }
+
+    /// Tells the tray thread that a window now exists, for a
+    /// tray spawned without one (a --headless start): the tray
+    /// installs the foreground hook it skipped at spawn. Posted,
+    /// not called through, for the same reason as release_ctx;
+    /// losing the message costs the hook, and with it the focus
+    /// hand-off after a hide — the Win32 wake is unaffected.
+    pub fn notify_window_available(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        unsafe {
+            PostMessageW(
+                self.hwnd as windows_sys::Win32::Foundation::HWND,
+                MSG_TRAY_WINDOW_AVAILABLE,
                 0,
                 0,
             )
@@ -412,6 +440,47 @@ pub(crate) fn seed_startup_foreground(channel: &TrayChannel) {
     }
 }
 
+/// Installs the foreground hook on the tray thread, unless one
+/// is already installed, and keeps the handle on the shared
+/// state for the teardown. Called at spawn for a tray that
+/// starts with a window, and from the window proc when the app
+/// reports a window for a tray spawned without one
+/// (MSG_TRAY_WINDOW_AVAILABLE): the hook callback itself never
+/// reads the window context — the context's presence at spawn
+/// was only the signal that a window exists to hand focus back
+/// from — so installing it late gives a headless-started tray
+/// the same hand-off history as a GUI-started one.
+#[cfg(windows)]
+fn install_foreground_hook(shared: &TrayShared, shared_ptr: usize) {
+    let Ok(mut slot) = shared.fg_hook.lock() else {
+        return;
+    };
+    if *slot != 0 {
+        return;
+    }
+    FOREGROUND_HOOK_SHARED.store(shared_ptr, std::sync::atomic::Ordering::SeqCst);
+    let hook = unsafe {
+        windows_sys::Win32::UI::Accessibility::SetWinEventHook(
+            windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND,
+            windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(foreground_event_proc),
+            0,
+            0,
+            windows_sys::Win32::UI::WindowsAndMessaging::WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if hook.is_null() {
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        shared.logger.push(crate::i18n::tf(
+            "log.tray.hook_failed",
+            &[("error", &err.to_string())],
+        ));
+        return;
+    }
+    *slot = hook as usize;
+}
+
 /// The EVENT_SYSTEM_FOREGROUND hook callback: the single writer
 /// of the channel's foreground history, and of the pinned
 /// target. Out-of-context hooks are delivered through the
@@ -524,6 +593,12 @@ const MSG_TRAY_GUARD_CHECK: u32 = 0x8000 + 4; // WM_APP + 4
 /// it does for a tray spawned without a context.
 #[cfg(windows)]
 const MSG_TRAY_RELEASE_CTX: u32 = 0x8000 + 5; // WM_APP + 5
+/// Posted by the app when a window is attached for a tray that
+/// was spawned without one (a --headless start): the tray
+/// installs the foreground hook it skipped at spawn, so a later
+/// hide gets its focus hand-off like a GUI-started tray's.
+#[cfg(windows)]
+const MSG_TRAY_WINDOW_AVAILABLE: u32 = 0x8000 + 6; // WM_APP + 6
 /// The tray window's timer while a hand-off guard runs: it
 /// enforces the guard's deadline and polls for changes the
 /// hook missed (see guard_on_timer).
@@ -662,35 +737,15 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
         .icon_registered
         .store(true, std::sync::atomic::Ordering::SeqCst);
     // Only GUI mode needs foreground history to hand focus back when
-    // it hides its window. Headless mode has no app window and skips
-    // both the hook and its callback state entirely. The hook is
-    // judged here, at spawn: a context released later for a
-    // background phase does not uninstall it, so a window recreated
-    // afterwards still gets its hand-off history.
-    let fg_hook = if shared_ref.has_ctx() {
-        FOREGROUND_HOOK_SHARED.store(shared_ptr, std::sync::atomic::Ordering::SeqCst);
-        let hook = unsafe {
-            windows_sys::Win32::UI::Accessibility::SetWinEventHook(
-                windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND,
-                windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND,
-                std::ptr::null_mut(),
-                Some(foreground_event_proc),
-                0,
-                0,
-                windows_sys::Win32::UI::WindowsAndMessaging::WINEVENT_OUTOFCONTEXT,
-            )
-        };
-        if hook.is_null() {
-            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            shared_ref.logger.push(crate::i18n::tf(
-                "log.tray.hook_failed",
-                &[("error", &err.to_string())],
-            ));
-        }
-        hook
-    } else {
-        std::ptr::null_mut()
-    };
+    // it hides its window. A tray spawned headless has no app window
+    // and skips the hook here — the decision is revisited when the
+    // app reports a window (MSG_TRAY_WINDOW_AVAILABLE), so the hook
+    // is in place before any hide of that window. A context released
+    // later for a background phase does not uninstall it, so a
+    // window recreated afterwards still gets its hand-off history.
+    if shared_ref.has_ctx() {
+        install_foreground_hook(shared_ref, shared_ptr);
+    }
     let _ = ready.send(hwnd as usize);
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -704,8 +759,13 @@ fn tray_thread(shared_ptr: usize, ready: std::sync::mpsc::Sender<usize>) {
             DispatchMessageW(&msg);
         }
     }
-    if !fg_hook.is_null() {
-        unsafe { windows_sys::Win32::UI::Accessibility::UnhookWinEvent(fg_hook) };
+    let fg_hook = shared_ref.fg_hook.lock().map(|slot| *slot).unwrap_or(0);
+    if fg_hook != 0 {
+        unsafe {
+            windows_sys::Win32::UI::Accessibility::UnhookWinEvent(
+                fg_hook as windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+            )
+        };
     }
     // Clear the process-wide statics only while they still name
     // THIS thread's values. Shutdown does not join this thread
@@ -864,6 +924,17 @@ fn tray_wnd_proc(
             // menu and the Win32 wake all keep working.
             if let Some(shared) = unsafe { shared_ptr.as_ref() } {
                 shared.release_ctx();
+            }
+            0
+        }
+        m if m == MSG_TRAY_WINDOW_AVAILABLE => {
+            // A window was attached for a tray spawned without
+            // one: install the foreground hook the spawn skipped,
+            // so a hide of this window hands focus back like a
+            // GUI-started tray's does. A no-op when the hook is
+            // already installed.
+            if let Some(shared) = unsafe { shared_ptr.as_ref() } {
+                install_foreground_hook(shared, shared_ptr as usize);
             }
             0
         }
@@ -1038,6 +1109,7 @@ pub(crate) fn request_exit_installer(
         channel: Arc::clone(channel),
         logger: logger.clone(),
         guard: std::sync::Mutex::new(GuardShared::default()),
+        fg_hook: std::sync::Mutex::new(0),
     };
     request_exit(&shared);
 }

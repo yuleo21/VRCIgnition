@@ -159,6 +159,8 @@ impl TrayIcon {
 
     pub fn release_ctx(&self) {}
 
+    pub fn notify_window_available(&self) {}
+
     pub fn shutdown(self) {}
 }
 
