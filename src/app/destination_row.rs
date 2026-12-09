@@ -96,15 +96,16 @@ pub(super) fn show_destination(
     // width available for the whole row — is their sum.
     let mut natural_inner = 0.0_f32;
     let mut frame_margins = 0.0_f32;
-    // The name and file lines' content widths and flexible
-    // field growths, kept for the end-of-layout union check.
-    let mut name_line = (0.0_f32, 0.0_f32);
-    let mut file_line = (0.0_f32, 0.0_f32);
     let inner = frame.show(&mut strip_ui, |ui| {
         // The width the frame gives its contents: the strip
         // minus the frame's margins, which the end of this
         // function adds back onto the inner measurement.
         frame_margins = (strip_width - ui.max_rect().width()).max(0.0);
+        // The frame content's left edge: every element's
+        // contribution to the natural width is its extent from
+        // here, so an element inside the indented Details body
+        // counts its indent as well as its own width.
+        let content_left = ui.max_rect().min.x;
         // The gap between the parts of a line, for the two
         // right-to-left lines' summed natural widths.
         let item_spacing_x = ui.spacing().item_spacing.x;
@@ -120,125 +121,117 @@ pub(super) fn show_destination(
         // in short lines instead of one long horizontal run,
         // so the section reads in full in a narrow column.
         let use_osc = entry.config.use_osc;
-        let mut name_growth = 0.0_f32;
         // The name line's natural width is summed from its
         // parts (see the end of this function): the fixed
         // controls' own widths, the name field at its minimum,
         // and the gaps between the six parts. The parts are
         // collected as they are placed.
         let mut name_fixed = 0.0_f32;
-        let line_w = ui
-            .horizontal(|ui| {
-                let select_resp = ui.checkbox(&mut entry.selected, "");
-                name_fixed += select_resp.rect.width();
-                select_resp
-                    .on_hover_text(i18n::t("row.select_hover"))
-                    .widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Checkbox,
-                            true,
-                            i18n::t("row.select_hover"),
-                        )
-                    });
-
-                name_fixed += ui.label(i18n::t("row.name")).rect.width();
-
-                // The rest of the line runs right-to-left: the
-                // fixed-size controls anchor to the right edge at
-                // their natural sizes, and the name field, added
-                // last, takes exactly the width that remains. No
-                // width is computed by subtracting an estimated
-                // tail width, so widening the column grows only the
-                // field, and the controls can never be pushed into
-                // each other. Widgets are added in reverse visual
-                // order.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Grip handle at the right end of the row. Only this
-                    // area starts a drag; the payload is the destination id.
-                    // 24x24: the previous 14x20 area was a small target
-                    // for starting a reorder drag.
-                    let (rect, response) =
-                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::drag());
-                    name_fixed += rect.width();
-                    response.dnd_set_drag_payload(entry.id);
-                    let response = response
-                        .on_hover_cursor(egui::CursorIcon::Grab)
-                        .on_hover_text(i18n::t("row.grip_hover"));
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Other,
-                            true,
-                            i18n::t("row.grip_hover"),
-                        )
-                    });
-                    if response.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    }
-                    let color = ui.visuals().weak_text_color();
-                    let painter = ui.painter();
-                    for dx in [-2.5_f32, 2.5] {
-                        for dy in [-5.0_f32, 0.0, 5.0] {
-                            let center = rect.center() + egui::vec2(dx, dy);
-                            painter.circle_filled(center, 1.6, color);
-                        }
-                    }
-
-                    if is_proc_running {
-                        // A process running with administrator
-                        // rights cannot be stopped from here:
-                        // the button is disabled with the reason
-                        // on hover and the status says so, instead
-                        // of the click failing into the log.
-                        let stop_resp = ui.add_enabled(
-                            !is_proc_elevated,
-                            egui::Button::new(i18n::t("common.stop")),
-                        );
-                        let stop_resp = if is_proc_elevated {
-                            stop_resp.on_disabled_hover_text(i18n::t("row.stop_elevated_hover"))
-                        } else {
-                            stop_resp
-                        };
-                        name_fixed += stop_resp.rect.width();
-                        if stop_resp.clicked() {
-                            actions.stop = true;
-                        }
-                        let status_text = if is_proc_elevated {
-                            i18n::t("row.running_unstoppable")
-                        } else {
-                            i18n::t("common.running")
-                        };
-                        name_fixed += status_label(ui, Status::Running, status_text).rect.width();
-                    } else {
-                        let start_resp = ui.button(i18n::t("common.start"));
-                        name_fixed += start_resp.rect.width();
-                        if start_resp.clicked() {
-                            actions.start = true;
-                        }
-                        name_fixed += status_label(ui, Status::Stopped, i18n::t("common.stopped"))
-                            .rect
-                            .width();
-                    }
-
-                    // The name field takes the space left over by the
-                    // head controls and everything placed above; the
-                    // placer has already subtracted both and the gaps
-                    // between them from the available width.
-                    let name_width = flexible_field_width(ui.available_width(), 120.0);
-                    name_growth = name_width - 120.0;
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut entry.config.name)
-                                .desired_width(name_width),
-                        )
-                        .changed()
-                    {
-                        actions.changed = true;
-                    }
+        ui.horizontal(|ui| {
+            let select_resp = ui.checkbox(&mut entry.selected, "");
+            name_fixed += select_resp.rect.width();
+            select_resp
+                .on_hover_text(i18n::t("row.select_hover"))
+                .widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Checkbox,
+                        true,
+                        i18n::t("row.select_hover"),
+                    )
                 });
-                ui.min_rect().width()
-            })
-            .inner;
-        name_line = (line_w, name_growth);
+
+            name_fixed += ui.label(i18n::t("row.name")).rect.width();
+
+            // The rest of the line runs right-to-left: the
+            // fixed-size controls anchor to the right edge at
+            // their natural sizes, and the name field, added
+            // last, takes exactly the width that remains. No
+            // width is computed by subtracting an estimated
+            // tail width, so widening the column grows only the
+            // field, and the controls can never be pushed into
+            // each other. Widgets are added in reverse visual
+            // order.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Grip handle at the right end of the row. Only this
+                // area starts a drag; the payload is the destination id.
+                // 24x24: the previous 14x20 area was a small target
+                // for starting a reorder drag.
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::drag());
+                name_fixed += rect.width();
+                response.dnd_set_drag_payload(entry.id);
+                let response = response
+                    .on_hover_cursor(egui::CursorIcon::Grab)
+                    .on_hover_text(i18n::t("row.grip_hover"));
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Other,
+                        true,
+                        i18n::t("row.grip_hover"),
+                    )
+                });
+                if response.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                let color = ui.visuals().weak_text_color();
+                let painter = ui.painter();
+                for dx in [-2.5_f32, 2.5] {
+                    for dy in [-5.0_f32, 0.0, 5.0] {
+                        let center = rect.center() + egui::vec2(dx, dy);
+                        painter.circle_filled(center, 1.6, color);
+                    }
+                }
+
+                if is_proc_running {
+                    // A process running with administrator
+                    // rights cannot be stopped from here:
+                    // the button is disabled with the reason
+                    // on hover and the status says so, instead
+                    // of the click failing into the log.
+                    let stop_resp = ui
+                        .add_enabled(!is_proc_elevated, egui::Button::new(i18n::t("common.stop")));
+                    let stop_resp = if is_proc_elevated {
+                        stop_resp.on_disabled_hover_text(i18n::t("row.stop_elevated_hover"))
+                    } else {
+                        stop_resp
+                    };
+                    name_fixed += stop_resp.rect.width();
+                    if stop_resp.clicked() {
+                        actions.stop = true;
+                    }
+                    let status_text = if is_proc_elevated {
+                        i18n::t("row.running_unstoppable")
+                    } else {
+                        i18n::t("common.running")
+                    };
+                    name_fixed += status_label(ui, Status::Running, status_text).rect.width();
+                } else {
+                    let start_resp = ui.button(i18n::t("common.start"));
+                    name_fixed += start_resp.rect.width();
+                    if start_resp.clicked() {
+                        actions.start = true;
+                    }
+                    name_fixed += status_label(ui, Status::Stopped, i18n::t("common.stopped"))
+                        .rect
+                        .width();
+                }
+
+                // The name field takes the space left over by the
+                // head controls and everything placed above; the
+                // placer has already subtracted both and the gaps
+                // between them from the available width.
+                let name_width = flexible_field_width(ui.available_width(), 120.0);
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut entry.config.name)
+                            .desired_width(name_width),
+                    )
+                    .changed()
+                {
+                    actions.changed = true;
+                }
+            });
+        });
         natural_inner = natural_inner.max(name_fixed + 120.0 + item_spacing_x * 5.0);
         // The unapplied marker rides on the Details header
         // too: while the section is closed it is the only
@@ -277,7 +270,7 @@ pub(super) fn show_destination(
                                 actions.test_packet = true;
                             }
                         }
-                        ui.min_rect().width()
+                        ui.min_rect().right() - content_left
                     })
                     .inner;
                 natural_inner = natural_inner.max(line_w);
@@ -299,7 +292,7 @@ pub(super) fn show_destination(
                             {
                                 actions.changed = true;
                             }
-                            ui.min_rect().width()
+                            ui.min_rect().right() - content_left
                         })
                         .inner;
                     natural_inner = natural_inner.max(line_w);
@@ -324,7 +317,7 @@ pub(super) fn show_destination(
                                     }
                                 }
                             }
-                            ui.min_rect().width()
+                            ui.min_rect().right() - content_left
                         })
                         .inner;
                     natural_inner = natural_inner.max(line_w);
@@ -340,16 +333,18 @@ pub(super) fn show_destination(
                                 .color(status_color(ui, Status::Error))
                                 .small(),
                         );
-                        natural_inner = natural_inner.max(hint.rect.width());
+                        natural_inner = natural_inner.max(hint.rect.right() - content_left);
                     }
                 }
-                let mut file_growth = 0.0_f32;
                 // The file line's natural width is summed from its
                 // parts like the name line's: the label and the Browse
                 // button at their own widths, the file field at its
                 // minimum, and the two gaps between the three parts.
+                // The sum is anchored at the line's own left edge —
+                // the Details indent — measured from the line's
+                // placed rect.
                 let mut file_fixed = 0.0_f32;
-                let line_w = ui
+                let line_rect = ui
                     .horizontal(|ui| {
                         file_fixed += ui.label(i18n::t("row.file")).rect.width();
 
@@ -371,7 +366,6 @@ pub(super) fn show_destination(
                             }
 
                             let file_width = flexible_field_width(ui.available_width(), 140.0);
-                            file_growth = file_width - 140.0;
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut entry.config.exe_path)
@@ -383,11 +377,12 @@ pub(super) fn show_destination(
                                 actions.changed = true;
                             }
                         });
-                        ui.min_rect().width()
+                        ui.min_rect()
                     })
                     .inner;
-                file_line = (line_w, file_growth);
-                natural_inner = natural_inner.max(file_fixed + 140.0 + item_spacing_x * 2.0);
+                natural_inner = natural_inner.max(
+                    line_rect.min.x - content_left + file_fixed + 140.0 + item_spacing_x * 2.0,
+                );
                 let line_w = ui
                     .horizontal(|ui| {
                         ui.label(i18n::t("row.args"));
@@ -400,7 +395,7 @@ pub(super) fn show_destination(
                         if args_resp.changed() {
                             actions.changed = true;
                         }
-                        ui.min_rect().width()
+                        ui.min_rect().right() - content_left
                     })
                     .inner;
                 natural_inner = natural_inner.max(line_w);
@@ -423,7 +418,7 @@ pub(super) fn show_destination(
                             };
                             actions.changed = true;
                         }
-                        ui.min_rect().width()
+                        ui.min_rect().right() - content_left
                     })
                     .inner;
                 natural_inner = natural_inner.max(line_w);
@@ -462,7 +457,7 @@ pub(super) fn show_destination(
                         {
                             actions.changed = true;
                         }
-                        ui.min_rect().width()
+                        ui.min_rect().right() - content_left
                     })
                     .inner;
                 natural_inner = natural_inner.max(line_w);
@@ -486,7 +481,7 @@ pub(super) fn show_destination(
                 }
                 let mut apply_draft = false;
                 let mut discard_draft = false;
-                egui::CollapsingHeader::new(header)
+                let auto_resp = egui::CollapsingHeader::new(header)
                     .id_salt((entry.id, "automation"))
                     .default_open(false)
                     .show(ui, |ui| {
@@ -664,7 +659,16 @@ pub(super) fn show_destination(
                                 discard_draft = true;
                             }
                         });
+                        // The section body's own extent: its
+                        // contents are all fixed-width, so the
+                        // placed width is the natural width.
+                        natural_inner = natural_inner.max(ui.min_rect().right() - content_left);
                     });
+                // The header is a block element, not a line: its
+                // width is set by its title text alone, so it
+                // contributes its own extent directly.
+                natural_inner =
+                    natural_inner.max(auto_resp.header_response.rect.right() - content_left);
                 if apply_draft {
                     entry.automation_draft.apply_to(&mut entry.config);
                     entry.refresh_automation_summary();
@@ -723,55 +727,56 @@ pub(super) fn show_destination(
                             entry.config.folder = selected;
                             actions.changed = true;
                         }
-                        ui.min_rect().width()
+                        ui.min_rect().right() - content_left
                     })
                     .inner;
                 natural_inner = natural_inner.max(line_w);
                 // Remove sits at the bottom of the Details section,
                 // away from the Start/Stop buttons on the name line
                 // that are pressed over and over.
-                ui.horizontal(|ui| {
-                    if ui.button(i18n::t("row.remove")).clicked() {
-                        actions.remove = true;
-                    }
-                });
+                let line_w = ui
+                    .horizontal(|ui| {
+                        if ui.button(i18n::t("row.remove")).clicked() {
+                            actions.remove = true;
+                        }
+                        ui.min_rect().right() - content_left
+                    })
+                    .inner;
+                natural_inner = natural_inner.max(line_w);
             });
+        // The Details header itself is a block element like
+        // the Automation header: its title sets its width.
+        natural_inner = natural_inner.max(details_resp.header_response.rect.right() - content_left);
         if details_resp.header_response.clicked() {
             actions.details_toggled = true;
         }
-        // Block elements that are not lines of their own —
-        // the Automation header above all — still count
-        // toward the natural width: the content's union width
-        // is the widest element's, and the growth to subtract
-        // is the one of the line that produced it (a block
-        // element has no flexible field, so when the widest
-        // element is one, nothing is subtracted).
-        let union_w = ui.min_rect().width();
-        let union_growth = if (union_w - name_line.0).abs() < 0.5 {
-            name_line.1
-        } else if (union_w - file_line.0).abs() < 0.5 {
-            file_line.1
-        } else {
-            0.0
-        };
-        natural_inner = natural_inner.max(union_w - union_growth);
     });
     ui.allocate_rect(inner.response.rect, egui::Sense::hover());
 
-    // Remeasure the natural width from this frame, line by
-    // line: the widest line's contribution — plus the frame's
-    // margins — is the natural width. A plain line contributes
-    // its content width; the two right-to-left lines (name
-    // and file) contribute a sum of their parts — the fixed
-    // controls at their own widths, the flexible field at its
-    // minimum, and the gaps between the parts — because below
-    // their natural width their measured content width is not
-    // the natural width: the field gives up width instead of
-    // spilling, and the spilled tail's extent is not fully
-    // reported. (The first form of this measurement subtracted
-    // both fields' combined growth from the frame's width,
-    // which under-counted whenever both fields had grown:
-    // each field's growth belongs to its own line.) A changed
+    // Remeasure the natural width from this frame, element by
+    // element: the widest element's contribution — plus the
+    // frame's margins — is the natural width. A plain line
+    // contributes the extent of its placed content from the
+    // frame content's left edge; the two right-to-left lines
+    // (name and file) contribute a sum of their parts — the
+    // fixed controls at their own widths, the flexible field
+    // at its minimum, and the gaps between the parts —
+    // because below their natural width their measured
+    // content width is not the natural width: the field gives
+    // up width instead of spilling, and the spilled tail's
+    // extent is not fully reported. Block elements — the
+    // Details and Automation headers and the Automation body
+    // — contribute their own extents the same way. Every
+    // contribution is measured from the element itself, never
+    // inferred from the content's union width: the union's
+    // width is set by the strip whenever a flexible field has
+    // grown into it, and attributing that width to a line by
+    // matching numbers made the measurement alternate between
+    // two values on successive frames whenever a header was
+    // the widest element. (An earlier form subtracted both
+    // fields' combined growth from the frame's width, which
+    // under-counted whenever both fields had grown: each
+    // field's growth belongs to its own line.) A changed
     // measurement asks for a repaint, so a row first drawn in
     // a too-narrow strip is laid out again at its natural
     // width on the next frame instead of staying spilled.
@@ -1128,6 +1133,108 @@ mod tests {
                     "col {col}: row is {:.1} wide, natural is {natural:.1}",
                     frames[0].width(),
                 );
+            }
+        }
+    }
+
+    /// Regression test: with the Details section open and a
+    /// long Automation summary, the Automation header is the
+    /// widest element of the row, and its width is set by its
+    /// text, not by the strip. The end-of-layout union check
+    /// attributed the union's growth to the name or file line
+    /// by matching widths, so when the strip happened to be
+    /// exactly the header's width the header's span was read
+    /// as the name line's and its growth subtracted — the
+    /// measured natural width alternated between two values
+    /// on successive frames and every frame asked for a
+    /// repaint. The measurement now takes each block element's
+    /// own extent, so the stored width settles and is the same
+    /// at every column width.
+    #[test]
+    fn natural_width_settles_with_a_long_automation_header() {
+        use crate::config::TriggerAction;
+
+        fn run(col: f32) -> Vec<f32> {
+            let mut cfg = crate::config::DestinationConfig::default();
+            cfg.name = "ToN".to_string();
+            cfg.exe_path = "C:\\Program Files (x86)\\SomeApp\\some-app.exe".to_string();
+            cfg.args_template = "{RcvIp} {RcvPort}".to_string();
+            cfg.use_osc = true;
+            cfg.enabled = true;
+            cfg.port = 9005;
+            // Every event set: the summary names them all, so
+            // the Automation header is long — the widest element
+            // of the row.
+            cfg.on_hmd_connect = TriggerAction::Start;
+            cfg.on_hmd_disconnect = TriggerAction::Stop;
+            cfg.on_steamvr_start = TriggerAction::Start;
+            cfg.on_steamvr_stop = TriggerAction::Stop;
+            cfg.on_vrchat_start = TriggerAction::Start;
+            cfg.on_vrchat_stop = TriggerAction::Stop;
+            let mut entry = DestinationEntry::from_config(1, cfg);
+            let (ctx, _) = font_context();
+            let mut widths = Vec::new();
+            for _ in 0..16 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(col + 64.0, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                            egui::pos2(8.0, 8.0),
+                            egui::vec2(col, 700.0),
+                        )),
+                        |ui| {
+                            egui::ScrollArea::both()
+                                .id_salt("apps_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    show_destination(
+                                        ui,
+                                        &mut entry,
+                                        &[],
+                                        false,
+                                        false,
+                                        true,
+                                        true,
+                                        0,
+                                        true,
+                                    );
+                                });
+                        },
+                    );
+                });
+                widths.push(entry.natural_width);
+            }
+            widths
+        }
+
+        let (_, fonts_loaded) = font_context();
+        if !fonts_loaded {
+            // Without a real font every text measures about
+            // zero width and the header is never the widest
+            // element: the scenario does not arise.
+            return;
+        }
+        let mut settled: Option<f32> = None;
+        for col in [900.0_f32, 700.0, 545.0, 400.0, 300.0, 200.0, 100.0] {
+            let widths = run(col);
+            let tail = &widths[widths.len() - 6..];
+            let first = tail[0];
+            assert!(
+                tail.iter().all(|w| (*w - first).abs() <= 0.5),
+                "col {col}: natural width does not settle: {widths:?}",
+            );
+            match settled {
+                None => settled = Some(first),
+                Some(w) => assert!(
+                    (first - w).abs() <= 1.5,
+                    "col {col}: settled natural is {first:.1}, other columns gave {w:.1}",
+                ),
             }
         }
     }
