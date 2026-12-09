@@ -564,6 +564,7 @@ pub const KEYS: &[&str] = &[
     "row.up_hover",
     "row.down",
     "row.down_hover",
+    "row.details",
     "row.start_on_launch",
     "row.start_on_launch_hover",
     "row.on_connect",

@@ -250,6 +250,11 @@ pub struct OscRelayApp {
     window_hidden: AtomicBool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
+    // The one app row whose Details section is open, if any:
+    // the rows report their header clicks and this enforces
+    // the one-open rule, so opening one row closes the last.
+    // Runtime state only. Never saved to config.json.
+    expanded_destination: Option<u64>,
     new_folder_text: String,
     // Runtime state for folder rename edit mode. Never saved to config.json.
     renaming_folder: Option<String>,
@@ -559,6 +564,7 @@ impl OscRelayApp {
             window_hidden: AtomicBool::new(false),
             pending_conflict: None,
             fallback_ephemeral_port: None,
+            expanded_destination: None,
             new_folder_text: String::new(),
             renaming_folder: None,
             rename_buffer: String::new(),
@@ -1362,6 +1368,7 @@ impl OscRelayApp {
             let can_move_up = idx > 0;
             let can_move_down = idx + 1 < self.destinations.len();
             let owner_hwnd = self.tray_channel.main_hwnd.load(Ordering::SeqCst);
+            let details_open = self.expanded_destination == Some(entry_id);
             let entry = &mut self.destinations[idx];
             let actions = show_destination(
                 ui,
@@ -1372,8 +1379,19 @@ impl OscRelayApp {
                 can_move_up,
                 can_move_down,
                 owner_hwnd,
+                details_open,
             );
             row_rects.push((entry_id, actions.rect));
+            if actions.details_toggled {
+                // One row's Details open at a time: toggling
+                // the open row closes it, toggling a closed
+                // one makes it the open row.
+                if self.expanded_destination == Some(entry_id) {
+                    self.expanded_destination = None;
+                } else {
+                    self.expanded_destination = Some(entry_id);
+                }
+            }
             if actions.changed {
                 *config_dirty = true;
             }

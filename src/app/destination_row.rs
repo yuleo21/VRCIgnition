@@ -7,6 +7,9 @@ pub(super) struct DestinationUiActions {
     pub(super) start: bool,
     pub(super) stop: bool,
     pub(super) remove: bool,
+    /// The Details header was clicked: the caller flips which
+    /// row is expanded (it owns the one-open rule).
+    pub(super) details_toggled: bool,
     pub(super) move_up: bool,
     pub(super) move_down: bool,
     pub(super) test_packet: bool,
@@ -30,6 +33,7 @@ impl Default for DestinationUiActions {
             start: false,
             stop: false,
             remove: false,
+            details_toggled: false,
             move_up: false,
             move_down: false,
             test_packet: false,
@@ -65,6 +69,7 @@ pub(super) fn show_destination(
     can_move_up: bool,
     can_move_down: bool,
     owner_hwnd: usize,
+    details_open: bool,
 ) -> DestinationUiActions {
     let mut actions = DestinationUiActions::default();
 
@@ -111,17 +116,20 @@ pub(super) fn show_destination(
         // Fill the available width so the box grows and shrinks with the
         // window instead of staying at its content width.
         ui.set_width(ui.available_width());
-        // The row's elements are stacked in short lines instead
-        // of one long horizontal run, so the row reads in full
-        // in a narrow column: the name line, the OSC switches,
-        // one line per field, then the order controls, the
-        // Automation section, and the folder selector.
+        // At rest the row is the name line and a Details
+        // header: everything else — the OSC switches, one
+        // line per field, the order controls, the Automation
+        // section, the folder selector, and Remove — sits in
+        // the Details section, so a list of rows reads as a
+        // list. Inside the section the elements are stacked
+        // in short lines instead of one long horizontal run,
+        // so the section reads in full in a narrow column.
         let use_osc = entry.config.use_osc;
         let mut name_growth = 0.0_f32;
         // The name line's natural width is summed from its
         // parts (see the end of this function): the fixed
         // controls' own widths, the name field at its minimum,
-        // and the gaps between the seven parts. The parts are
+        // and the gaps between the six parts. The parts are
         // collected as they are placed.
         let mut name_fixed = 0.0_f32;
         let line_w = ui
@@ -180,12 +188,6 @@ pub(super) fn show_destination(
                         }
                     }
 
-                    let remove_resp = ui.button(i18n::t("row.remove"));
-                    name_fixed += remove_resp.rect.width();
-                    if remove_resp.clicked() {
-                        actions.remove = true;
-                    }
-
                     if is_proc_running {
                         // A process running with administrator
                         // rights cannot be stopped from here:
@@ -242,476 +244,519 @@ pub(super) fn show_destination(
             })
             .inner;
         name_line = (line_w, name_growth);
-        natural_inner = natural_inner.max(name_fixed + 120.0 + item_spacing_x * 6.0);
-        let line_w = ui
-            .horizontal(|ui| {
-                if ui
-                    .checkbox(&mut entry.config.use_osc, i18n::t("row.use_osc"))
-                    .on_hover_text(i18n::t("row.use_osc_hover"))
-                    .changed()
-                {
-                    actions.changed = true;
-                }
-                if use_osc {
-                    if ui
-                        .checkbox(&mut entry.config.enabled, i18n::t("row.relay"))
-                        .on_hover_text(i18n::t("row.relay_hover"))
-                        .changed()
-                    {
-                        actions.changed = true;
-                    }
-                    if ui
-                        .button(i18n::t("row.test_packet"))
-                        .on_hover_text(i18n::t("row.test_packet_hover"))
-                        .clicked()
-                    {
-                        actions.test_packet = true;
-                    }
-                }
-                ui.min_rect().width()
-            })
-            .inner;
-        natural_inner = natural_inner.max(line_w);
-        // The host and port lines exist only while OSC is on:
-        // with it off they held no function but still took two
-        // lines of the row, shown disabled. The relay target
-        // and test controls on the line above already hide the
-        // same way.
-        if use_osc {
-            let line_w = ui
-                .horizontal(|ui| {
-                    ui.label(i18n::t("row.host"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut entry.config.host).desired_width(110.0),
-                        )
-                        .changed()
-                    {
-                        actions.changed = true;
-                    }
-                    ui.min_rect().width()
-                })
-                .inner;
-            natural_inner = natural_inner.max(line_w);
-            let line_w = ui
-                .horizontal(|ui| {
-                    ui.label(i18n::t("row.port"));
-                    let port_resp = ui
-                        .add(egui::TextEdit::singleline(&mut entry.port_text).desired_width(56.0));
-                    let port_resp = port_resp.on_hover_text(i18n::t("row.port_hover"));
-                    if port_resp.changed() {
-                        let normalized = crate::normalize_fullwidth_digits(&entry.port_text);
-                        if normalized != entry.port_text {
-                            entry.port_text = normalized;
-                        }
-                        if let Ok(p) = entry.port_text.trim().parse::<u16>() {
-                            if p > 0 {
-                                entry.config.port = p;
-                                actions.changed = true;
-                            }
-                        }
-                    }
-                    if port_resp.lost_focus() {
-                        let restored = entry.config.port.to_string();
-                        if entry.port_text != restored {
-                            actions.port_revert_notice = Some(i18n::tf(
-                                "log.app.port_input_restored",
-                                &[("text", entry.port_text.as_str()), ("port", &restored)],
-                            ));
-                            entry.port_text = restored;
-                        }
-                    }
-                    ui.min_rect().width()
-                })
-                .inner;
-            natural_inner = natural_inner.max(line_w);
-            // While the port text does not parse, say so in
-            // words under the field: the restore on focus loss
-            // is logged, but a line here is what the user sees
-            // while they can still fix the input.
-            if !port_text_valid(&entry.port_text) {
-                let hint = ui.label(
-                    egui::RichText::new(i18n::t("common.port_invalid"))
-                        .color(status_color(ui, Status::Error))
-                        .small(),
-                );
-                natural_inner = natural_inner.max(hint.rect.width());
-            }
+        natural_inner = natural_inner.max(name_fixed + 120.0 + item_spacing_x * 5.0);
+        // The unapplied marker rides on the Details header
+        // too: while the section is closed it is the only
+        // place the pending automation edits show.
+        let automation_dirty = entry.automation_draft.differs_from(&entry.config);
+        let mut details_title = i18n::t("row.details").to_string();
+        if automation_dirty {
+            details_title.push_str(i18n::t("row.auto_unapplied"));
         }
-        let mut file_growth = 0.0_f32;
-        // The file line's natural width is summed from its
-        // parts like the name line's: the label and the Browse
-        // button at their own widths, the file field at its
-        // minimum, and the two gaps between the three parts.
-        let mut file_fixed = 0.0_f32;
-        let line_w = ui
-            .horizontal(|ui| {
-                file_fixed += ui.label(i18n::t("row.file")).rect.width();
-
-                // Same layout rule as the name line: the fixed
-                // controls anchor right-to-left at their natural
-                // sizes and the file field, added last, takes the
-                // width that remains.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let browse_resp = ui.button(i18n::t("common.browse"));
-                    file_fixed += browse_resp.rect.width();
-                    if browse_resp
-                        .on_hover_text(i18n::t("row.browse_hover"))
-                        .clicked()
-                    {
-                        if let Some(path) = pick_file_dialog(owner_hwnd) {
-                            retarget_entry_file(entry, &path);
+        let details_resp = egui::CollapsingHeader::new(details_title)
+            .id_salt((entry.id, "details"))
+            .open(Some(details_open))
+            .show(ui, |ui| {
+                let line_w = ui
+                    .horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut entry.config.use_osc, i18n::t("row.use_osc"))
+                            .on_hover_text(i18n::t("row.use_osc_hover"))
+                            .changed()
+                        {
                             actions.changed = true;
                         }
-                    }
-
-                    let file_width = flexible_field_width(ui.available_width(), 140.0);
-                    file_growth = file_width - 140.0;
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut entry.config.exe_path)
-                                .desired_width(file_width)
-                                .hint_text(i18n::t("row.file_hint")),
-                        )
-                        .changed()
-                    {
-                        actions.changed = true;
-                    }
-                });
-                ui.min_rect().width()
-            })
-            .inner;
-        file_line = (line_w, file_growth);
-        natural_inner = natural_inner.max(file_fixed + 140.0 + item_spacing_x * 2.0);
-        let line_w = ui
-            .horizontal(|ui| {
-                ui.label(i18n::t("row.args"));
-                let args_resp = ui.add(
-                    egui::TextEdit::singleline(&mut entry.config.args_template)
-                        .desired_width(170.0)
-                        .hint_text("{RcvIp} {RcvPort}"),
-                );
-                let args_resp = args_resp.on_hover_text(i18n::t("row.args_hover"));
-                if args_resp.changed() {
-                    actions.changed = true;
-                }
-                ui.min_rect().width()
-            })
-            .inner;
-        natural_inner = natural_inner.max(line_w);
-        let line_w = ui
-            .horizontal(|ui| {
-                ui.label(i18n::t("row.working_dir"));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut entry.working_dir_text)
-                            .desired_width(150.0)
-                            .hint_text(i18n::t("args.hint_optional")),
-                    )
-                    .changed()
-                {
-                    let trimmed = entry.working_dir_text.trim();
-                    entry.config.working_dir = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    };
-                    actions.changed = true;
-                }
-                ui.min_rect().width()
-            })
-            .inner;
-        natural_inner = natural_inner.max(line_w);
-        // Order and start-on-launch sit outside the Automation
-        // subsection: ordering is list management and start-on-launch
-        // is a startup setting, neither is an automation trigger.
-        let mut move_up = false;
-        let mut move_down = false;
-        let line_w = ui
-            .horizontal(|ui| {
-                ui.label(i18n::t("row.order"));
-                if ui
-                    .add_enabled(can_move_up, egui::Button::new(i18n::t("row.up")))
-                    .on_hover_text(i18n::t("row.up_hover"))
-                    .on_disabled_hover_text(i18n::t("row.up_hover"))
-                    .clicked()
-                {
-                    move_up = true;
-                }
-                if ui
-                    .add_enabled(can_move_down, egui::Button::new(i18n::t("row.down")))
-                    .on_hover_text(i18n::t("row.down_hover"))
-                    .on_disabled_hover_text(i18n::t("row.down_hover"))
-                    .clicked()
-                {
-                    move_down = true;
-                }
-                ui.separator();
-                if ui
-                    .checkbox(
-                        &mut entry.config.start_on_launch,
-                        i18n::t("row.start_on_launch"),
-                    )
-                    .on_hover_text(i18n::t("row.start_on_launch_hover"))
-                    .changed()
-                {
-                    actions.changed = true;
-                }
-                ui.min_rect().width()
-            })
-            .inner;
-        natural_inner = natural_inner.max(line_w);
-        // The summary names the applied settings (the config);
-        // unapplied draft edits get their own marker on the header
-        // so they are visible while the section is collapsed.
-        let automation_dirty = entry.automation_draft.differs_from(&entry.config);
-        let summary = entry.automation_summary();
-        let summary_empty = summary.is_empty();
-        let mut header = if summary_empty {
-            // Just the feature's name while nothing is set yet;
-            // the one-line explanation sits inside the section
-            // (below) instead of stretching the header.
-            i18n::t("row.auto_header_empty").to_string()
-        } else {
-            i18n::tf("row.auto_header", &[("summary", &summary)])
-        };
-        if automation_dirty {
-            header.push_str(i18n::t("row.auto_unapplied"));
-        }
-        let mut apply_draft = false;
-        let mut discard_draft = false;
-        egui::CollapsingHeader::new(header)
-            .id_salt((entry.id, "automation"))
-            .default_open(false)
-            .show(ui, |ui| {
-                if summary_empty {
-                    ui.label(i18n::t("row.auto_note"));
-                }
-                // One source per pair of lines — its connect
-                // setting, then its disconnect setting — instead
-                // of a three-column grid whose rows ran the
-                // row's full old width.
-                egui::Grid::new((entry.id, "automation_grid"))
-                    .num_columns(3)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(i18n::t("row.hmd"));
-                        ui.label(i18n::t("row.on_connect"));
-                        trigger_combo_cell(
-                            ui,
-                            (entry.id, "hmd_connect"),
-                            entry
-                                .automation_draft
-                                .event_mut(crate::triggers::TriggerSource::Hmd, true),
-                        );
-                        ui.end_row();
-
-                        ui.label("");
-                        ui.label(i18n::t("row.on_disconnect"));
-                        trigger_combo_cell(
-                            ui,
-                            (entry.id, "hmd_disconnect"),
-                            entry
-                                .automation_draft
-                                .event_mut(crate::triggers::TriggerSource::Hmd, false),
-                        );
-                        ui.end_row();
-
-                        ui.label("SteamVR");
-                        ui.label(i18n::t("row.on_connect"));
-                        trigger_combo_cell(
-                            ui,
-                            (entry.id, "steamvr_start"),
-                            entry
-                                .automation_draft
-                                .event_mut(crate::triggers::TriggerSource::SteamVr, true),
-                        );
-                        ui.end_row();
-
-                        ui.label("");
-                        ui.label(i18n::t("row.on_disconnect"));
-                        trigger_combo_cell(
-                            ui,
-                            (entry.id, "steamvr_stop"),
-                            entry
-                                .automation_draft
-                                .event_mut(crate::triggers::TriggerSource::SteamVr, false),
-                        );
-                        ui.end_row();
-
-                        ui.label("VRChat");
-                        ui.label(i18n::t("row.on_connect"));
-                        trigger_combo_cell(
-                            ui,
-                            (entry.id, "vrchat_start"),
-                            entry
-                                .automation_draft
-                                .event_mut(crate::triggers::TriggerSource::VrChat, true),
-                        );
-                        ui.end_row();
-
-                        ui.label("");
-                        ui.label(i18n::t("row.on_disconnect"));
-                        trigger_combo_cell(
-                            ui,
-                            (entry.id, "vrchat_stop"),
-                            entry
-                                .automation_draft
-                                .event_mut(crate::triggers::TriggerSource::VrChat, false),
-                        );
-                        ui.end_row();
-                    });
-                ui.add_space(4.0);
-                ui.label(i18n::t("row.conditions"));
-                ui.label(i18n::t("row.conditions_note"));
-                let mut remove_rule: Option<usize> = None;
-                // One rule per group of short lines — two
-                // requirement selectors, then the third with
-                // the action, then the delay and the remove
-                // button — instead of a six-column grid row.
-                for idx in 0..entry.automation_draft.conditions.len() {
-                    let rule_id = entry.automation_draft.conditions[idx].id.clone();
-                    let rule = &mut entry.automation_draft.conditions[idx];
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::t("row.hmd"));
-                        requirement_combo(
-                            ui,
-                            (entry.id, "cond_hmd", rule_id.clone()),
-                            &mut rule.hmd,
-                            i18n::t("common.connected"),
-                            i18n::t("common.not_connected"),
-                        );
-                        ui.label("SteamVR");
-                        requirement_combo(
-                            ui,
-                            (entry.id, "cond_steamvr", rule_id.clone()),
-                            &mut rule.steamvr,
-                            i18n::t("common.running"),
-                            i18n::t("common.not_running"),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("VRChat");
-                        requirement_combo(
-                            ui,
-                            (entry.id, "cond_vrchat", rule_id.clone()),
-                            &mut rule.vrchat,
-                            i18n::t("common.running"),
-                            i18n::t("common.not_running"),
-                        );
-                        ui.label(i18n::t("row.action"));
-                        egui::ComboBox::from_id_salt((entry.id, "cond_action", rule_id))
-                            .selected_text(rule.action.label())
-                            .width(72.0)
-                            .show_ui(ui, |ui| {
-                                for option in [TriggerAction::Start, TriggerAction::Stop] {
-                                    ui.selectable_value(&mut rule.action, option, option.label());
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::t("row.delay"));
-                        ui.add(
-                            egui::DragValue::new(&mut rule.delay_secs)
-                                .range(0..=3600)
-                                .speed(1.0),
-                        )
-                        .on_hover_text(i18n::t("row.condition_delay_hover"));
-                        if ui.button(i18n::t("row.remove")).clicked() {
-                            remove_rule = Some(idx);
+                        if use_osc {
+                            if ui
+                                .checkbox(&mut entry.config.enabled, i18n::t("row.relay"))
+                                .on_hover_text(i18n::t("row.relay_hover"))
+                                .changed()
+                            {
+                                actions.changed = true;
+                            }
+                            if ui
+                                .button(i18n::t("row.test_packet"))
+                                .on_hover_text(i18n::t("row.test_packet_hover"))
+                                .clicked()
+                            {
+                                actions.test_packet = true;
+                            }
                         }
-                    });
-                    ui.add_space(4.0);
-                }
-                if let Some(idx) = remove_rule {
-                    entry.automation_draft.conditions.remove(idx);
-                }
-                if ui.button(i18n::t("row.add_condition")).clicked() {
-                    let id = config::fresh_rule_id(&entry.automation_draft.conditions);
-                    entry.automation_draft.conditions.push(ConditionRule {
-                        id,
-                        action: TriggerAction::Start,
-                        ..ConditionRule::default()
-                    });
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(automation_dirty, egui::Button::new(i18n::t("row.apply")))
-                        .on_hover_text(i18n::t("row.apply_hover"))
-                        .on_disabled_hover_text(i18n::t("row.apply_hover"))
-                        .clicked()
-                    {
-                        apply_draft = true;
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                natural_inner = natural_inner.max(line_w);
+                // The host and port lines exist only while OSC is on:
+                // with it off they held no function but still took two
+                // lines of the row, shown disabled. The relay target
+                // and test controls on the line above already hide the
+                // same way.
+                if use_osc {
+                    let line_w = ui
+                        .horizontal(|ui| {
+                            ui.label(i18n::t("row.host"));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut entry.config.host)
+                                        .desired_width(110.0),
+                                )
+                                .changed()
+                            {
+                                actions.changed = true;
+                            }
+                            ui.min_rect().width()
+                        })
+                        .inner;
+                    natural_inner = natural_inner.max(line_w);
+                    let line_w = ui
+                        .horizontal(|ui| {
+                            ui.label(i18n::t("row.port"));
+                            let port_resp = ui.add(
+                                egui::TextEdit::singleline(&mut entry.port_text)
+                                    .desired_width(56.0),
+                            );
+                            let port_resp = port_resp.on_hover_text(i18n::t("row.port_hover"));
+                            if port_resp.changed() {
+                                let normalized =
+                                    crate::normalize_fullwidth_digits(&entry.port_text);
+                                if normalized != entry.port_text {
+                                    entry.port_text = normalized;
+                                }
+                                if let Ok(p) = entry.port_text.trim().parse::<u16>() {
+                                    if p > 0 {
+                                        entry.config.port = p;
+                                        actions.changed = true;
+                                    }
+                                }
+                            }
+                            if port_resp.lost_focus() {
+                                let restored = entry.config.port.to_string();
+                                if entry.port_text != restored {
+                                    actions.port_revert_notice = Some(i18n::tf(
+                                        "log.app.port_input_restored",
+                                        &[("text", entry.port_text.as_str()), ("port", &restored)],
+                                    ));
+                                    entry.port_text = restored;
+                                }
+                            }
+                            ui.min_rect().width()
+                        })
+                        .inner;
+                    natural_inner = natural_inner.max(line_w);
+                    // While the port text does not parse, say so in
+                    // words under the field: the restore on focus loss
+                    // is logged, but a line here is what the user sees
+                    // while they can still fix the input.
+                    if !port_text_valid(&entry.port_text) {
+                        let hint = ui.label(
+                            egui::RichText::new(i18n::t("common.port_invalid"))
+                                .color(status_color(ui, Status::Error))
+                                .small(),
+                        );
+                        natural_inner = natural_inner.max(hint.rect.width());
                     }
-                    if ui
-                        .add_enabled(automation_dirty, egui::Button::new(i18n::t("row.discard")))
-                        .on_hover_text(i18n::t("row.discard_hover"))
-                        .on_disabled_hover_text(i18n::t("row.discard_hover"))
-                        .clicked()
-                    {
-                        discard_draft = true;
-                    }
-                });
-            });
-        if apply_draft {
-            entry.automation_draft.apply_to(&mut entry.config);
-            entry.refresh_automation_summary();
-            actions.changed = true;
-            actions.automation_applied = true;
-        }
-        if discard_draft {
-            entry.automation_draft = AutomationDraft::from_config(&entry.config);
-        }
-        actions.move_up = move_up;
-        actions.move_down = move_down;
-        let line_w = ui
-            .horizontal(|ui| {
-                ui.label(i18n::t("common.folder"));
-                let mut selected = if !entry.config.folder.is_empty()
-                    && folders.iter().any(|f| f == &entry.config.folder)
-                {
-                    entry.config.folder.clone()
-                } else {
-                    String::new()
-                };
-                let selected_text = if selected.is_empty() {
-                    i18n::t("apps.ungrouped").to_string()
-                } else {
-                    selected.clone()
-                };
-                let mut picked = false;
-                egui::ComboBox::from_id_salt((entry.id, "folder"))
-                    .selected_text(selected_text)
-                    .width(140.0)
-                    .show_ui(ui, |ui| {
+                }
+                let mut file_growth = 0.0_f32;
+                // The file line's natural width is summed from its
+                // parts like the name line's: the label and the Browse
+                // button at their own widths, the file field at its
+                // minimum, and the two gaps between the three parts.
+                let mut file_fixed = 0.0_f32;
+                let line_w = ui
+                    .horizontal(|ui| {
+                        file_fixed += ui.label(i18n::t("row.file")).rect.width();
+
+                        // Same layout rule as the name line: the fixed
+                        // controls anchor right-to-left at their natural
+                        // sizes and the file field, added last, takes the
+                        // width that remains.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let browse_resp = ui.button(i18n::t("common.browse"));
+                            file_fixed += browse_resp.rect.width();
+                            if browse_resp
+                                .on_hover_text(i18n::t("row.browse_hover"))
+                                .clicked()
+                            {
+                                if let Some(path) = pick_file_dialog(owner_hwnd) {
+                                    retarget_entry_file(entry, &path);
+                                    actions.changed = true;
+                                }
+                            }
+
+                            let file_width = flexible_field_width(ui.available_width(), 140.0);
+                            file_growth = file_width - 140.0;
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut entry.config.exe_path)
+                                        .desired_width(file_width)
+                                        .hint_text(i18n::t("row.file_hint")),
+                                )
+                                .changed()
+                            {
+                                actions.changed = true;
+                            }
+                        });
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                file_line = (line_w, file_growth);
+                natural_inner = natural_inner.max(file_fixed + 140.0 + item_spacing_x * 2.0);
+                let line_w = ui
+                    .horizontal(|ui| {
+                        ui.label(i18n::t("row.args"));
+                        let args_resp = ui.add(
+                            egui::TextEdit::singleline(&mut entry.config.args_template)
+                                .desired_width(170.0)
+                                .hint_text("{RcvIp} {RcvPort}"),
+                        );
+                        let args_resp = args_resp.on_hover_text(i18n::t("row.args_hover"));
+                        if args_resp.changed() {
+                            actions.changed = true;
+                        }
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                natural_inner = natural_inner.max(line_w);
+                let line_w = ui
+                    .horizontal(|ui| {
+                        ui.label(i18n::t("row.working_dir"));
                         if ui
-                            .selectable_value(
-                                &mut selected,
-                                String::new(),
-                                i18n::t("apps.ungrouped"),
+                            .add(
+                                egui::TextEdit::singleline(&mut entry.working_dir_text)
+                                    .desired_width(150.0)
+                                    .hint_text(i18n::t("args.hint_optional")),
                             )
                             .changed()
                         {
-                            picked = true;
+                            let trimmed = entry.working_dir_text.trim();
+                            entry.config.working_dir = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed.to_string())
+                            };
+                            actions.changed = true;
                         }
-                        for folder in folders {
-                            if ui
-                                .selectable_value(&mut selected, folder.clone(), folder.as_str())
-                                .changed()
-                            {
-                                picked = true;
-                            }
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                natural_inner = natural_inner.max(line_w);
+                // Order and start-on-launch sit outside the Automation
+                // subsection: ordering is list management and start-on-launch
+                // is a startup setting, neither is an automation trigger.
+                let mut move_up = false;
+                let mut move_down = false;
+                let line_w = ui
+                    .horizontal(|ui| {
+                        ui.label(i18n::t("row.order"));
+                        if ui
+                            .add_enabled(can_move_up, egui::Button::new(i18n::t("row.up")))
+                            .on_hover_text(i18n::t("row.up_hover"))
+                            .on_disabled_hover_text(i18n::t("row.up_hover"))
+                            .clicked()
+                        {
+                            move_up = true;
                         }
-                    });
-                if picked {
-                    entry.config.folder = selected;
-                    actions.changed = true;
+                        if ui
+                            .add_enabled(can_move_down, egui::Button::new(i18n::t("row.down")))
+                            .on_hover_text(i18n::t("row.down_hover"))
+                            .on_disabled_hover_text(i18n::t("row.down_hover"))
+                            .clicked()
+                        {
+                            move_down = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .checkbox(
+                                &mut entry.config.start_on_launch,
+                                i18n::t("row.start_on_launch"),
+                            )
+                            .on_hover_text(i18n::t("row.start_on_launch_hover"))
+                            .changed()
+                        {
+                            actions.changed = true;
+                        }
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                natural_inner = natural_inner.max(line_w);
+                // The summary names the applied settings (the config);
+                // unapplied draft edits get their own marker on the header
+                // so they are visible while the section is collapsed.
+                // (automation_dirty was computed above, for the Details
+                // header's marker.)
+                let summary = entry.automation_summary();
+                let summary_empty = summary.is_empty();
+                let mut header = if summary_empty {
+                    // Just the feature's name while nothing is set yet;
+                    // the one-line explanation sits inside the section
+                    // (below) instead of stretching the header.
+                    i18n::t("row.auto_header_empty").to_string()
+                } else {
+                    i18n::tf("row.auto_header", &[("summary", &summary)])
+                };
+                if automation_dirty {
+                    header.push_str(i18n::t("row.auto_unapplied"));
                 }
-                ui.min_rect().width()
-            })
-            .inner;
-        natural_inner = natural_inner.max(line_w);
+                let mut apply_draft = false;
+                let mut discard_draft = false;
+                egui::CollapsingHeader::new(header)
+                    .id_salt((entry.id, "automation"))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if summary_empty {
+                            ui.label(i18n::t("row.auto_note"));
+                        }
+                        // One source per pair of lines — its connect
+                        // setting, then its disconnect setting — instead
+                        // of a three-column grid whose rows ran the
+                        // row's full old width.
+                        egui::Grid::new((entry.id, "automation_grid"))
+                            .num_columns(3)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(i18n::t("row.hmd"));
+                                ui.label(i18n::t("row.on_connect"));
+                                trigger_combo_cell(
+                                    ui,
+                                    (entry.id, "hmd_connect"),
+                                    entry
+                                        .automation_draft
+                                        .event_mut(crate::triggers::TriggerSource::Hmd, true),
+                                );
+                                ui.end_row();
+
+                                ui.label("");
+                                ui.label(i18n::t("row.on_disconnect"));
+                                trigger_combo_cell(
+                                    ui,
+                                    (entry.id, "hmd_disconnect"),
+                                    entry
+                                        .automation_draft
+                                        .event_mut(crate::triggers::TriggerSource::Hmd, false),
+                                );
+                                ui.end_row();
+
+                                ui.label("SteamVR");
+                                ui.label(i18n::t("row.on_connect"));
+                                trigger_combo_cell(
+                                    ui,
+                                    (entry.id, "steamvr_start"),
+                                    entry
+                                        .automation_draft
+                                        .event_mut(crate::triggers::TriggerSource::SteamVr, true),
+                                );
+                                ui.end_row();
+
+                                ui.label("");
+                                ui.label(i18n::t("row.on_disconnect"));
+                                trigger_combo_cell(
+                                    ui,
+                                    (entry.id, "steamvr_stop"),
+                                    entry
+                                        .automation_draft
+                                        .event_mut(crate::triggers::TriggerSource::SteamVr, false),
+                                );
+                                ui.end_row();
+
+                                ui.label("VRChat");
+                                ui.label(i18n::t("row.on_connect"));
+                                trigger_combo_cell(
+                                    ui,
+                                    (entry.id, "vrchat_start"),
+                                    entry
+                                        .automation_draft
+                                        .event_mut(crate::triggers::TriggerSource::VrChat, true),
+                                );
+                                ui.end_row();
+
+                                ui.label("");
+                                ui.label(i18n::t("row.on_disconnect"));
+                                trigger_combo_cell(
+                                    ui,
+                                    (entry.id, "vrchat_stop"),
+                                    entry
+                                        .automation_draft
+                                        .event_mut(crate::triggers::TriggerSource::VrChat, false),
+                                );
+                                ui.end_row();
+                            });
+                        ui.add_space(4.0);
+                        ui.label(i18n::t("row.conditions"));
+                        ui.label(i18n::t("row.conditions_note"));
+                        let mut remove_rule: Option<usize> = None;
+                        // One rule per group of short lines — two
+                        // requirement selectors, then the third with
+                        // the action, then the delay and the remove
+                        // button — instead of a six-column grid row.
+                        for idx in 0..entry.automation_draft.conditions.len() {
+                            let rule_id = entry.automation_draft.conditions[idx].id.clone();
+                            let rule = &mut entry.automation_draft.conditions[idx];
+                            ui.horizontal(|ui| {
+                                ui.label(i18n::t("row.hmd"));
+                                requirement_combo(
+                                    ui,
+                                    (entry.id, "cond_hmd", rule_id.clone()),
+                                    &mut rule.hmd,
+                                    i18n::t("common.connected"),
+                                    i18n::t("common.not_connected"),
+                                );
+                                ui.label("SteamVR");
+                                requirement_combo(
+                                    ui,
+                                    (entry.id, "cond_steamvr", rule_id.clone()),
+                                    &mut rule.steamvr,
+                                    i18n::t("common.running"),
+                                    i18n::t("common.not_running"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("VRChat");
+                                requirement_combo(
+                                    ui,
+                                    (entry.id, "cond_vrchat", rule_id.clone()),
+                                    &mut rule.vrchat,
+                                    i18n::t("common.running"),
+                                    i18n::t("common.not_running"),
+                                );
+                                ui.label(i18n::t("row.action"));
+                                egui::ComboBox::from_id_salt((entry.id, "cond_action", rule_id))
+                                    .selected_text(rule.action.label())
+                                    .width(72.0)
+                                    .show_ui(ui, |ui| {
+                                        for option in [TriggerAction::Start, TriggerAction::Stop] {
+                                            ui.selectable_value(
+                                                &mut rule.action,
+                                                option,
+                                                option.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(i18n::t("row.delay"));
+                                ui.add(
+                                    egui::DragValue::new(&mut rule.delay_secs)
+                                        .range(0..=3600)
+                                        .speed(1.0),
+                                )
+                                .on_hover_text(i18n::t("row.condition_delay_hover"));
+                                if ui.button(i18n::t("row.remove")).clicked() {
+                                    remove_rule = Some(idx);
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(idx) = remove_rule {
+                            entry.automation_draft.conditions.remove(idx);
+                        }
+                        if ui.button(i18n::t("row.add_condition")).clicked() {
+                            let id = config::fresh_rule_id(&entry.automation_draft.conditions);
+                            entry.automation_draft.conditions.push(ConditionRule {
+                                id,
+                                action: TriggerAction::Start,
+                                ..ConditionRule::default()
+                            });
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    automation_dirty,
+                                    egui::Button::new(i18n::t("row.apply")),
+                                )
+                                .on_hover_text(i18n::t("row.apply_hover"))
+                                .on_disabled_hover_text(i18n::t("row.apply_hover"))
+                                .clicked()
+                            {
+                                apply_draft = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    automation_dirty,
+                                    egui::Button::new(i18n::t("row.discard")),
+                                )
+                                .on_hover_text(i18n::t("row.discard_hover"))
+                                .on_disabled_hover_text(i18n::t("row.discard_hover"))
+                                .clicked()
+                            {
+                                discard_draft = true;
+                            }
+                        });
+                    });
+                if apply_draft {
+                    entry.automation_draft.apply_to(&mut entry.config);
+                    entry.refresh_automation_summary();
+                    actions.changed = true;
+                    actions.automation_applied = true;
+                }
+                if discard_draft {
+                    entry.automation_draft = AutomationDraft::from_config(&entry.config);
+                }
+                actions.move_up = move_up;
+                actions.move_down = move_down;
+                let line_w = ui
+                    .horizontal(|ui| {
+                        ui.label(i18n::t("common.folder"));
+                        let mut selected = if !entry.config.folder.is_empty()
+                            && folders.iter().any(|f| f == &entry.config.folder)
+                        {
+                            entry.config.folder.clone()
+                        } else {
+                            String::new()
+                        };
+                        let selected_text = if selected.is_empty() {
+                            i18n::t("apps.ungrouped").to_string()
+                        } else {
+                            selected.clone()
+                        };
+                        let mut picked = false;
+                        egui::ComboBox::from_id_salt((entry.id, "folder"))
+                            .selected_text(selected_text)
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut selected,
+                                        String::new(),
+                                        i18n::t("apps.ungrouped"),
+                                    )
+                                    .changed()
+                                {
+                                    picked = true;
+                                }
+                                for folder in folders {
+                                    if ui
+                                        .selectable_value(
+                                            &mut selected,
+                                            folder.clone(),
+                                            folder.as_str(),
+                                        )
+                                        .changed()
+                                    {
+                                        picked = true;
+                                    }
+                                }
+                            });
+                        if picked {
+                            entry.config.folder = selected;
+                            actions.changed = true;
+                        }
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                natural_inner = natural_inner.max(line_w);
+                // Remove sits at the bottom of the Details section,
+                // away from the Start/Stop buttons on the name line
+                // that are pressed over and over.
+                ui.horizontal(|ui| {
+                    if ui.button(i18n::t("row.remove")).clicked() {
+                        actions.remove = true;
+                    }
+                });
+            });
+        if details_resp.header_response.clicked() {
+            actions.details_toggled = true;
+        }
         // Block elements that are not lines of their own —
         // the Automation header above all — still count
         // toward the natural width: the content's union width
@@ -996,6 +1041,7 @@ mod tests {
                                             true,
                                             true,
                                             0,
+                                            true,
                                         );
                                         frames.push(egui::Rect::from_min_max(
                                             egui::pos2(

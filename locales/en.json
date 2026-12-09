@@ -377,6 +377,7 @@
   "row.on_disconnect": "On disconnect / stop",
   "row.hmd": "HMD",
   "row.delay": "Delay (s)",
+  "row.details": "Details",
   "row.delay_hover": "Seconds to wait after the event before running the action; 0 runs immediately. If the opposite event happens first, the pending action is canceled.",
   "row.action": "Action",
   "row.add_condition": "Add condition",

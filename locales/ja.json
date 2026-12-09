@@ -377,6 +377,7 @@
   "row.on_disconnect": "切断時・停止時",
   "row.hmd": "HMD",
   "row.delay": "遅延（秒）",
+  "row.details": "詳しく見る",
   "row.delay_hover": "イベントが起きてからアクションを実行するまでの秒数です。0 のときはすぐ実行します。反対のイベントが先に起きると、待機中のアクションは取り消されます",
   "row.action": "アクション",
   "row.add_condition": "条件を追加",
