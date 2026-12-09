@@ -117,6 +117,7 @@
   "log.launcher.status_check_failed_plain": "プロセスの状態を確認できませんでした",
   "log.launcher.stop_failed": "[{name}] 停止できませんでした（{path}）: {error}",
   "log.launcher.stop_failed_admin": "[{name}] 停止できませんでした（{path}）: 管理者権限で動いているため、このランチャーからは停止できません。アプリ自身から終了してください",
+  "log.launcher.stop_wait_timeout": "[{name}] 停止から {seconds} 秒経っても終了していません。待つのをやめます",
   "log.launcher.stopped": "[{name}] 停止しました（{path}）",
   "log.launcher.vrchat_adopted": "[{name}] 起動しました（PID: {pid}）",
   "log.launcher.vrchat_adopted_window": "[{name}] 取り込み時点のメインウィンドウ: {size}",

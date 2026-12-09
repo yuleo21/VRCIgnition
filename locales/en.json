@@ -117,6 +117,7 @@
   "log.launcher.status_check_failed_plain": "Could not check process status",
   "log.launcher.stop_failed": "[{name}] Could not stop ({path}): {error}",
   "log.launcher.stop_failed_admin": "[{name}] Could not stop ({path}): Running as administrator so it cannot be stopped from this launcher; close the app itself.",
+  "log.launcher.stop_wait_timeout": "[{name}] Still running {seconds} seconds after the stop; no longer waiting",
   "log.launcher.stopped": "[{name}] Stopped ({path})",
   "log.launcher.vrchat_adopted": "[{name}] Started (PID: {pid})",
   "log.launcher.vrchat_adopted_window": "[{name}] Main window at adoption: {size}",

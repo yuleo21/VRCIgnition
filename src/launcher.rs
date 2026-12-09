@@ -130,6 +130,58 @@ fn exit_status_text(code: Option<String>) -> String {
     }
 }
 
+/// How long Stop waits for a terminated process to actually
+/// exit before giving up on the wait. The wait runs on the
+/// caller's thread (a manual Stop, a trigger's stop, stop_all),
+/// so it must never be open-ended: a process lingering in its
+/// own teardown would otherwise hold the whole app. Matches
+/// the bound ShellProcess::reap has always had.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// The interval the bounded kill wait polls at: short enough
+/// that a process exiting promptly is noticed at once, long
+/// enough that the loop is not a busy spin.
+const KILL_WAIT_POLL: Duration = Duration::from_millis(50);
+
+/// What one bounded kill-wait poll does, decided from the
+/// deadline, the time, and whether the process has exited.
+/// An exit wins over the deadline, as in
+/// graceful_stop_decision: a process that is gone when the
+/// poll runs counts as exited, even if the wait has just
+/// run out.
+#[derive(Debug, PartialEq, Eq)]
+enum KillWaitDecision {
+    Exited,
+    TimedOut,
+    Wait,
+}
+
+fn kill_wait_decision(deadline: Instant, now: Instant, exited: bool) -> KillWaitDecision {
+    match (exited, now >= deadline) {
+        (true, _) => KillWaitDecision::Exited,
+        (false, true) => KillWaitDecision::TimedOut,
+        (false, false) => KillWaitDecision::Wait,
+    }
+}
+
+/// Waits for a terminated child to exit, up to KILL_WAIT.
+/// True when the child exited inside the wait; false when the
+/// wait ran out with the child still going (its teardown is
+/// left to finish on its own; the entry is already being
+/// dropped). A status check that errors counts as exited:
+/// there is nothing left to wait for.
+fn wait_child_bounded(child: &mut Child) -> bool {
+    let deadline = Instant::now() + KILL_WAIT;
+    loop {
+        let exited = !matches!(child.try_wait(), Ok(None));
+        match kill_wait_decision(deadline, Instant::now(), exited) {
+            KillWaitDecision::Exited => return true,
+            KillWaitDecision::TimedOut => return false,
+            KillWaitDecision::Wait => std::thread::sleep(KILL_WAIT_POLL),
+        }
+    }
+}
+
 impl ManagedProcess {
     fn pid(&self) -> u32 {
         match &self.backend {
@@ -172,7 +224,13 @@ impl ManagedProcess {
         }
     }
 
-    fn kill(&mut self) -> Result<(), String> {
+    /// Terminates the process (its whole job tree where it has
+    /// one) and waits for it to exit, up to KILL_WAIT. Ok(true)
+    /// when the process exited inside the wait; Ok(false) when
+    /// the termination went out but the process had not exited
+    /// by the deadline — the stop still counts (the entry is
+    /// being torn down), and the caller logs the timeout.
+    fn kill(&mut self) -> Result<bool, String> {
         #[cfg(windows)]
         if let Some(job) = self.job {
             use windows_sys::Win32::Foundation::HANDLE;
@@ -180,9 +238,9 @@ impl ManagedProcess {
 
             if unsafe { TerminateJobObject(job as HANDLE, 1) } != 0 {
                 // The whole tree is terminated; reap the main process.
-                let result = self.reap_main();
+                let exited = self.reap_main();
                 self.close_job();
-                return result;
+                return Ok(exited);
             }
             // Fall through to the per-process kill. The job handle
             // is closed below either way, so a stopped entry never
@@ -191,8 +249,7 @@ impl ManagedProcess {
         let result = match &mut self.backend {
             ProcessBackend::Child(child) => {
                 child.kill().map_err(|err| err.to_string())?;
-                let _ = child.wait();
-                Ok(())
+                Ok(wait_child_bounded(child))
             }
             #[cfg(windows)]
             ProcessBackend::Shell(shell) => shell.kill(),
@@ -214,19 +271,15 @@ impl ManagedProcess {
         }
     }
 
-    /// Waits for the main process after its whole job was terminated.
+    /// Waits for the main process after its whole job was
+    /// terminated, bounded like the plain kill's wait. True
+    /// when it exited inside the wait.
     #[cfg(windows)]
-    fn reap_main(&mut self) -> Result<(), String> {
+    fn reap_main(&mut self) -> bool {
         match &mut self.backend {
-            ProcessBackend::Child(child) => {
-                let _ = child.wait();
-                Ok(())
-            }
+            ProcessBackend::Child(child) => wait_child_bounded(child),
             #[cfg(windows)]
-            ProcessBackend::Shell(shell) => {
-                shell.reap();
-                Ok(())
-            }
+            ProcessBackend::Shell(shell) => shell.reap(),
         }
     }
 }
@@ -314,11 +367,15 @@ impl ShellProcess {
         }
     }
 
-    fn kill(&mut self) -> Result<(), String> {
+    /// Terminates the process and waits for it to exit, up to
+    /// KILL_WAIT (through reap). Ok(true) when it exited inside
+    /// the wait, Ok(false) when it had not exited by the
+    /// deadline — the same contract as ManagedProcess::kill.
+    fn kill(&mut self) -> Result<bool, String> {
         use windows_sys::Win32::System::Threading::TerminateProcess;
 
         if self.handle == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let result = unsafe { TerminateProcess(self.handle(), 1) };
         if result == 0 {
@@ -327,24 +384,24 @@ impl ShellProcess {
             // and exit polling still needs the handle.
             return Err(std::io::Error::last_os_error().to_string());
         }
-        self.reap();
-        Ok(())
+        Ok(self.reap())
     }
 
-    /// Waits for the process to end and closes its handle, without
-    /// terminating it (used after a job-wide termination).
-    fn reap(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
+    /// Waits for the process to end, up to KILL_WAIT, and closes
+    /// its handle, without terminating it (used after a job-wide
+    /// termination, and by this backend's own kill). True when
+    /// the process exited inside the wait.
+    fn reap(&mut self) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
         if self.handle == 0 {
-            return;
+            return true;
         }
-        unsafe {
-            WaitForSingleObject(self.handle(), 5000);
-            CloseHandle(self.handle());
-        }
+        let waited = unsafe { WaitForSingleObject(self.handle(), KILL_WAIT.as_millis() as u32) };
+        unsafe { CloseHandle(self.handle()) };
         self.handle = 0;
+        waited == WAIT_OBJECT_0
     }
 }
 
@@ -2204,7 +2261,20 @@ impl Launcher {
             true
         } else {
             match proc.kill() {
-                Ok(()) => {
+                Ok(exited) => {
+                    if !exited {
+                        // The termination went out but the process
+                        // outlived the bounded wait: say so, so the
+                        // stop line below does not read as if the
+                        // process were confirmed gone.
+                        logger.push(i18n::tf(
+                            "log.launcher.stop_wait_timeout",
+                            &[
+                                ("name", name),
+                                ("seconds", &KILL_WAIT.as_secs().to_string()),
+                            ],
+                        ));
+                    }
                     logger.push(i18n::tf(
                         "log.launcher.stopped",
                         &[("name", name), ("path", &proc.exe_path)],
@@ -2673,6 +2743,36 @@ mod tests {
         assert_eq!(
             graceful_stop_decision(now - Duration::from_secs(1), now, true),
             GracefulStopDecision::ForceStop
+        );
+    }
+
+    #[test]
+    fn kill_wait_finishes_when_the_process_exits() {
+        let now = Instant::now();
+        // Exited inside the wait.
+        assert_eq!(
+            kill_wait_decision(now + KILL_WAIT, now, true),
+            KillWaitDecision::Exited
+        );
+        // An exit noticed as the wait runs out still counts: the
+        // process is gone, so the wait did not time out.
+        assert_eq!(kill_wait_decision(now, now, true), KillWaitDecision::Exited);
+    }
+
+    #[test]
+    fn kill_wait_waits_then_times_out() {
+        let now = Instant::now();
+        assert_eq!(
+            kill_wait_decision(now + KILL_WAIT, now, false),
+            KillWaitDecision::Wait
+        );
+        assert_eq!(
+            kill_wait_decision(now, now, false),
+            KillWaitDecision::TimedOut
+        );
+        assert_eq!(
+            kill_wait_decision(now - Duration::from_secs(1), now, false),
+            KillWaitDecision::TimedOut
         );
     }
 

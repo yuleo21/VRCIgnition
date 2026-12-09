@@ -310,6 +310,7 @@ pub const KEYS: &[&str] = &[
     "log.launcher.status_check_failed_plain",
     "log.launcher.stop_failed",
     "log.launcher.stop_failed_admin",
+    "log.launcher.stop_wait_timeout",
     "log.launcher.stopped",
     "log.launcher.vrchat_adopted",
     "log.launcher.vrchat_adopted_window",
