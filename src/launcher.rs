@@ -634,6 +634,17 @@ pub struct VrchatInstanceInfo {
     pub has_window: bool,
 }
 
+/// One queued (deferred) VRChat launch as the panel lists it:
+/// how the launch was set up, and how long its wait can still
+/// run before the launch is dropped. A queued launch has no
+/// instance yet — no number, no ports, no process — so it is
+/// listed separately from the instances, in request order.
+#[derive(Debug, Clone)]
+pub struct VrchatDeferredInfo {
+    pub origin: VrchatLaunchOrigin,
+    pub remaining: Duration,
+}
+
 /// The port facts one VRChat launch is judged against when it
 /// picks the OSC ports for its instance (SPEC 2.8): the two
 /// deconfliction switches from the VRChat settings, this
@@ -1145,6 +1156,24 @@ impl Launcher {
             self.refresh_vrchat_instances_cache();
         }
         &self.vrchat_instances_cache
+    }
+
+    /// The queued VRChat launches, in request order, as the
+    /// panel lists them under the instances: a deferred launch
+    /// is part of what the header's Stop acts on (it cancels
+    /// the queue first), so the panel shows it while it waits.
+    /// The remaining wait is measured against each launch's
+    /// deadline; a launch whose deadline has passed is dropped
+    /// by the next exit poll and reads as zero here until then.
+    pub fn vrchat_deferred_launches(&self) -> Vec<VrchatDeferredInfo> {
+        let now = Instant::now();
+        self.vrchat_deferred
+            .iter()
+            .map(|launch| VrchatDeferredInfo {
+                origin: launch.origin.clone(),
+                remaining: launch.deadline.saturating_duration_since(now),
+            })
+            .collect()
     }
 
     /// Rebuilds the cached panel rows from the current tracking
@@ -3547,6 +3576,47 @@ mod tests {
             .any(|pair| *pair == (9100, 9101)));
         launcher.stop_all(&logger);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_launches_are_listed_with_origin_and_remaining_wait() {
+        // The panel lists the queue the header's Stop acts on:
+        // each queued launch with the origin it will record
+        // when it fires and the wait it has left, in request
+        // order. An expired launch reads as no wait left (the
+        // exit poll drops it).
+        let mut launcher = Launcher::default();
+        assert!(launcher.vrchat_deferred_launches().is_empty());
+        let queued = |origin: VrchatLaunchOrigin, wait: Duration| VrchatDeferredLaunch {
+            entry_id: 7,
+            exe: "launch.exe".to_string(),
+            args: VrchatArgs::default(),
+            avoid_in_conflict: true,
+            avoid_out_conflict: true,
+            origin,
+            deadline: Instant::now() + wait,
+        };
+        launcher.vrchat_deferred.push_back(queued(
+            VrchatLaunchOrigin::Preset("Alpha".to_string()),
+            Duration::from_secs(90),
+        ));
+        launcher
+            .vrchat_deferred
+            .push_back(queued(VrchatLaunchOrigin::Custom, Duration::ZERO));
+        let listed = launcher.vrchat_deferred_launches();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed[0].origin,
+            VrchatLaunchOrigin::Preset("Alpha".to_string())
+        );
+        assert!(
+            listed[0].remaining <= Duration::from_secs(90)
+                && listed[0].remaining > Duration::from_secs(89),
+            "remaining was {:?}",
+            listed[0].remaining
+        );
+        assert_eq!(listed[1].origin, VrchatLaunchOrigin::Custom);
+        assert_eq!(listed[1].remaining, Duration::ZERO);
     }
 
     #[test]

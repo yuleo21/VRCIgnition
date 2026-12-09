@@ -275,7 +275,7 @@ impl OscRelayApp {
                     self.update_state = after_download_failure(state);
                     self.logger
                         .push(i18n::tf("log.update.download_failed", &[("error", &err)]));
-                    self.update_status = Some(i18n::t("update.status_failed").to_string());
+                    self.update_status = Some(i18n::t("update.status_download_failed").to_string());
                 }
                 UpdateEvent::DownloadBadInstaller => {
                     self.update_rx = None;

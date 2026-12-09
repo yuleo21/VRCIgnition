@@ -90,7 +90,9 @@ impl OscRelayApp {
         // that differs from the saved settings, and its own
         // Stop and Show window buttons. The header's Stop
         // stays the aggregate one: it acts on the newest
-        // instance, or cancels what is still pending.
+        // instance, or cancels what is still pending. Queued
+        // launches follow the instances, in the same shape
+        // (see below).
         for instance in self.launcher.vrchat_instances() {
             ui.horizontal(|ui| {
                 ui.strong(format!("VRChat #{}", instance.number));
@@ -145,6 +147,36 @@ impl OscRelayApp {
                     *show_vrchat_instance = Some(instance.id);
                 }
             });
+        }
+
+        // One block per queued launch, in request order, in
+        // the instance blocks' shape: a line naming the game,
+        // its queued state, and the wait it has left; then the
+        // origin line. A queued launch is part of what the
+        // header's Stop acts on (the queue is cancelled first),
+        // so it is listed while it waits instead of the Stop
+        // acting on something invisible. It has no number and
+        // no ports yet — both are taken when it fires — and no
+        // Stop of its own: the header's covers it.
+        for launch in self.launcher.vrchat_deferred_launches() {
+            ui.horizontal(|ui| {
+                ui.strong("VRChat");
+                ui.label(i18n::t("vrchat.instance_queued"));
+                let seconds = launch.remaining.as_millis().div_ceil(1000);
+                ui.label(i18n::tf(
+                    "vrchat.instance_queued_wait",
+                    &[("seconds", &seconds.to_string())],
+                ));
+            });
+            match &launch.origin {
+                VrchatLaunchOrigin::Preset(name) => {
+                    ui.label(i18n::tf("vrchat.instance_preset", &[("name", name)]));
+                }
+                VrchatLaunchOrigin::Custom => {
+                    ui.label(i18n::t("vrchat.instance_custom"));
+                }
+                VrchatLaunchOrigin::Default => {}
+            }
         }
 
         ui.label(i18n::t("vrchat.launcher_label"));
