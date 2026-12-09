@@ -38,6 +38,17 @@ headless process anymore and nothing is handed over:
   process (the login autostart effect is unchanged); a second
   launch then asks this process for its window through the
   open-GUI request event, which the background loop polls.
+- Start-on-login is a per-user scheduled logon task, ported
+  from main (which replaced the Run key with it): the app
+  generates the task XML for the current user's SID — a logon
+  trigger with no delay, least privilege, the `--headless`
+  argument when the background-mode login setting is on — and
+  registers it with schtasks when the setting is toggled, and
+  reconciles it when the app state is constructed, so a
+  `--headless` background start reconciles too. Registering
+  clears any Run value an older version left, so the two
+  mechanisms never coexist. The uninstallers delete the task
+  only when its action points at their install's exe.
 - The first-run tray notice fires from this process's tray on
   background entry; its fresh-config rule and once-only
   persistence are unchanged.
