@@ -67,11 +67,11 @@ The panel's own controls are a separate "custom" setup. Presets are copied from 
 
 **Folders.** Create folders with the "Create Folder" button. Each folder is a collapsible section with "Rename", "Delete" and "Start all" / "Stop all". Apps without a folder stay under "Ungrouped". To move an app, drag it by the grip handle (six dots) at the right end of its row onto a folder section, or use the folder dropdown in the row. Folders only organize the list. They do not change OSC relaying or trigger actions.
 
-**Bulk start and stop.** Tick the checkbox at the start of a row, then use "Start selected" or "Stop selected" in the list header. "Select all" and "Clear selection" are next to them.
+**Bulk start and stop.** Tick the checkbox at the start of a row, then use "Start Selected" or "Stop Selected" in the list header. "Select All" and "Clear Selection" are next to them.
 
 **Order.** Each row has "Up" and "Down" buttons, next to its "Start on launch" checkbox. They change the app's position in the list. Dragging a row by its grip handle reorders it too.
 
-**Undo.** After a delete, "Undo delete" appears next to "Add App" and restores the app where it was. Deletes are kept (up to five) and restored one at a time, most recent first.
+**Undo and redo.** Every change to the settings — adding, editing or deleting apps, folders and launch presets, and the settings themselves — can be undone with Ctrl+Z and redone with Ctrl+Y. The "Undo" and "Redo" buttons next to "Add App" do the same. Starting and stopping apps or the relay is not undone.
 
 ### OSC relay
 
@@ -86,11 +86,11 @@ OSC is optional per app. Turn off "Use OSC" for apps that only need launching. T
 | On | The app falls back to OSCQuery reception on an ephemeral port |
 | Off | The app asks for confirmation before falling back |
 
-**Starting the relay on launch.** Turn on "Start relay automatically on launch". If the port is in use and the fallback would need confirmation, the auto-start is skipped. The app does not ask at startup.
+**Starting the relay on launch.** Turn on "Start relay when VRC Ignition launches" in the Settings card. If the port is in use and the fallback would need confirmation, the auto-start is skipped. The app does not ask at startup.
 
 **Advertised address.** The OSCQuery fallback can advertise the wrong address, for example on a machine with several network adapters or a VPN. In that case, set "Advertised address override" under "Advanced" in the Settings card to the IPv4 address VRChat should be told about. Leave it blank for automatic detection. A wrong value means VRChat will not find the app at all.
 
-**Test packet.** Apps with "Use OSC" on have a "Send test packet" button in their details, on the "Use OSC" row. It sends a single OSC `/ping` packet to the app's host and port, so an address can be checked without starting VRChat. The log names the address the packet was sent to. UDP is fire-and-forget, so sending is all that can be confirmed.
+**Test packet.** Apps with "Use OSC" on have a "Send test packet" button in their Details, next to the "Use OSC" and "Relay" checkboxes. It sends a single OSC `/ping` packet to the app's host and port without starting VRChat. The log names the address the packet was sent to. UDP is fire-and-forget, so whether it arrived can only be checked on the receiving side.
 
 ### Automation
 
@@ -98,7 +98,7 @@ Each app has an action for each HMD, SteamVR and VRChat event: None, Start or St
 
 Each action can carry a delay in seconds. The action then runs that long after the event. A waiting action is cancelled if the opposite event comes first, or if the app is started or stopped by hand.
 
-**Condition rules.** The same subsection also holds condition rules, under "Conditions". Each rule sets one requirement per source (HMD, SteamVR, VRChat): Any, or the state the source must be in (Connected or Running, Disconnected or Not running). When all of a rule's requirements hold at the same time, the rule runs its action (Start or Stop) once. A rule can carry a delay like the event actions; if a requirement stops holding first, the waiting action is cancelled.
+**Condition rules.** The same subsection also holds condition rules, under "Conditions". Each rule sets one requirement per source (HMD, SteamVR, VRChat): Any, or the state the source must be in (Connected or Running, Disconnected or Stopped). When all of a rule's requirements hold at the same time, the rule runs its action (Start or Stop) once. A rule can carry a delay like the event actions; if a requirement stops holding first, the waiting action is cancelled.
 
 To start an app when VRC Ignition launches, tick "Start on launch" in the app's row, next to the order buttons. The relay auto-start runs first, so the relay is listening before those apps start.
 
@@ -110,13 +110,11 @@ For a run with no window, start:
 VRCIgnition.exe --headless
 ```
 
-In the window and the settings this mode is called background mode; `--headless` is only the command-line argument that starts it.
-
 Headless mode reads the same `config.json`. It runs process monitoring, automation triggers, OSC relay auto-start, and apps marked "Start on launch". Runtime logs are appended to `headless.log` beside the config file; at startup, a log past 1 MiB is rotated to `headless.log.old`.
 
 - To stop it when it was launched from a console, press Ctrl+C. The "Stop launched apps when VRC Ignition exits" setting is respected.
 - It has no settings window and no update UI.
-- When "Minimize to tray on close" is enabled, its lightweight tray icon remains available. "Show" opens the window again in the same process. "Exit" stops the service normally.
+- When "Minimize to tray on close" is enabled, its lightweight tray icon remains available. "Show" hands the runtime back to a GUI window. "Exit" stops the service normally.
 
 ### Settings
 
