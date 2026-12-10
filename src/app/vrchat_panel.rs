@@ -518,13 +518,14 @@ pub(super) fn show_vrchat_args_editor(
                 editor.sync_numbers();
                 changed = true;
             }
-            if resp.lost_focus() {
-                // An unparsable port keeps the last value; show that
-                // value again instead of the ignored text (the same
-                // reformatting the listen port field does).
-                editor.osc_in_text = editor.args.osc_in_port.to_string();
-            }
         });
+        if !port_text_valid(&editor.osc_in_text) {
+            ui.label(
+                egui::RichText::new(i18n::t("common.port_invalid"))
+                    .color(status_color(ui, Status::Error))
+                    .small(),
+            );
+        }
         ui.horizontal(|ui| {
             ui.label(i18n::t("args.osc_send_label"));
             if ui
@@ -544,10 +545,14 @@ pub(super) fn show_vrchat_args_editor(
                 editor.sync_numbers();
                 changed = true;
             }
-            if resp.lost_focus() {
-                editor.osc_out_text = editor.args.osc_out_port.to_string();
-            }
         });
+        if !port_text_valid(&editor.osc_out_text) {
+            ui.label(
+                egui::RichText::new(i18n::t("common.port_invalid"))
+                    .color(status_color(ui, Status::Error))
+                    .small(),
+            );
+        }
     });
 
     ui.horizontal(|ui| {
