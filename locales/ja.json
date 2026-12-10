@@ -404,6 +404,7 @@
   "row.apply": "適用",
   "row.apply_disabled_hover": "未適用の変更はありません",
   "row.apply_hover": "この自動化の設定を適用します。適用するまでは、ここでの編集は何も変えず、何も発火しません",
+  "row.apply_note": "変更は「適用」を押すと有効になります",
   "row.discard": "破棄",
   "row.discard_disabled_hover": "未適用の変更はありません",
   "row.discard_hover": "未適用の編集を捨てて、適用済みの設定に戻します",

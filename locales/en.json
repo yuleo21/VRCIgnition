@@ -404,6 +404,7 @@
   "row.apply": "Apply",
   "row.apply_disabled_hover": "There are no unapplied changes",
   "row.apply_hover": "Apply these automation settings. Until applied, edits here change nothing and nothing fires from them",
+  "row.apply_note": "Changes take effect when you press Apply",
   "row.discard": "Discard",
   "row.discard_disabled_hover": "There are no unapplied changes",
   "row.discard_hover": "Throw away the unapplied edits and return to the applied settings",

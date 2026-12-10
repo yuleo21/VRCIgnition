@@ -493,6 +493,7 @@ pub(super) fn show_destination(
                         if summary_empty {
                             ui.label(i18n::t("row.auto_note"));
                         }
+                        ui.label(egui::RichText::new(i18n::t("row.apply_note")).weak());
                         // One line per event, named for its own
                         // source: the HMD connects and disconnects,
                         // SteamVR and VRChat start and stop — one

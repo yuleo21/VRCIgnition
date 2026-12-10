@@ -602,6 +602,7 @@ pub const KEYS: &[&str] = &[
     "row.apply",
     "row.apply_disabled_hover",
     "row.apply_hover",
+    "row.apply_note",
     "row.discard",
     "row.discard_disabled_hover",
     "row.discard_hover",
