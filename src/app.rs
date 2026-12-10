@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -251,11 +252,10 @@ pub struct OscRelayApp {
     window_hidden: bool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
-    // The one app row whose Details section is open, if any:
-    // the rows report their header clicks and this enforces
-    // the one-open rule, so opening one row closes the last.
+    // The app rows whose Details sections are open: each row
+    // toggles its own, and any number can be open at once.
     // Runtime state only. Never saved to config.json.
-    expanded_destination: Option<u64>,
+    expanded_destinations: HashSet<u64>,
     new_folder_text: String,
     // Runtime state for folder rename edit mode. Never saved to config.json.
     renaming_folder: Option<String>,
@@ -576,7 +576,7 @@ impl OscRelayApp {
             window_hidden: false,
             pending_conflict: None,
             fallback_ephemeral_port: None,
-            expanded_destination: None,
+            expanded_destinations: HashSet::new(),
             new_folder_text: String::new(),
             renaming_folder: None,
             rename_buffer: String::new(),
@@ -1411,7 +1411,7 @@ impl OscRelayApp {
             let can_move_up = pos > 0;
             let can_move_down = pos + 1 < idxs.len();
             let owner_hwnd = self.tray_channel.main_hwnd.load(Ordering::SeqCst);
-            let details_open = self.expanded_destination == Some(entry_id);
+            let details_open = self.expanded_destinations.contains(&entry_id);
             let entry = &mut self.destinations[idx];
             let actions = show_destination(
                 ui,
@@ -1426,13 +1426,10 @@ impl OscRelayApp {
             );
             row_rects.push((entry_id, actions.rect));
             if actions.details_toggled {
-                // One row's Details open at a time: toggling
-                // the open row closes it, toggling a closed
-                // one makes it the open row.
-                if self.expanded_destination == Some(entry_id) {
-                    self.expanded_destination = None;
-                } else {
-                    self.expanded_destination = Some(entry_id);
+                // Each row's Details toggles on its own; other
+                // rows stay as they are.
+                if !self.expanded_destinations.remove(&entry_id) {
+                    self.expanded_destinations.insert(entry_id);
                 }
             }
             if actions.changed {
@@ -2914,6 +2911,7 @@ impl OscRelayApp {
         }
         if let Some(idx) = apps.remove_idx {
             let entry = self.destinations.remove(idx);
+            self.expanded_destinations.remove(&entry.id);
             self.trigger_scheduler.cancel_app(entry.id);
             if self.launcher.is_running(entry.id) {
                 self.launcher
