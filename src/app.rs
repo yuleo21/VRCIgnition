@@ -1744,20 +1744,6 @@ impl OscRelayApp {
                 ui.add_space(4.0);
             }
 
-            // The header's undo button repeated at the end of
-            // the list: a deletion happens at a row, and in a
-            // long list the header is far from the row that was
-            // just removed.
-            if let Some(undo_label) = self.undo_delete_label() {
-                if ui
-                    .button(undo_label)
-                    .on_hover_text(i18n::t("apps.undo_delete_hover"))
-                    .clicked()
-                {
-                    acts.undo_delete = true;
-                }
-            }
-
             // Grip drag follow-up, run once every row is
             // placed: a floating tile of the dragged row
             // follows the pointer so the drag is visible,

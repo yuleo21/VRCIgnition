@@ -43,7 +43,7 @@
   "ctx.steamvr_start": "SteamVR 開始",
   "ctx.steamvr_stop": "SteamVR 停止",
   "ctx.vrchat_exit": "VRChat 停止",
-  "ctx.vrchat_launch": "VRC Ignitionが VRChat を起動したとき",
+  "ctx.vrchat_launch": "VRC Ignition が VRChat を起動したとき",
   "ctx.vrchat_start": "VRChat が起動しているのを見つけたとき",
   "folder.delete": "フォルダを削除",
   "folder.rename": "名前を変更",
@@ -252,7 +252,7 @@
   "settings.start_on_login": "Windows ログイン時に開始",
   "settings.start_on_login_hover": "タスクスケジューラにユーザーごとのログオンタスクとして VRC Ignition を登録し、ログイン時に開始するようにします",
   "settings.stop_on_exit": "VRC Ignition 終了時に起動したアプリも停止",
-  "settings.stop_on_exit_hover": "VRC Ignition が終了するとき、VRC Ignitionが起動したアプリをすべて停止します（VRC Ignitionが起動した VRChat も含みます）。オフの場合は起動したアプリは動き続けます",
+  "settings.stop_on_exit_hover": "VRC Ignition が終了するとき、VRC Ignition が起動したアプリをすべて停止します（VRC Ignition が起動した VRChat も含みます）。オフの場合は起動したアプリは動き続けます",
   "settings.version": "バージョン {version}",
   "stage.fetched": "VRChat が OSCQuery ツリーを取得しました",
   "stage.receiving": "パケットを受信しています",
@@ -318,7 +318,7 @@
   "vrchat.steam_open_failed": "Steam の URL を開けませんでした（ShellExecute コード {code}）",
   "vrchat.steam_windows_only": "Steam プロトコルでの起動は Windows でのみ使えます",
   "vrchat.stop": "VRChat を停止",
-  "vrchat.stop_hover": "VRC Ignitionが起動した VRChat を停止します。それ以外の方法で起動した VRChat は VRChat 自身から閉じてください",
+  "vrchat.stop_hover": "VRC Ignition が起動した VRChat を停止します。それ以外の方法で起動した VRChat は VRChat 自身から閉じてください",
   "vrchat.target_detected": "起動先: {path}",
   "vrchat.target_missing_suffix": "（上のパスが見つからないため、検出されたものを使います）",
   "vrchat.target_steam": "起動先: Steam（VRChat のインストールが見つかりません。steam:// プロトコルで起動し、追跡しません）",
@@ -422,5 +422,6 @@
   "update.check_disabled_hover": "更新の確認またはダウンロードがすでに動いています",
   "update.later": "後で",
   "vrchat.show_window_disabled_hover": "このインスタンスのゲームウィンドウがまだ出ていません",
-  "vrchat.stop_disabled_hover": "VRC Ignitionが起動した VRChat は動いていません"
+  "vrchat.stop_disabled_hover": "VRC Ignition が起動した VRChat は動いていません",
+  "vrchat.stop_multiple_disabled_hover": "複数の VRChat が動いています。各インスタンスの「停止」を使ってください"
 }

@@ -516,6 +516,7 @@ pub const KEYS: &[&str] = &[
     "vrchat.stop",
     "vrchat.stop_hover",
     "vrchat.stop_disabled_hover",
+    "vrchat.stop_multiple_disabled_hover",
     "vrchat.target_detected",
     "vrchat.target_missing_suffix",
     "vrchat.target_steam",

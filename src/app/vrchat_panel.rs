@@ -40,6 +40,11 @@ impl OscRelayApp {
     ) {
         let tracked = self.launcher.vrchat_tracked();
         let stopping = self.launcher.vrchat_stopping();
+        // With several instances running, the header Stop —
+        // which stops only the newest — reads as stopping all
+        // of them; it is disabled then, and each instance's own
+        // Stop in its block below is the way to stop one.
+        let multiple_instances = self.launcher.vrchat_instances().len() > 1;
         ui.horizontal(|ui| {
             ui.strong("VRChat");
             if stopping {
@@ -62,9 +67,16 @@ impl OscRelayApp {
                 *launch_manual = true;
             }
             if ui
-                .add_enabled(tracked, egui::Button::new(i18n::t("vrchat.stop")))
+                .add_enabled(
+                    tracked && !multiple_instances,
+                    egui::Button::new(i18n::t("vrchat.stop")),
+                )
                 .on_hover_text(i18n::t("vrchat.stop_hover"))
-                .on_disabled_hover_text(i18n::t("vrchat.stop_disabled_hover"))
+                .on_disabled_hover_text(if multiple_instances {
+                    i18n::t("vrchat.stop_multiple_disabled_hover")
+                } else {
+                    i18n::t("vrchat.stop_disabled_hover")
+                })
                 .clicked()
             {
                 *stop_vrchat = true;
