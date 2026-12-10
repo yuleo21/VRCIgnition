@@ -289,6 +289,8 @@
   "update.status_checking": "確認中…",
   "update.status_failed": "確認失敗",
   "update.status_download_failed": "ダウンロード失敗",
+  "update.status_bad_installer": "インストーラが正しくないため更新を中止しました",
+  "update.status_launch_failed": "インストーラを起動できませんでした",
   "update.status_latest": "最新版",
   "vrchat.avoid_osc_in_conflict": "受信ポートの競合回避",
   "vrchat.avoid_osc_in_conflict_hover": "VRC Ignition が起動した VRChat がすでに動いているとき、追加のインスタンスには設定済みの受信ポートではなく、空いている受信ポート（設定値から100ずつ増やして探す）を割り当てます",

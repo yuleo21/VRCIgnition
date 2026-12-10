@@ -274,6 +274,8 @@ impl OscRelayApp {
                                 "log.update.launch_failed",
                                 &[("error", &err.to_string())],
                             ));
+                            self.update_status =
+                                Some(i18n::t("update.status_launch_failed").to_string());
                         }
                     }
                 }
@@ -294,6 +296,7 @@ impl OscRelayApp {
                     self.update_rx = None;
                     self.update_state = UpdateState::Idle;
                     self.logger.push(i18n::t("log.update.bad_installer"));
+                    self.update_status = Some(i18n::t("update.status_bad_installer").to_string());
                 }
             }
         }

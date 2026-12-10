@@ -492,6 +492,8 @@ pub const KEYS: &[&str] = &[
     "update.status_checking",
     "update.status_failed",
     "update.status_download_failed",
+    "update.status_bad_installer",
+    "update.status_launch_failed",
     "update.status_latest",
     "vrchat.avoid_osc_in_conflict",
     "vrchat.avoid_osc_in_conflict_hover",

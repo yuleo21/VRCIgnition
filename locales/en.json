@@ -289,6 +289,8 @@
   "update.status_checking": "Checking…",
   "update.status_failed": "Check failed",
   "update.status_download_failed": "Download failed",
+  "update.status_bad_installer": "Update canceled: the downloaded installer is not valid",
+  "update.status_launch_failed": "Could not launch the installer",
   "update.status_latest": "Up to date",
   "vrchat.avoid_osc_in_conflict": "Avoid receive-port conflicts",
   "vrchat.avoid_osc_in_conflict_hover": "When another VRChat instance started by VRC Ignition is running, a new instance gets a free receive port (searched upward from the configured port in steps of 100) instead of sharing the configured one",
