@@ -1,8 +1,9 @@
 //! Pure list-state helpers for the app list: folder moves, reordering,
-//! delete/restore, and id selection. They operate on plain data only,
-//! so they are unit-tested here without the UI.
+//! deletion records, the config undo history, and id selection. They
+//! operate on plain data only, so they are unit-tested here without
+//! the UI.
 
-use crate::config::{DestinationConfig, VrchatProfile};
+use crate::config::{AppConfig, DestinationConfig, VrchatProfile};
 use crate::model::DestinationEntry;
 
 /// The folder a destination is displayed under. A stored name that is
@@ -133,33 +134,18 @@ pub fn move_destination(destinations: &mut [DestinationEntry], id: u64, delta: i
     destinations.swap(idx, target as usize);
     true
 }
-/// The index a deleted entry is restored at: its original position, or
-/// the end of the list when the list has shrunk since the delete.
-pub fn restore_index(original: usize, len: usize) -> usize {
-    original.min(len)
-}
-
-/// Re-inserts a deleted destination at its original index (clamped to
-/// the current list length) under a fresh id.
-pub fn restore_deleted(
-    destinations: &mut Vec<DestinationEntry>,
-    cfg: DestinationConfig,
-    index: usize,
-    id: u64,
-) {
-    let at = restore_index(index, destinations.len());
-    destinations.insert(at, DestinationEntry::from_config(id, cfg));
-}
-
-/// How many deleted apps the undo stack keeps. A delete past the cap
-/// drops the oldest entry, which can no longer be restored.
+/// How many recent deletions the record keeps. A delete past the
+/// cap drops the oldest entry.
 pub const DELETED_STACK_CAP: usize = 5;
 
-/// One deletion the undo button can restore: an app, a launch
+/// One recent deletion, kept as a record: an app, a launch
 /// preset, or a folder, each with the position it was deleted
-/// from. A folder also records the ids of the apps that belonged
-/// to it, so the restore can put them back; an app the user has
-/// since moved into another folder is left where it is.
+/// from. The record names deleted apps in the launch preset
+/// logs, keeps a deleted app's id from being handed to a new
+/// app while presets may still reference it, and drives the
+/// reference prune when an app falls off the record. Bringing
+/// a deletion back is the config history's job, not this
+/// record's.
 #[derive(Clone, Debug)]
 pub enum DeletedItem {
     App(DestinationConfig, usize),
@@ -167,16 +153,103 @@ pub enum DeletedItem {
     Folder(String, usize, Vec<String>),
 }
 
-/// Pushes a deletion onto the undo stack, newest last. When the
-/// push passes the cap, the oldest entry falls off and is returned:
-/// it can no longer be restored, so when it is an app the caller
-/// prunes its profile references at that moment.
+/// Pushes a deletion onto the record, newest last. When the
+/// push passes the cap, the oldest entry falls off and is
+/// returned: when it is an app the caller prunes its profile
+/// references at that moment.
 pub fn push_deleted(stack: &mut Vec<DeletedItem>, entry: DeletedItem) -> Option<DeletedItem> {
     stack.push(entry);
     if stack.len() > DELETED_STACK_CAP {
         Some(stack.remove(0))
     } else {
         None
+    }
+}
+
+/// The comparison key for the config history: the config
+/// serialized with its bookkeeping fields zeroed, so an
+/// automatic update check or the tray notice writing itself
+/// into the config does not count as a change the user made.
+pub fn history_key(config: &AppConfig) -> String {
+    let mut config = config.clone();
+    config.last_update_check_unix = 0;
+    config.dismissed_update_version.clear();
+    config.tray_notice_shown = false;
+    config.tray_close_default_migrated = false;
+    serde_json::to_string(&config).unwrap_or_default()
+}
+
+/// How many config states the undo history keeps.
+pub const CONFIG_HISTORY_CAP: usize = 50;
+
+/// Undo and redo over whole-config snapshots. The baseline is
+/// the last committed state; committing a changed state pushes
+/// the old baseline onto the undo stack and clears the redo
+/// stack. Only config is ever restored — running processes and
+/// the relay are runtime state and stay out of the history.
+pub struct ConfigHistory {
+    baseline: AppConfig,
+    undo: Vec<AppConfig>,
+    redo: Vec<AppConfig>,
+}
+
+impl ConfigHistory {
+    pub fn new(baseline: AppConfig) -> Self {
+        Self {
+            baseline,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Whether `current` differs from the committed baseline,
+    /// ignoring the bookkeeping fields.
+    pub fn differs(&self, current: &AppConfig) -> bool {
+        history_key(current) != history_key(&self.baseline)
+    }
+
+    /// Records `current` as the newest state when it differs
+    /// from the baseline. Returns whether anything was recorded.
+    pub fn commit(&mut self, current: AppConfig) -> bool {
+        if !self.differs(&current) {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.baseline, current);
+        self.undo.push(old);
+        if self.undo.len() > CONFIG_HISTORY_CAP {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        true
+    }
+
+    /// Steps back: `current` goes onto the redo stack and the
+    /// state to restore comes back, or None when there is
+    /// nothing to undo.
+    pub fn undo(&mut self, current: AppConfig) -> Option<AppConfig> {
+        let restored = self.undo.pop()?;
+        self.redo.push(current);
+        self.baseline = restored.clone();
+        Some(restored)
+    }
+
+    /// Steps forward again after an undo, the mirror of `undo`.
+    pub fn redo(&mut self, current: AppConfig) -> Option<AppConfig> {
+        let restored = self.redo.pop()?;
+        self.undo.push(current);
+        if self.undo.len() > CONFIG_HISTORY_CAP {
+            self.undo.remove(0);
+        }
+        self.baseline = restored.clone();
+        Some(restored)
     }
 }
 
@@ -566,43 +639,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_index_clamps_to_list_length() {
-        assert_eq!(restore_index(0, 3), 0);
-        assert_eq!(restore_index(2, 3), 2);
-        assert_eq!(restore_index(3, 3), 3);
-        assert_eq!(restore_index(5, 3), 3);
-        assert_eq!(restore_index(1, 0), 0);
-    }
-
-    #[test]
-    fn restore_deleted_reinserts_at_original_index_with_settings() {
-        let mut entries: Vec<DestinationEntry> = (1..=3)
-            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
-            .collect();
-        let removed = entries.remove(1);
-        let mut cfg = removed.config.clone();
-        cfg.name = "Restored".to_string();
-        cfg.folder = "Streaming".to_string();
-
-        restore_deleted(&mut entries, cfg, 1, 42);
-        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec![1, 42, 3]);
-        assert_eq!(entries[1].config.name, "Restored");
-        assert_eq!(entries[1].config.folder, "Streaming");
-    }
-
-    #[test]
-    fn restore_deleted_appends_when_list_shrank() {
-        let mut entries: Vec<DestinationEntry> = vec![DestinationEntry::from_config(
-            1,
-            DestinationConfig::default(),
-        )];
-        restore_deleted(&mut entries, DestinationConfig::default(), 7, 42);
-        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec![1, 42]);
-    }
-
-    #[test]
     fn deleted_stack_pops_in_lifo_order() {
         let mut stack: Vec<DeletedItem> = Vec::new();
         for n in 1..=3 {
@@ -858,5 +894,75 @@ mod tests {
         assert!(profiles.iter().all(|p| !p.is_default));
         // Clearing when nothing is default changes nothing.
         assert!(!set_default_profile(&mut profiles, None));
+    }
+
+    fn config_with_port(port: u16) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.listen_port = port;
+        cfg
+    }
+
+    #[test]
+    fn history_commit_undo_redo_walks_the_states() {
+        let mut history = ConfigHistory::new(config_with_port(9001));
+        assert!(!history.can_undo());
+        // An unchanged state commits nothing.
+        assert!(!history.commit(config_with_port(9001)));
+        assert!(history.commit(config_with_port(9002)));
+        assert!(history.commit(config_with_port(9003)));
+        assert!(history.can_undo());
+
+        let current = config_with_port(9003);
+        let restored = history.undo(current).expect("a state to go back to");
+        assert_eq!(restored.listen_port, 9002);
+        assert!(history.can_redo());
+        let restored = history
+            .undo(config_with_port(9002))
+            .expect("a state to go back to");
+        assert_eq!(restored.listen_port, 9001);
+        assert!(history.undo(config_with_port(9001)).is_none());
+
+        let restored = history
+            .redo(config_with_port(9001))
+            .expect("a state to go forward to");
+        assert_eq!(restored.listen_port, 9002);
+    }
+
+    #[test]
+    fn history_bookkeeping_changes_do_not_commit() {
+        let mut history = ConfigHistory::new(config_with_port(9001));
+        let mut bookkeeping_only = config_with_port(9001);
+        bookkeeping_only.last_update_check_unix = 1_700_000_000;
+        bookkeeping_only.dismissed_update_version = "9.9.9".to_string();
+        bookkeeping_only.tray_notice_shown = true;
+        assert!(!history.differs(&bookkeeping_only));
+        assert!(!history.commit(bookkeeping_only));
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn history_new_commit_clears_redo_and_cap_drops_the_oldest() {
+        let mut history = ConfigHistory::new(config_with_port(0));
+        for port in 1..=(CONFIG_HISTORY_CAP as u16 + 5) {
+            assert!(history.commit(config_with_port(port)));
+        }
+        // The cap dropped the five oldest states: undoing all the
+        // way lands on port 5, not on the initial state.
+        let mut current = config_with_port(CONFIG_HISTORY_CAP as u16 + 5);
+        let mut landed = current.listen_port;
+        while let Some(restored) = history.undo(current) {
+            landed = restored.listen_port;
+            current = restored;
+        }
+        assert_eq!(landed, 5);
+
+        let mut history = ConfigHistory::new(config_with_port(9001));
+        assert!(history.commit(config_with_port(9002)));
+        let back = history.undo(config_with_port(9002)).expect("undo");
+        assert!(history.can_redo());
+        // A fresh change after the undo clears the redo stack.
+        assert!(history.commit(config_with_port(9007)));
+        assert!(!history.can_redo());
+        let _ = back;
     }
 }

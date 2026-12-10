@@ -19,10 +19,10 @@ use crate::fonts::setup_fonts;
 
 use crate::app_state::{
     display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
-    index_after_removal, missing_preset_app_ids, move_destination_next_to,
-    move_destination_to_folder, prune_profile_app_id, push_deleted, restore_deleted, restore_index,
-    selected_entry_ids, set_default_profile, start_on_launch_ids, swap_destinations,
-    toggle_profile_app_id, DeletedItem,
+    history_key, index_after_removal, missing_preset_app_ids, move_destination_next_to,
+    move_destination_to_folder, prune_profile_app_id, push_deleted, selected_entry_ids,
+    set_default_profile, start_on_launch_ids, swap_destinations, toggle_profile_app_id,
+    ConfigHistory, DeletedItem,
 };
 use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
@@ -271,6 +271,14 @@ pub struct OscRelayApp {
     // A deletion staged by a delete click, waiting for the
     // confirmation dialog's answer. Runtime state only.
     pending_delete: Option<PendingDelete>,
+    // Undo/redo over config changes. The history starts on the
+    // first frame, with that frame's config as its baseline; a
+    // change commits once it settles (see the end of `ui`).
+    // Runtime state only. Never saved to config.json.
+    history: Option<ConfigHistory>,
+    history_pending_key: String,
+    history_pending_since: Option<Instant>,
+    history_prev_focus: Option<egui::Id>,
     launch_actions_pending: bool,
     // Start-on-launch apps still waiting to be started. Drained one per
     // frame so a slow launch cannot stall the UI for the rest of them.
@@ -416,7 +424,8 @@ struct AppsActions {
     move_up_swap: Option<(u64, u64)>,
     move_down_swap: Option<(u64, u64)>,
     test_idx: Option<usize>,
-    undo_delete: bool,
+    undo: bool,
+    redo: bool,
     folder_actions: Vec<PendingFolderAction>,
     pending_drop: Option<(u64, Option<String>)>,
     pending_reorder: Option<(u64, u64, bool)>,
@@ -596,6 +605,10 @@ impl OscRelayApp {
             save_deadline: None,
             deleted_stack: Vec::new(),
             pending_delete: None,
+            history: None,
+            history_pending_key: String::new(),
+            history_pending_since: None,
+            history_prev_focus: None,
             launch_actions_pending: true,
             pending_launch_ids: std::collections::VecDeque::new(),
             close_intent: CloseIntent::Exit,
@@ -1574,17 +1587,154 @@ impl OscRelayApp {
         }
     }
 
-    fn undo_delete_label(&self) -> Option<String> {
-        if self.deleted_stack.is_empty() {
-            None
-        } else if self.deleted_stack.len() > 1 {
-            Some(i18n::tf(
-                "apps.undo_delete_count",
-                &[("count", &self.deleted_stack.len().to_string())],
-            ))
-        } else {
-            Some(i18n::t("apps.undo_delete").to_string())
+    /// Whether the Undo button can act: a committed step back
+    /// exists, or a change is still waiting to commit (an undo
+    /// captures it first, then steps over it).
+    fn can_undo(&self) -> bool {
+        self.history_pending_since.is_some() || self.history.as_ref().is_some_and(|h| h.can_undo())
+    }
+
+    fn can_redo(&self) -> bool {
+        self.history.as_ref().is_some_and(|h| h.can_redo())
+    }
+
+    /// Ctrl+Z and the Undo button: capture a change that has not
+    /// committed yet as the newest history entry, then step back
+    /// over it.
+    fn perform_undo(&mut self) {
+        let current = self.config_snapshot();
+        let restored = match &mut self.history {
+            Some(history) => {
+                history.commit(current.clone());
+                history.undo(current)
+            }
+            None => None,
+        };
+        if let Some(restored) = restored {
+            self.history_pending_since = None;
+            self.apply_history_config(restored);
+            self.logger.push(i18n::t("log.history.undo"));
         }
+    }
+
+    /// Ctrl+Y / Ctrl+Shift+Z and the Redo button, the mirror of
+    /// perform_undo.
+    fn perform_redo(&mut self) {
+        let current = self.config_snapshot();
+        let restored = match &mut self.history {
+            Some(history) => {
+                history.commit(current.clone());
+                history.redo(current)
+            }
+            None => None,
+        };
+        if let Some(restored) = restored {
+            self.history_pending_since = None;
+            self.apply_history_config(restored);
+            self.logger.push(i18n::t("log.history.redo"));
+        }
+    }
+
+    /// Makes a restored config the live state: the entries are
+    /// rebuilt from it, the editors follow it, and the outside
+    /// effects a setting carries (the logon task, the UI
+    /// language) are re-applied. Bookkeeping fields are not part
+    /// of the history and keep their live values.
+    fn apply_history_config(&mut self, mut cfg: AppConfig) {
+        cfg.last_update_check_unix = self.config.last_update_check_unix;
+        cfg.dismissed_update_version = self.config.dismissed_update_version.clone();
+        cfg.tray_notice_shown = self.config.tray_notice_shown;
+        cfg.tray_close_default_migrated = self.config.tray_close_default_migrated;
+        let language_before = self.config.ui_language.clone();
+        let login_before = (
+            self.config.start_on_login,
+            self.config.start_headless_on_login,
+        );
+        let restored_destinations = std::mem::take(&mut cfg.destinations);
+        self.config = cfg;
+        self.rebuild_destinations(restored_destinations);
+        self.vrchat_editor = VrchatArgsEditor::from_args(self.config.vrchat.args.clone());
+        if self
+            .selected_profile
+            .is_some_and(|i| i >= self.config.vrchat_profiles.len())
+        {
+            self.selected_profile = None;
+        }
+        if self
+            .renaming_profile
+            .is_some_and(|i| i >= self.config.vrchat_profiles.len())
+        {
+            self.renaming_profile = None;
+        }
+        if self
+            .renaming_folder
+            .as_ref()
+            .is_some_and(|name| !self.config.folders.contains(name))
+        {
+            self.renaming_folder = None;
+        }
+        self.profile_editor = self
+            .selected_profile
+            .and_then(|i| self.config.vrchat_profiles.get(i))
+            .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
+        if self.config.ui_language != language_before {
+            let stored = self.config.ui_language.as_str();
+            let resolved = i18n::resolve_language(
+                if stored.is_empty() {
+                    None
+                } else {
+                    Some(stored)
+                },
+                None,
+                platform::os_is_japanese(),
+            );
+            i18n::set_language(resolved);
+        }
+        if (
+            self.config.start_on_login,
+            self.config.start_headless_on_login,
+        ) != login_before
+        {
+            platform::reconcile_start_on_login(
+                self.config.start_on_login,
+                self.config.start_headless_on_login,
+                &self.logger,
+            );
+        }
+        self.refresh_cached_app_ports();
+        self.sync_relay_targets();
+        self.mark_config_dirty();
+    }
+
+    /// Rebuilds the app entries from a restored config's
+    /// destination list. An app that is still there keeps its
+    /// runtime id (and with it its running-process tracking, its
+    /// selection and its open Details); a restored app gets a
+    /// fresh id; an app the restore removes is stopped first,
+    /// the way a deletion stops it.
+    fn rebuild_destinations(&mut self, restored: Vec<DestinationConfig>) {
+        let mut old: Vec<DestinationEntry> = std::mem::take(&mut self.destinations);
+        let mut rebuilt = Vec::with_capacity(restored.len());
+        for cfg in restored {
+            if let Some(pos) = old.iter().position(|d| d.config.id == cfg.id) {
+                let old_entry = old.remove(pos);
+                let mut entry = DestinationEntry::from_config(old_entry.id, cfg);
+                entry.selected = old_entry.selected;
+                rebuilt.push(entry);
+            } else {
+                let id = self.alloc_id();
+                rebuilt.push(DestinationEntry::from_config(id, cfg));
+            }
+        }
+        for entry in old {
+            self.expanded_destinations.remove(&entry.id);
+            self.trigger_scheduler.cancel_app(entry.id);
+            if self.launcher.is_running(entry.id) {
+                self.launcher
+                    .stop(entry.id, &entry.config.name, &self.logger);
+            }
+        }
+        self.destinations = rebuilt;
     }
 
     /// The apps list with its header controls: the title row,
@@ -1608,14 +1758,19 @@ impl OscRelayApp {
             if ui.button(i18n::t("apps.add")).clicked() {
                 self.add_app_from_dialog();
             }
-            if let Some(undo_label) = self.undo_delete_label() {
-                if ui
-                    .button(undo_label)
-                    .on_hover_text(i18n::t("apps.undo_delete_hover"))
-                    .clicked()
-                {
-                    acts.undo_delete = true;
-                }
+            let undo_button = ui
+                .add_enabled(self.can_undo(), egui::Button::new(i18n::t("apps.undo")))
+                .on_hover_text(i18n::t("apps.undo_hover"))
+                .on_disabled_hover_text(i18n::t("apps.undo_none"));
+            if undo_button.clicked() {
+                acts.undo = true;
+            }
+            let redo_button = ui
+                .add_enabled(self.can_redo(), egui::Button::new(i18n::t("apps.redo")))
+                .on_hover_text(i18n::t("apps.redo_hover"))
+                .on_disabled_hover_text(i18n::t("apps.redo_none"));
+            if redo_button.clicked() {
+                acts.redo = true;
             }
         });
         // The drop hint is a full sentence; it gets its own line
@@ -3021,57 +3176,11 @@ impl OscRelayApp {
             self.pending_delete = Some(PendingDelete::App(self.destinations[idx].id));
         }
 
-        if apps.undo_delete {
-            if let Some(item) = self.deleted_stack.pop() {
-                match item {
-                    DeletedItem::App(cfg, index) => {
-                        let id = self.alloc_id();
-                        let name = cfg.name.clone();
-                        restore_deleted(&mut self.destinations, cfg, index, id);
-                        self.logger
-                            .push(i18n::tf("log.app.restored", &[("name", &name)]));
-                    }
-                    DeletedItem::Preset(profile, index) => {
-                        let name = profile.name.clone();
-                        let at = restore_index(index, self.config.vrchat_profiles.len());
-                        self.config.vrchat_profiles.insert(at, profile);
-                        // The selection and the rename target shift
-                        // with the list, the mirror of the removal.
-                        if let Some(sel) = self.selected_profile {
-                            if at <= sel {
-                                self.selected_profile = Some(sel + 1);
-                            }
-                        }
-                        if let Some(ren) = self.renaming_profile {
-                            if at <= ren {
-                                self.renaming_profile = Some(ren + 1);
-                            }
-                        }
-                        self.profile_editor = self
-                            .selected_profile
-                            .and_then(|i| self.config.vrchat_profiles.get(i))
-                            .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
-                        self.logger
-                            .push(i18n::tf("log.preset.restored", &[("name", &name)]));
-                    }
-                    DeletedItem::Folder(name, index, member_ids) => {
-                        if !self.config.folders.iter().any(|f| f == &name) {
-                            let at = restore_index(index, self.config.folders.len());
-                            self.config.folders.insert(at, name.clone());
-                        }
-                        for entry in &mut self.destinations {
-                            if entry.config.folder.is_empty()
-                                && member_ids.contains(&entry.config.id)
-                            {
-                                entry.config.folder = name.clone();
-                            }
-                        }
-                        self.logger
-                            .push(i18n::tf("log.folder.restored", &[("name", &name)]));
-                    }
-                }
-                config_dirty = true;
-            }
+        if apps.undo {
+            self.perform_undo();
+        }
+        if apps.redo {
+            self.perform_redo();
         }
 
         // The swap pairs come from this frame's render; a delete
@@ -3261,6 +3370,63 @@ impl OscRelayApp {
                 None => {
                     // The staged target is already gone.
                     self.pending_delete = None;
+                }
+            }
+        }
+
+        // Undo shortcuts, checked late: a text field that used
+        // the key for its own undo has already consumed it, so
+        // the key never reaches here while an edit is in focus.
+        if self.pending_delete.is_none() {
+            let (undo_key, redo_key) = ui.ctx().input_mut(|i| {
+                let redo = i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                let undo = !redo && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                (undo, redo)
+            });
+            if redo_key {
+                self.perform_redo();
+            } else if undo_key {
+                self.perform_undo();
+            }
+        }
+
+        // Config history: a change commits once it settles — it
+        // has stopped changing for a second, or the field being
+        // edited lost focus — so typing counts as one change,
+        // not one per key. While a change waits, a repaint is
+        // scheduled, so the settle does not depend on other
+        // input arriving.
+        let focused = ui.ctx().memory(|m| m.focused());
+        let focus_lost = self.history_prev_focus.is_some() && focused.is_none();
+        self.history_prev_focus = focused;
+        let effective = self.config_snapshot();
+        match &mut self.history {
+            None => {
+                self.history = Some(ConfigHistory::new(effective));
+            }
+            Some(history) => {
+                if !history.differs(&effective) {
+                    self.history_pending_since = None;
+                } else {
+                    let key = history_key(&effective);
+                    if self.history_pending_key != key {
+                        self.history_pending_key = key;
+                        self.history_pending_since = Some(Instant::now());
+                    }
+                    let settled = self
+                        .history_pending_since
+                        .is_some_and(|since| since.elapsed() >= Duration::from_secs(1));
+                    if focus_lost || settled {
+                        history.commit(effective);
+                        self.history_pending_since = None;
+                    } else if let Some(since) = self.history_pending_since {
+                        ui.ctx().request_repaint_after(
+                            Duration::from_secs(1).saturating_sub(since.elapsed()),
+                        );
+                    }
                 }
             }
         }
