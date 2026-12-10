@@ -79,12 +79,23 @@ impl OscRelayApp {
             {
                 *launch_manual = true;
             }
+            // The header Stop acts on a queued launch first, so
+            // while one is queued the button names that action
+            // instead of reading as stopping the running VRChat.
+            let (stop_label, stop_hover) = if any_queued {
+                (
+                    i18n::t("vrchat.stop_cancel_queued"),
+                    i18n::t("vrchat.stop_cancel_queued_hover"),
+                )
+            } else {
+                (i18n::t("vrchat.stop"), i18n::t("vrchat.stop_hover"))
+            };
             if ui
                 .add_enabled(
                     tracked && !multiple_instances,
-                    egui::Button::new(i18n::t("vrchat.stop")),
+                    egui::Button::new(stop_label),
                 )
-                .on_hover_text(i18n::t("vrchat.stop_hover"))
+                .on_hover_text(stop_hover)
                 .on_disabled_hover_text(if multiple_instances {
                     i18n::t("vrchat.stop_multiple_disabled_hover")
                 } else {

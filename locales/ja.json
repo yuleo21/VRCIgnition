@@ -314,6 +314,8 @@
   "vrchat.steam_open_failed": "Steam の URL を開けませんでした（ShellExecute コード {code}）",
   "vrchat.steam_windows_only": "Steam プロトコルでの起動は Windows でのみ使えます",
   "vrchat.stop": "VRChat を停止",
+  "vrchat.stop_cancel_queued": "起動待ちの取り消し",
+  "vrchat.stop_cancel_queued_hover": "起動待ちの VRChat 起動を取り消します",
   "vrchat.stop_hover": "VRC Ignition が起動した VRChat を停止します。それ以外の方法で起動した VRChat は VRChat 自身から閉じてください",
   "vrchat.target_detected": "起動先: {path}",
   "vrchat.target_missing_suffix": "（上のパスが見つからないため、検出されたものを使います）",

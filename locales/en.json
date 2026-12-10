@@ -314,6 +314,8 @@
   "vrchat.steam_open_failed": "Could not open Steam URL (ShellExecute code {code})",
   "vrchat.steam_windows_only": "Launching via Steam protocol is only available on Windows",
   "vrchat.stop": "Stop VRChat",
+  "vrchat.stop_cancel_queued": "Cancel Queued Launch",
+  "vrchat.stop_cancel_queued_hover": "Cancel the queued VRChat launch",
   "vrchat.stop_hover": "Stop VRChat if started by VRC Ignition; close VRChat from VRChat itself if started another way.",
   "vrchat.target_detected": "Target: {path}",
   "vrchat.target_missing_suffix": " (using detected target because the path above was not found)",

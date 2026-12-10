@@ -518,6 +518,8 @@ pub const KEYS: &[&str] = &[
     "vrchat.steam_open_failed",
     "vrchat.steam_windows_only",
     "vrchat.stop",
+    "vrchat.stop_cancel_queued",
+    "vrchat.stop_cancel_queued_hover",
     "vrchat.stop_hover",
     "vrchat.stop_disabled_hover",
     "vrchat.stop_multiple_disabled_hover",
