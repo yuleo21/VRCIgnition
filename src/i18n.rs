@@ -540,6 +540,7 @@ pub const KEYS: &[&str] = &[
     "args.profile_hover",
     "args.osc_custom",
     "args.osc_custom_hover",
+    "args.osc_disabled_hover",
     "args.osc_recv_label",
     "args.osc_send_label",
     "args.osc_send_port_field",

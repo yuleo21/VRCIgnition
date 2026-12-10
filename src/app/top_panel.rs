@@ -4,12 +4,11 @@
 use super::*;
 
 impl OscRelayApp {
-    /// The left-hand card column of the two-column layout
-    /// (PROTOTYPE.md): the relay, settings, and update blocks
-    /// grouped into cards with the VRChat controls and the
-    /// launch presets. The VRChat controls and the launch
-    /// presets open with their own strong title rows, which
-    /// serve as those cards' headings.
+    /// The left-hand card column of the two-column layout:
+    /// the VRChat controls, the relay, the launch presets and
+    /// the settings, each in a card with the same titled
+    /// heading. The update banner lives at the top of the
+    /// settings card.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn show_side_cards(
         &mut self,
@@ -23,7 +22,7 @@ impl OscRelayApp {
         show_vrchat_instance: &mut Option<u64>,
         launch_default_profile: &mut bool,
     ) {
-        card(ui, None, |ui| {
+        card(ui, Some("VRChat"), |ui| {
             self.show_vrchat_controls(
                 ui,
                 hmd_status,
@@ -39,7 +38,7 @@ impl OscRelayApp {
             self.show_relay_controls(ui, hmd_status);
             self.show_conflict_banner(ui);
         });
-        card(ui, None, |ui| {
+        card(ui, Some(i18n::t("preset.title")), |ui| {
             self.show_launch_presets(ui, config_dirty, profile_actions);
         });
         card(ui, Some(i18n::t("card.settings")), |ui| {
@@ -52,8 +51,8 @@ impl OscRelayApp {
 
     /// The relay block, stacked in short lines: the listen
     /// port with the start/stop button and state, the packet
-    /// counters, then one line per watched state (HMD,
-    /// SteamVR, VRChat).
+    /// counters, then the HMD and SteamVR lines. VRChat's state
+    /// is not repeated here; it heads the VRChat card.
     fn show_relay_controls(&mut self, ui: &mut egui::Ui, hmd_status: &HmdStatus) {
         let is_relay_running = self.relay.is_running();
         let relay_mode = self.relay.mode();
@@ -274,15 +273,6 @@ impl OscRelayApp {
         ui.horizontal(|ui| {
             ui.label("SteamVR");
             if hmd_status.steamvr_running {
-                status_label(ui, Status::Running, i18n::t("common.running"));
-            } else {
-                status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("VRChat");
-            if hmd_status.vrchat_running {
                 status_label(ui, Status::Running, i18n::t("common.running"));
             } else {
                 status_label(ui, Status::NotRunning, i18n::t("common.not_running"));

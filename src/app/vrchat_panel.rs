@@ -56,7 +56,6 @@ impl OscRelayApp {
             .any(|i| i.state == crate::launcher::VrchatInstanceState::Starting);
         let any_queued = !self.launcher.vrchat_deferred_launches().is_empty();
         ui.horizontal(|ui| {
-            ui.strong("VRChat");
             if stopping {
                 status_label(ui, Status::Stopping, i18n::t("common.stopping"));
             } else if hmd_status.vrchat_running {
@@ -360,9 +359,7 @@ impl OscRelayApp {
         profile_actions: &mut Vec<PendingProfileAction>,
     ) {
         let osc_check = self.osc_check_context();
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.strong(i18n::t("preset.title"));
             if ui
                 .button(i18n::t("preset.new"))
                 .on_hover_text(i18n::t("preset.new_hover"))
@@ -423,14 +420,21 @@ impl OscRelayApp {
                         profile_actions.push(PendingProfileAction::Duplicate(idx));
                     }
                 });
-                ui.horizontal(|ui| {
-                    if ui.button(i18n::t("preset.rename")).clicked() {
-                        profile_actions.push(PendingProfileAction::RenameStart(idx));
-                    }
-                    if ui.button(i18n::t("preset.delete")).clicked() {
-                        profile_actions.push(PendingProfileAction::Delete(idx));
-                    }
-                });
+                // Rename and Delete sit one level in, on the
+                // selected preset only, the way an app's Delete
+                // sits inside its details: always-visible delete
+                // buttons next to every preset name invite the
+                // wrong click and lengthen the card.
+                if selected {
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n::t("preset.rename")).clicked() {
+                            profile_actions.push(PendingProfileAction::RenameStart(idx));
+                        }
+                        if ui.button(i18n::t("preset.delete")).clicked() {
+                            profile_actions.push(PendingProfileAction::Delete(idx));
+                        }
+                    });
+                }
             }
             if selected {
                 ui.indent(("profile_body", idx), |ui| {
@@ -546,6 +550,7 @@ pub(super) fn show_vrchat_args_editor(
                     .desired_width(56.0)
                     .text_color_opt(osc_in_color),
             );
+            let resp = resp.on_disabled_hover_text(i18n::t("args.osc_disabled_hover"));
             if resp.changed() {
                 editor.sync_numbers();
                 changed = true;
@@ -562,6 +567,7 @@ pub(super) fn show_vrchat_args_editor(
             ui.label(i18n::t("args.osc_send_label"));
             if ui
                 .add(egui::TextEdit::singleline(&mut editor.args.osc_out_ip).desired_width(104.0))
+                .on_disabled_hover_text(i18n::t("args.osc_disabled_hover"))
                 .changed()
             {
                 changed = true;
@@ -573,6 +579,7 @@ pub(super) fn show_vrchat_args_editor(
                     .desired_width(56.0)
                     .text_color_opt(osc_out_color),
             );
+            let resp = resp.on_disabled_hover_text(i18n::t("args.osc_disabled_hover"));
             if resp.changed() {
                 editor.sync_numbers();
                 changed = true;
