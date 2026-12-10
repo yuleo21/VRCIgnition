@@ -189,6 +189,19 @@ impl OscRelayApp {
                                             "update.available",
                                             &[("version", &info.version)],
                                         ));
+                                        // A manual check is the user
+                                        // asking about this version, so
+                                        // a dismissal of it no longer
+                                        // applies: without this, the
+                                        // status said the version was
+                                        // available while no banner or
+                                        // update action ever appeared.
+                                        if info.version == self.config.dismissed_update_version
+                                            && !self.config.dismissed_update_version.is_empty()
+                                        {
+                                            self.config.dismissed_update_version.clear();
+                                            self.mark_config_dirty();
+                                        }
                                     }
                                     if info.version != self.config.dismissed_update_version {
                                         if self.balloon_shown_for.as_deref()

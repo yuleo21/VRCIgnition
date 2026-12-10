@@ -45,6 +45,16 @@ impl OscRelayApp {
         // of them; it is disabled then, and each instance's own
         // Stop in its block below is the way to stop one.
         let multiple_instances = self.launcher.vrchat_instances().len() > 1;
+        // While an instance is still starting (or queued), the
+        // header says so: the watcher does not see VRChat as
+        // running yet, and a plain not-running header would
+        // contradict the instance block right below it.
+        let any_starting = self
+            .launcher
+            .vrchat_instances()
+            .iter()
+            .any(|i| i.state == crate::launcher::VrchatInstanceState::Starting);
+        let any_queued = !self.launcher.vrchat_deferred_launches().is_empty();
         ui.horizontal(|ui| {
             ui.strong("VRChat");
             if stopping {
@@ -54,6 +64,10 @@ impl OscRelayApp {
                 if !tracked {
                     ui.label(egui::RichText::new(i18n::t("vrchat.not_tracked")).weak());
                 }
+            } else if any_starting {
+                status_label(ui, Status::Accent, i18n::t("vrchat.instance_starting"));
+            } else if any_queued {
+                status_label(ui, Status::Accent, i18n::t("vrchat.instance_queued"));
             } else {
                 status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
             }
@@ -119,7 +133,7 @@ impl OscRelayApp {
                         }
                     }
                     crate::launcher::VrchatInstanceState::Starting => {
-                        ui.label(i18n::t("vrchat.instance_starting"));
+                        status_label(ui, Status::Accent, i18n::t("vrchat.instance_starting"));
                     }
                     crate::launcher::VrchatInstanceState::Stopping => {
                         status_label(ui, Status::Stopping, i18n::t("common.stopping"));
@@ -142,7 +156,13 @@ impl OscRelayApp {
                     }
                     VrchatLaunchOrigin::Default => {}
                 }
-                if ui.button(i18n::t("common.stop")).clicked() {
+                if ui
+                    .add_enabled(
+                        instance.state != crate::launcher::VrchatInstanceState::Stopping,
+                        egui::Button::new(i18n::t("common.stop")),
+                    )
+                    .clicked()
+                {
                     *stop_vrchat_instance = Some(instance.id);
                 }
                 // Brings this instance's game window forward so
@@ -174,7 +194,7 @@ impl OscRelayApp {
         for launch in self.launcher.vrchat_deferred_launches() {
             ui.horizontal(|ui| {
                 ui.strong("VRChat");
-                ui.label(i18n::t("vrchat.instance_queued"));
+                status_label(ui, Status::Accent, i18n::t("vrchat.instance_queued"));
                 let seconds = launch.remaining.as_millis().div_ceil(1000);
                 ui.label(i18n::tf(
                     "vrchat.instance_queued_wait",
