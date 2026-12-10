@@ -299,9 +299,14 @@ pub(super) fn show_destination(
                     let line_w = ui
                         .horizontal(|ui| {
                             ui.label(i18n::t("row.port"));
+                            let port_color = invalid_field_color(
+                                ui.visuals().dark_mode,
+                                port_text_valid(&entry.port_text),
+                            );
                             let port_resp = ui.add(
                                 egui::TextEdit::singleline(&mut entry.port_text)
-                                    .desired_width(56.0),
+                                    .desired_width(56.0)
+                                    .text_color_opt(port_color),
                             );
                             let port_resp = port_resp.on_hover_text(i18n::t("row.port_hover"));
                             if port_resp.changed() {
@@ -575,7 +580,7 @@ pub(super) fn show_destination(
                                     (entry.id, "cond_hmd", rule_id.clone()),
                                     &mut rule.hmd,
                                     i18n::t("common.connected"),
-                                    i18n::t("common.not_connected"),
+                                    i18n::t("row.req_disconnected"),
                                 );
                                 ui.label("SteamVR");
                                 requirement_combo(

@@ -64,11 +64,19 @@ fn main() {
     if exit_lifecycle::should_exit_before_startup(instance::exit_request_is_signaled()) {
         return;
     }
-    if !instance::check_single_instance() {
-        if !instance::request_open_gui() {
-            instance::notify_already_running();
+    match instance::check_single_instance() {
+        instance::SingleInstance::Acquired => {}
+        instance::SingleInstance::AlreadyRunning => {
+            if !instance::request_open_gui() {
+                instance::notify_already_running();
+            }
+            return;
         }
-        return;
+        instance::SingleInstance::Failed(message) => {
+            platform::attach_parent_console();
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
     }
     // Capture the window the user is on now, before this process
     // creates its own window, as the tray focus hand-off's first
@@ -134,7 +142,7 @@ fn run_window(app: &mut OscRelayApp) -> Result<(), String> {
     };
     let options = eframe::NativeOptions {
         viewport: viewport
-            .with_inner_size([1280.0, 720.0])
+            .with_inner_size([960.0, 640.0])
             // The app rows anchor their fixed controls to the
             // right edge and give the name field the width that
             // remains, so no window width pushes the row's tail

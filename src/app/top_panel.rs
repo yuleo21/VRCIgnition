@@ -61,9 +61,15 @@ impl OscRelayApp {
 
         ui.horizontal(|ui| {
             ui.label(i18n::t("top.listen_port"));
+            let port_color = invalid_field_color(
+                ui.visuals().dark_mode,
+                port_text_valid(&self.listen_port_text),
+            );
             let port_resp = ui.add_enabled(
                 !is_relay_running,
-                egui::TextEdit::singleline(&mut self.listen_port_text).desired_width(64.0),
+                egui::TextEdit::singleline(&mut self.listen_port_text)
+                    .desired_width(64.0)
+                    .text_color_opt(port_color),
             );
             let port_resp = port_resp
                 .on_hover_text(i18n::t("top.listen_port_hover"))

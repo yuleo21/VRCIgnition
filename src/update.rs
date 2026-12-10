@@ -18,19 +18,6 @@ pub const RELEASES_URL: &str =
     "https://api.github.com/repos/yuleo21/VRCIgnition/releases?per_page=10";
 
 /// One published release that is newer than the running version.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReleaseInfo {
-    pub version: String,
-    pub installer_name: String,
-    pub installer_url: String,
-    pub installer_size: Option<u64>,
-}
-
-/// The file name a release publishes for `version` (SPEC section 9).
-pub fn installer_file_name(version: &str) -> String {
-    format!("VRCIgnition-Setup-{version}.exe")
-}
-
 /// A byte count for the download progress line: megabytes with
 /// one decimal once the amount reaches a megabyte, kilobytes
 /// below that, plain bytes below a kilobyte. Raw byte counts
@@ -44,6 +31,19 @@ pub fn format_byte_amount(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub version: String,
+    pub installer_name: String,
+    pub installer_url: String,
+    pub installer_size: Option<u64>,
+}
+
+/// The file name a release publishes for `version` (SPEC section 9).
+pub fn installer_file_name(version: &str) -> String {
+    format!("VRCIgnition-Setup-{version}.exe")
 }
 
 /// Compares two versions ("1.2" vs "1.10.0", "1.0.0-beta.1" vs
@@ -361,8 +361,9 @@ fn split_url(url: &str) -> Result<(String, u16, String), String> {
 #[cfg(windows)]
 fn http_open(url: &str) -> Result<HttpRequest, String> {
     use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReceiveResponse,
-        WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
     };
 
     fn last_error(step: &str) -> String {
@@ -387,17 +388,34 @@ fn http_open(url: &str) -> Result<HttpRequest, String> {
     if session.is_null() {
         return Err(last_error("WinHttpOpen"));
     }
+    // Explicit finite timeouts on every stage (milliseconds:
+    // resolve, connect, send, receive): WinHTTP waits indefinitely
+    // on some stages by default, so a half-open connection could
+    // otherwise hold the update worker forever. The receive value
+    // bounds one read, not the whole transfer, so a slow but
+    // progressing download is not cut off.
+    if unsafe { WinHttpSetTimeouts(session, 10_000, 10_000, 30_000, 30_000) } == 0 {
+        unsafe { WinHttpCloseHandle(session) };
+        return Err(last_error("WinHttpSetTimeouts"));
+    }
+    // The request struct owns the handles from here on (its Drop
+    // skips null handles), so a failed step just returns and lets
+    // the drop close whatever was opened.
+    let mut opened = HttpRequest {
+        session,
+        connection: std::ptr::null_mut(),
+        request: std::ptr::null_mut(),
+    };
     let host_w = wide(&host);
-    let connection = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
-    if connection.is_null() {
-        unsafe { windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(session) };
+    opened.connection = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
+    if opened.connection.is_null() {
         return Err(last_error("WinHttpConnect"));
     }
     let verb = wide("GET");
     let path_w = wide(&path);
-    let request = unsafe {
+    opened.request = unsafe {
         WinHttpOpenRequest(
-            connection,
+            opened.connection,
             verb.as_ptr(),
             path_w.as_ptr(),
             std::ptr::null(),
@@ -406,18 +424,9 @@ fn http_open(url: &str) -> Result<HttpRequest, String> {
             WINHTTP_FLAG_SECURE,
         )
     };
-    if request.is_null() {
-        unsafe {
-            windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(connection);
-            windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(session);
-        }
+    if opened.request.is_null() {
         return Err(last_error("WinHttpOpenRequest"));
     }
-    let opened = HttpRequest {
-        session,
-        connection,
-        request,
-    };
     if unsafe {
         WinHttpSendRequest(
             opened.request,
@@ -499,13 +508,10 @@ fn http_open_download(
     let request = http_open(url)?;
     let status = query_number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
     let total = query_number(&request, WINHTTP_QUERY_CONTENT_LENGTH).map(u64::from);
-    // The reader borrows the request; leak the request into the
-    // closure's owner by moving it in.
-    let request = Some(request);
-    let reader = move || -> Result<Vec<u8>, String> {
-        let req = request.as_ref().expect("request alive");
-        read_chunk(req)
-    };
+    // The reader owns the request: moving it into the closure
+    // keeps the handles alive for exactly the download's lifetime,
+    // and its drop closes them when the reader goes away.
+    let reader = move || read_chunk(&request);
     Ok((status, total, Box::new(reader)))
 }
 
@@ -558,16 +564,6 @@ fn read_body(request: &HttpRequest) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn byte_amount_formats_by_size() {
-        assert_eq!(format_byte_amount(0), "0 B");
-        assert_eq!(format_byte_amount(512), "512 B");
-        assert_eq!(format_byte_amount(2_048), "2 KB");
-        assert_eq!(format_byte_amount(1_048_576), "1.0 MB");
-        assert_eq!(format_byte_amount(1_572_864), "1.5 MB");
-        assert_eq!(format_byte_amount(12_582_912), "12.0 MB");
-    }
 
     #[test]
     fn version_compare_is_numeric_and_padded() {
@@ -786,5 +782,14 @@ mod tests {
         // A single chunk larger than the cap is rejected outright.
         let oversized = vec![0u8; MAX_BODY_BYTES + 1];
         assert!(append_body_chunk(&mut Vec::new(), &oversized).is_err());
+    }
+    #[test]
+    fn byte_amount_formats_by_size() {
+        assert_eq!(format_byte_amount(0), "0 B");
+        assert_eq!(format_byte_amount(512), "512 B");
+        assert_eq!(format_byte_amount(2_048), "2 KB");
+        assert_eq!(format_byte_amount(1_048_576), "1.0 MB");
+        assert_eq!(format_byte_amount(1_572_864), "1.5 MB");
+        assert_eq!(format_byte_amount(12_582_912), "12.0 MB");
     }
 }

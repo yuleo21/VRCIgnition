@@ -64,7 +64,7 @@ impl OscRelayApp {
             if ui
                 .add_enabled(tracked, egui::Button::new(i18n::t("vrchat.stop")))
                 .on_hover_text(i18n::t("vrchat.stop_hover"))
-                .on_disabled_hover_text(i18n::t("vrchat.stop_hover"))
+                .on_disabled_hover_text(i18n::t("vrchat.stop_disabled_hover"))
                 .clicked()
             {
                 *stop_vrchat = true;

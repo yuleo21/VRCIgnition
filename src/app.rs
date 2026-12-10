@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,15 +12,16 @@ mod update_flow;
 mod vrchat_panel;
 
 use self::destination_row::{section_drop, show_destination};
-use self::theme::{card, status_color, status_label, Status};
+use self::theme::{card, invalid_field_color, status_color, status_label, Status};
 use self::update_flow::{UpdateEvent, UpdateState};
 use crate::fonts::setup_fonts;
 
 use crate::app_state::{
     display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
-    index_after_removal, missing_preset_app_ids, move_destination, move_destination_next_to,
+    index_after_removal, missing_preset_app_ids, move_destination_next_to,
     move_destination_to_folder, prune_profile_app_id, push_deleted, restore_deleted,
-    selected_entry_ids, set_default_profile, start_on_launch_ids, toggle_profile_app_id,
+    selected_entry_ids, set_default_profile, start_on_launch_ids, swap_destinations,
+    toggle_profile_app_id,
 };
 use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
@@ -240,14 +241,14 @@ pub struct OscRelayApp {
     // Latched by update() when it acts on the channel's exit flag,
     // and by the self-update hand-off, so the close handler knows
     // the close now reaching it is a real exit, not a hide.
-    allow_exit: AtomicBool,
+    allow_exit: bool,
     // True while the main window is hidden into the tray: set by the
     // close handler when it hides the window, cleared when the
     // window is shown again (the tray Show poll, or the tray-lost
     // recovery in update()). If the tray thread dies while this is
     // set, update() shows the window again, so the app is never left
     // running with no way to reach it.
-    window_hidden: AtomicBool,
+    window_hidden: bool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
     // The one app row whose Details section is open, if any:
@@ -395,8 +396,8 @@ struct AppsActions {
     start_idx: Option<usize>,
     stop_idx: Option<usize>,
     remove_idx: Option<usize>,
-    move_up_idx: Option<usize>,
-    move_down_idx: Option<usize>,
+    move_up_swap: Option<(u64, u64)>,
+    move_down_swap: Option<(u64, u64)>,
     test_idx: Option<usize>,
     undo_delete: bool,
     folder_actions: Vec<PendingFolderAction>,
@@ -567,8 +568,8 @@ impl OscRelayApp {
             cached_advertised_ip,
             tray: None,
             tray_channel: Arc::new(TrayChannel::new()),
-            allow_exit: AtomicBool::new(false),
-            window_hidden: AtomicBool::new(false),
+            allow_exit: false,
+            window_hidden: false,
             pending_conflict: None,
             fallback_ephemeral_port: None,
             expanded_destination: None,
@@ -999,13 +1000,16 @@ impl OscRelayApp {
             cfg.port = self.next_available_port();
         }
         if cfg.id.trim().is_empty() {
-            let mut existing: Vec<DestinationConfig> =
-                self.destinations.iter().map(|d| d.config.clone()).collect();
+            let mut existing: Vec<&str> = self
+                .destinations
+                .iter()
+                .map(|d| d.config.id.as_str())
+                .collect();
             // The undo stack keeps its ids; do not hand one of those
             // ids to a new app, or a later undo would restore a
             // duplicate.
             for (snapshot, _) in &self.deleted_stack {
-                existing.push(snapshot.clone());
+                existing.push(snapshot.id.as_str());
             }
             cfg.id = config::fresh_destination_id(&existing);
         }
@@ -1133,10 +1137,10 @@ impl OscRelayApp {
         // Start-set ids that no longer name an app are logged, not
         // dropped silently: they can linger between an app's removal
         // and the next save, or come from a hand-edited config.
-        let existing_ids: Vec<String> = self
+        let existing_ids: Vec<&str> = self
             .destinations
             .iter()
-            .map(|d| d.config.id.clone())
+            .map(|d| d.config.id.as_str())
             .collect();
         let missing = missing_preset_app_ids(&profile.app_ids, &existing_ids);
         if !missing.is_empty() {
@@ -1379,18 +1383,20 @@ impl OscRelayApp {
         start_idx: &mut Option<usize>,
         stop_idx: &mut Option<usize>,
         remove_idx: &mut Option<usize>,
-        move_up_idx: &mut Option<usize>,
-        move_down_idx: &mut Option<usize>,
+        move_up_swap: &mut Option<(u64, u64)>,
+        move_down_swap: &mut Option<(u64, u64)>,
         test_idx: &mut Option<usize>,
         row_rects: &mut Vec<(u64, egui::Rect)>,
     ) {
-        for &idx in idxs {
+        for (pos, &idx) in idxs.iter().enumerate() {
             let entry_id = self.destinations[idx].id;
             let is_proc_running = self.launcher.is_running(entry_id);
             let is_proc_elevated = is_proc_running && self.launcher.is_elevated(entry_id);
-            // Reorder acts on the whole list, not the visible section.
-            let can_move_up = idx > 0;
-            let can_move_down = idx + 1 < self.destinations.len();
+            // Reorder acts within the visible section: with folders,
+            // a section's neighbors are not the flat list's neighbors,
+            // and swapping those changed nothing on screen.
+            let can_move_up = pos > 0;
+            let can_move_down = pos + 1 < idxs.len();
             let owner_hwnd = self.tray_channel.main_hwnd.load(Ordering::SeqCst);
             let details_open = self.expanded_destination == Some(entry_id);
             let entry = &mut self.destinations[idx];
@@ -1437,10 +1443,10 @@ impl OscRelayApp {
                 *remove_idx = Some(idx);
             }
             if actions.move_up {
-                *move_up_idx = Some(idx);
+                *move_up_swap = Some((entry_id, self.destinations[idxs[pos - 1]].id));
             }
             if actions.move_down {
-                *move_down_idx = Some(idx);
+                *move_down_swap = Some((entry_id, self.destinations[idxs[pos + 1]].id));
             }
             if actions.test_packet {
                 *test_idx = Some(idx);
@@ -1672,8 +1678,8 @@ impl OscRelayApp {
                                     &mut acts.start_idx,
                                     &mut acts.stop_idx,
                                     &mut acts.remove_idx,
-                                    &mut acts.move_up_idx,
-                                    &mut acts.move_down_idx,
+                                    &mut acts.move_up_swap,
+                                    &mut acts.move_down_swap,
                                     &mut acts.test_idx,
                                     &mut acts.row_rects,
                                 );
@@ -1695,8 +1701,8 @@ impl OscRelayApp {
                                 &mut acts.start_idx,
                                 &mut acts.stop_idx,
                                 &mut acts.remove_idx,
-                                &mut acts.move_up_idx,
-                                &mut acts.move_down_idx,
+                                &mut acts.move_up_swap,
+                                &mut acts.move_down_swap,
                                 &mut acts.test_idx,
                                 &mut acts.row_rects,
                             );
@@ -1712,8 +1718,8 @@ impl OscRelayApp {
                                         &mut acts.start_idx,
                                         &mut acts.stop_idx,
                                         &mut acts.remove_idx,
-                                        &mut acts.move_up_idx,
-                                        &mut acts.move_down_idx,
+                                        &mut acts.move_up_swap,
+                                        &mut acts.move_down_swap,
                                         &mut acts.test_idx,
                                         &mut acts.row_rects,
                                     );
@@ -1888,16 +1894,14 @@ impl OscRelayApp {
             .iter()
             .map(|d| (d.id, &d.config))
             .collect();
-        crate::automation::apply_trigger_action(
-            &mut self.trigger_scheduler,
-            &mut self.launcher,
-            &self.logger,
-            self.config.listen_port,
-            &entries,
-            entry_id,
-            action,
-            context,
-        );
+        let mut env = crate::automation::AutomationEnv {
+            scheduler: &mut self.trigger_scheduler,
+            launcher: &mut self.launcher,
+            logger: &self.logger,
+            listen_port: self.config.listen_port,
+            entries: &entries,
+        };
+        crate::automation::apply_trigger_action(&mut env, entry_id, action, context);
     }
 
     /// The scheduler's clock: time since this app started, passed
@@ -1947,13 +1951,16 @@ impl OscRelayApp {
             .iter()
             .map(|d| (d.id, &d.config))
             .collect();
+        let mut env = crate::automation::AutomationEnv {
+            scheduler: &mut self.trigger_scheduler,
+            launcher: &mut self.launcher,
+            logger: &self.logger,
+            listen_port: self.config.listen_port,
+            entries: &entries,
+        };
         if any_transition {
             crate::automation::handle_trigger_transition(
-                &mut self.trigger_scheduler,
-                &mut self.launcher,
-                &self.logger,
-                self.config.listen_port,
-                &entries,
+                &mut env,
                 TriggerSource::Hmd,
                 was_hmd,
                 status.hmd_connected,
@@ -1962,11 +1969,7 @@ impl OscRelayApp {
                 now,
             );
             crate::automation::handle_trigger_transition(
-                &mut self.trigger_scheduler,
-                &mut self.launcher,
-                &self.logger,
-                self.config.listen_port,
-                &entries,
+                &mut env,
                 TriggerSource::SteamVr,
                 was_steamvr,
                 status.steamvr_running,
@@ -1975,11 +1978,7 @@ impl OscRelayApp {
                 now,
             );
             crate::automation::handle_trigger_transition(
-                &mut self.trigger_scheduler,
-                &mut self.launcher,
-                &self.logger,
-                self.config.listen_port,
-                &entries,
+                &mut env,
                 TriggerSource::VrChat,
                 was_vrchat,
                 status.vrchat_running,
@@ -1989,43 +1988,12 @@ impl OscRelayApp {
             );
         }
         if has_rules {
-            crate::automation::evaluate_condition_rules(
-                &mut self.trigger_scheduler,
-                &mut self.launcher,
-                &self.logger,
-                self.config.listen_port,
-                &entries,
-                status.source_states(),
-                now,
-            );
+            crate::automation::evaluate_condition_rules(&mut env, status.source_states(), now);
         }
-        if self.trigger_scheduler.has_pending_actions() {
-            for item in self.trigger_scheduler.take_due(now) {
-                crate::automation::apply_trigger_action(
-                    &mut self.trigger_scheduler,
-                    &mut self.launcher,
-                    &self.logger,
-                    self.config.listen_port,
-                    &entries,
-                    item.entry_id,
-                    item.action,
-                    Some(&item.context),
-                );
-            }
-            for item in self.trigger_scheduler.take_due_rules(now) {
-                crate::automation::apply_trigger_action(
-                    &mut self.trigger_scheduler,
-                    &mut self.launcher,
-                    &self.logger,
-                    self.config.listen_port,
-                    &entries,
-                    item.entry_id,
-                    item.action,
-                    Some(&item.context),
-                );
-            }
+        if env.scheduler.has_pending_actions() {
+            crate::automation::fire_due(&mut env, now);
         }
-        self.trigger_scheduler.next_delay(now)
+        env.scheduler.next_delay(now)
     }
 
     /// One hint per relay run when nothing arrives for a while:
@@ -2504,9 +2472,9 @@ impl OscRelayApp {
         // already set when this frame's close request is judged.
         if should_act_on_exit_request(
             self.tray_channel.exit_requested.load(Ordering::SeqCst),
-            self.allow_exit.load(Ordering::SeqCst),
+            self.allow_exit,
         ) {
-            self.allow_exit.store(true, Ordering::SeqCst);
+            self.allow_exit = true;
             // The tray thread runs the whole exit foreground
             // sequence itself when the Exit is picked from the
             // hidden state (see tray.rs): it activates the
@@ -2526,7 +2494,7 @@ impl OscRelayApp {
             .show_requested
             .swap(false, Ordering::SeqCst)
         {
-            self.window_hidden.store(false, Ordering::SeqCst);
+            self.window_hidden = false;
             self.logger.set_repaint_enabled(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             // The tray thread already unhid the window and tried
@@ -2566,8 +2534,8 @@ impl OscRelayApp {
                 }
             }
             self.logger.push(i18n::t("log.app.tray_lost"));
-            if self.window_hidden.load(Ordering::SeqCst) {
-                self.window_hidden.store(false, Ordering::SeqCst);
+            if self.window_hidden {
+                self.window_hidden = false;
                 self.logger.set_repaint_enabled(true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2594,7 +2562,7 @@ impl OscRelayApp {
         // bring the window back or quit from, so the close exits
         // as usual.
         if ctx.input(|i| i.viewport().close_requested()) {
-            let allow_exit = self.allow_exit.load(Ordering::SeqCst);
+            let allow_exit = self.allow_exit;
             let hide = close_should_hide(
                 self.config.minimize_to_tray,
                 self.tray_available(),
@@ -2613,7 +2581,7 @@ impl OscRelayApp {
                     crate::tray::request_foreground_handoff(&self.tray_channel);
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    self.window_hidden.store(true, Ordering::SeqCst);
+                    self.window_hidden = true;
                     self.logger.set_repaint_enabled(false);
                     if !self.tray_hide_notice_logged {
                         self.tray_hide_notice_logged = true;
@@ -2972,22 +2940,16 @@ impl OscRelayApp {
             }
         }
 
-        // The index comes from this frame's render; a delete handled
-        // above may have shrunk the list since, so look the entry up
-        // instead of indexing directly.
-        if let Some(id) = apps
-            .move_up_idx
-            .and_then(|idx| self.destinations.get(idx).map(|e| e.id))
-        {
-            if move_destination(&mut self.destinations, id, -1) {
+        // The swap pairs come from this frame's render; a delete
+        // handled above may have removed an entry since, and the
+        // swap then simply does not happen.
+        if let Some((a, b)) = apps.move_up_swap {
+            if swap_destinations(&mut self.destinations, a, b) {
                 config_dirty = true;
             }
         }
-        if let Some(id) = apps
-            .move_down_idx
-            .and_then(|idx| self.destinations.get(idx).map(|e| e.id))
-        {
-            if move_destination(&mut self.destinations, id, 1) {
+        if let Some((a, b)) = apps.move_down_swap {
+            if swap_destinations(&mut self.destinations, a, b) {
                 config_dirty = true;
             }
         }

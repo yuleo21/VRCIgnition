@@ -6,8 +6,8 @@ This file is for maintainers. It covers building VRC Ignition from source, insta
 
 | To do this | You need |
 | --- | --- |
-| Build the app | Rust (the stable MSVC toolchain, installed with rustup) and Visual Studio Build Tools with the C++ workload. The workload provides the MSVC linker and libraries that the MSVC target needs |
-| Also build Setup | NSIS (`makensis`). On Windows, install it with `winget install NSIS.NSIS` |
+| Build the app | Rust (the stable MSVC toolchain, installed with [rustup](https://rustup.rs/)) and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the C++ workload. The workload provides the MSVC linker and libraries that the MSVC target needs |
+| Also build Setup | [NSIS](https://nsis.sourceforge.io/Download) (`makensis`). On Windows, install it with `winget install NSIS.NSIS` |
 
 ## Building the app
 

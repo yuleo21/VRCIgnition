@@ -423,6 +423,16 @@ impl Drop for OscQueryService {
     }
 }
 
+/// The three JSON response bodies, rendered once when the HTTP
+/// server starts: the instance name, UDP port, and advertised IP are
+/// fixed for the server's lifetime, so a request never rebuilds the
+/// serde trees.
+struct ResponseBodies {
+    host_info: String,
+    full_tree: String,
+    avatar: String,
+}
+
 fn http_loop(
     listener: TcpListener,
     stop_flag: Arc<AtomicBool>,
@@ -432,6 +442,11 @@ fn http_loop(
     logger: Logger,
     name: &str,
 ) {
+    let bodies = ResponseBodies {
+        host_info: host_info_json_named(name, udp_port, ip).to_string(),
+        full_tree: full_tree_json_named(name).to_string(),
+        avatar: avatar_node_json().to_string(),
+    };
     let mut last_err_log: Option<Instant> = None;
     while !stop_flag.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -441,7 +456,7 @@ fn http_loop(
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                handle_http_connection(stream, &state, udp_port, ip, name);
+                handle_http_connection(stream, &state, &bodies);
             }
             Err(err) => {
                 if stop_flag.load(Ordering::SeqCst) {
@@ -464,9 +479,7 @@ fn http_loop(
 fn handle_http_connection(
     mut stream: std::net::TcpStream,
     state: &SharedDiscoveryState,
-    udp_port: u16,
-    ip: Ipv4Addr,
-    name: &str,
+    bodies: &ResponseBodies,
 ) {
     // One overall deadline per connection: the per-read timeout alone
     // lets a sender that dribbles a byte at a time hold the (serial)
@@ -504,24 +517,20 @@ fn handle_http_connection(
         None => (target.as_str(), ""),
     };
 
-    let (status, reason, body) = if path == "/" && query.contains("HOST_INFO") {
-        (
-            200,
-            "OK",
-            host_info_json_named(name, udp_port, ip).to_string(),
-        )
+    let (status, reason, body): (u16, &str, &str) = if path == "/" && query.contains("HOST_INFO") {
+        (200, "OK", &bodies.host_info)
     } else if path == "/" {
-        (200, "OK", full_tree_json_named(name).to_string())
+        (200, "OK", &bodies.full_tree)
     } else if path == "/avatar" {
-        (200, "OK", avatar_node_json().to_string())
+        (200, "OK", &bodies.avatar)
     } else {
-        (404, "Not Found", "{}".to_string())
+        (404, "Not Found", "{}")
     };
 
     if status == 200 {
         state.set_tree_fetched();
     }
-    write_response(&mut stream, status, reason, &body);
+    write_response(&mut stream, status, reason, body);
 }
 
 fn write_response(stream: &mut std::net::TcpStream, status: u16, reason: &str, body: &str) {

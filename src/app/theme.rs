@@ -16,6 +16,7 @@ pub(super) enum Status {
     Warning,
     Error,
     Accent,
+    Conflict,
 }
 
 impl Status {
@@ -56,6 +57,15 @@ impl Status {
                     egui::Color32::from_rgb(0, 95, 184)
                 }
             }
+            // The port-conflict banner's paler yellow, kept apart
+            // from Warning's deeper one.
+            Self::Conflict => {
+                if dark_mode {
+                    egui::Color32::from_rgb(230, 200, 90)
+                } else {
+                    egui::Color32::from_rgb(148, 112, 0)
+                }
+            }
         }
     }
 }
@@ -73,6 +83,20 @@ pub(super) fn status_label(
 ) -> egui::Response {
     let color = status_color(ui, status);
     ui.colored_label(color, text)
+}
+
+/// The text color of a field whose current text is invalid: the
+/// red the launch-options editor used, darkened in light mode
+/// like the status colors. None while the field is valid, which
+/// keeps the theme's normal text color.
+pub(super) fn invalid_field_color(dark_mode: bool, valid: bool) -> Option<egui::Color32> {
+    if valid {
+        None
+    } else if dark_mode {
+        Some(egui::Color32::from_rgb(255, 110, 110))
+    } else {
+        Some(egui::Color32::from_rgb(190, 30, 30))
+    }
 }
 
 /// A card of the side column: a group frame with a strong
@@ -145,5 +169,30 @@ mod tests {
         ] {
             assert_ne!(status.color(false), status.color(true));
         }
+    }
+    #[test]
+    fn invalid_field_dark_value_matches_the_previous_literal() {
+        assert_eq!(
+            invalid_field_color(true, false),
+            Some(egui::Color32::from_rgb(255, 110, 110))
+        );
+        assert_eq!(invalid_field_color(true, true), None);
+        assert_eq!(invalid_field_color(false, true), None);
+        assert_ne!(
+            invalid_field_color(false, false),
+            invalid_field_color(true, false)
+        );
+    }
+
+    #[test]
+    fn conflict_color_matches_main_values() {
+        assert_eq!(
+            Status::Conflict.color(true),
+            egui::Color32::from_rgb(230, 200, 90)
+        );
+        assert_eq!(
+            Status::Conflict.color(false),
+            egui::Color32::from_rgb(148, 112, 0)
+        );
     }
 }

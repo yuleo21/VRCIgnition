@@ -1,4 +1,5 @@
-use std::io::ErrorKind;
+use std::collections::HashSet;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -547,33 +548,58 @@ impl AppConfig {
     /// assigned.
     pub fn assign_missing_ids(&mut self) -> usize {
         let mut assigned = 0;
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        // Every id the list holds, plus each fresh id as it is
+        // assigned: fresh_destination_id's answer is the smallest
+        // "app-N" outside this set, and assigned ids only ever join
+        // the set, so one forward scan with a rising counter gives
+        // exactly its answers without rescanning the list per id.
+        let mut used: HashSet<String> = self.destinations.iter().map(|d| d.id.clone()).collect();
+        let mut next_free = 1_u32;
         for idx in 0..self.destinations.len() {
             let id = self.destinations[idx].id.trim().to_string();
             if !id.is_empty() && !seen.contains(&id) {
-                seen.push(id);
+                seen.insert(id);
             } else {
-                let fresh = fresh_destination_id(&self.destinations);
-                self.destinations[idx].id = fresh.clone();
-                seen.push(fresh);
+                let fresh = loop {
+                    let candidate = format!("app-{next_free}");
+                    next_free += 1;
+                    if !used.contains(&candidate) {
+                        break candidate;
+                    }
+                };
+                used.insert(fresh.clone());
+                self.destinations[idx].id = fresh;
                 assigned += 1;
             }
             // Condition rules carry ids of their own, unique within
             // their app, under the same rules (an id counts as
             // missing from its second occurrence on).
-            let mut seen_rules: Vec<String> = Vec::new();
+            let mut seen_rules: HashSet<String> = HashSet::new();
+            let mut used_rules: HashSet<String> = self.destinations[idx]
+                .conditions
+                .iter()
+                .map(|r| r.id.clone())
+                .collect();
+            let mut next_rule_free = 1_u32;
             for rule_idx in 0..self.destinations[idx].conditions.len() {
                 let rule_id = self.destinations[idx].conditions[rule_idx]
                     .id
                     .trim()
                     .to_string();
                 if !rule_id.is_empty() && !seen_rules.contains(&rule_id) {
-                    seen_rules.push(rule_id);
+                    seen_rules.insert(rule_id);
                     continue;
                 }
-                let fresh = fresh_rule_id(&self.destinations[idx].conditions);
-                self.destinations[idx].conditions[rule_idx].id = fresh.clone();
-                seen_rules.push(fresh);
+                let fresh = loop {
+                    let candidate = format!("rule-{next_rule_free}");
+                    next_rule_free += 1;
+                    if !used_rules.contains(&candidate) {
+                        break candidate;
+                    }
+                };
+                used_rules.insert(fresh.clone());
+                self.destinations[idx].conditions[rule_idx].id = fresh;
                 assigned += 1;
             }
         }
@@ -642,12 +668,12 @@ impl Default for AppConfig {
     }
 }
 
-/// The next free "app-N" id for a list of destinations.
-pub fn fresh_destination_id(destinations: &[DestinationConfig]) -> String {
+/// The next free "app-N" id outside the given existing ids.
+pub fn fresh_destination_id(existing_ids: &[&str]) -> String {
     let mut n = 1_u32;
     loop {
         let candidate = format!("app-{n}");
-        if destinations.iter().all(|d| d.id != candidate) {
+        if existing_ids.iter().all(|id| *id != candidate) {
             return candidate;
         }
         n += 1;
@@ -796,25 +822,14 @@ fn backup_broken_config(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(config).map_err(|err| {
-        i18n::tf(
-            "log.config.serialize_failed",
-            &[("error", &err.to_string())],
-        )
-    })?;
     // Write to a temp file in the same directory and rename it over the
     // target, so a crash mid-write cannot leave a truncated config.
+    // The JSON streams into the file instead of being built as one
+    // string first; the bytes written are the same pretty-printed
+    // form, and the error keys split the same way (a write failure is
+    // a save failure, anything else a serialize failure).
     let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, json).map_err(|err| {
-        i18n::tf(
-            "log.config.save_failed",
-            &[
-                ("path", &tmp_path.display().to_string()),
-                ("error", &err.to_string()),
-            ],
-        )
-    })?;
-    std::fs::rename(&tmp_path, path).map_err(|err| {
+    let save_failed = |path: &Path, err: &dyn std::fmt::Display| {
         i18n::tf(
             "log.config.save_failed",
             &[
@@ -822,7 +837,21 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
                 ("error", &err.to_string()),
             ],
         )
-    })
+    };
+    let file = std::fs::File::create(&tmp_path).map_err(|err| save_failed(&tmp_path, &err))?;
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, config).map_err(|err| {
+        if err.is_io() {
+            save_failed(&tmp_path, &err)
+        } else {
+            i18n::tf(
+                "log.config.serialize_failed",
+                &[("error", &err.to_string())],
+            )
+        }
+    })?;
+    writer.flush().map_err(|err| save_failed(&tmp_path, &err))?;
+    std::fs::rename(&tmp_path, path).map_err(|err| save_failed(path, &err))
 }
 
 #[cfg(test)]
@@ -1519,17 +1548,8 @@ mod tests {
 
     #[test]
     fn fresh_destination_id_skips_used_numbers() {
-        let destinations = vec![
-            DestinationConfig {
-                id: "app-1".to_string(),
-                ..Default::default()
-            },
-            DestinationConfig {
-                id: "custom".to_string(),
-                ..Default::default()
-            },
-        ];
-        assert_eq!(fresh_destination_id(&destinations), "app-2");
+        let existing = vec!["app-1", "custom"];
+        assert_eq!(fresh_destination_id(&existing), "app-2");
         assert_eq!(fresh_destination_id(&[]), "app-1");
     }
 

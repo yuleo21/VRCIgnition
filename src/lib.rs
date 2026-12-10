@@ -25,7 +25,6 @@ pub mod watcher;
 /// PowerShell install scripts' copies of the name, and the
 /// places SPEC section 8 lists — not the whole tree.
 pub const PRODUCT_NAME: &str = "VRC Ignition";
-
 /// Maps full-width digits (U+FF10..=U+FF19), as typed with a
 /// Japanese IME in full-width mode, to ASCII digits. Every
 /// other character passes through unchanged. The numeric

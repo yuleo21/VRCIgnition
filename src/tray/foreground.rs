@@ -200,3 +200,168 @@ pub(crate) fn preferred_handoff_candidate(candidates: &[(usize, bool)]) -> Optio
         .or_else(|| candidates.first())
         .map(|&(hwnd, _)| hwnd)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        handoff_candidates, judge_foreground, preferred_handoff_candidate, ForegroundFacts,
+        ForegroundHistory, ForegroundReject, FOREGROUND_CLASS_DENYLIST, FOREGROUND_HISTORY_CAP,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+
+    #[test]
+    fn handoff_candidate_prefers_a_non_minimized_window() {
+        // (window, is-minimized) pairs in preference order.
+        // The first entry wins when it is not minimized.
+        assert_eq!(
+            preferred_handoff_candidate(&[(0x100, false), (0x200, false)]),
+            Some(0x100)
+        );
+        // A minimized head is passed over for the next visible
+        // window: SetForegroundWindow would not restore it.
+        assert_eq!(
+            preferred_handoff_candidate(&[(0x100, true), (0x200, false)]),
+            Some(0x200)
+        );
+        // With only minimized candidates, the first is the
+        // fallback — a hand-off to it beats none at all.
+        assert_eq!(
+            preferred_handoff_candidate(&[(0x100, true), (0x200, true)]),
+            Some(0x100)
+        );
+        assert_eq!(preferred_handoff_candidate(&[]), None);
+    }
+    #[test]
+    fn foreground_history_is_newest_first_deduped_and_capped() {
+        // The hook's records, in the order the OS reported the
+        // switches: newest first, a repeat moves to the front
+        // instead of duplicating, and the cap drops the oldest.
+        let mut history = ForegroundHistory::new();
+        assert!(history.entries().is_empty());
+        history.record(0x100);
+        history.record(0x200);
+        history.record(0x300);
+        assert_eq!(history.entries(), &[0x300, 0x200, 0x100]);
+        history.record(0x100);
+        assert_eq!(history.entries(), &[0x100, 0x300, 0x200]);
+        history.record(0x400);
+        history.record(0x500);
+        assert_eq!(history.entries().len(), FOREGROUND_HISTORY_CAP);
+        assert_eq!(history.entries(), &[0x500, 0x400, 0x100, 0x300]);
+        // Null is never a window and is never recorded.
+        history.record(0);
+        assert_eq!(history.entries(), &[0x500, 0x400, 0x100, 0x300]);
+        // A snapshot is a copy of the same order.
+        assert_eq!(history.snapshot(), history.entries().to_vec());
+    }
+    /// A plain work window's facts: the baseline the eligibility
+    /// table mutates one fact at a time.
+    fn work_window_facts() -> ForegroundFacts {
+        ForegroundFacts {
+            pid_is_ours: false,
+            class_name: "CabinetWClass".to_string(),
+            visible: true,
+            cloaked: false,
+            has_owner: false,
+            ex_style: 0,
+        }
+    }
+    #[test]
+    fn judge_foreground_accepts_a_normal_work_window() {
+        assert_eq!(judge_foreground(&work_window_facts()), Ok(()));
+        // An empty title is not a rejection: a window between
+        // titles is still a work window.
+        let mut facts = work_window_facts();
+        facts.class_name = "SomeAppMainWindow".to_string();
+        assert_eq!(judge_foreground(&facts), Ok(()));
+    }
+    #[test]
+    fn judge_foreground_rejects_our_own_process_first() {
+        // Any window of this process — main, tray, or a helper —
+        // is never a target, whatever else is true of it.
+        let mut facts = work_window_facts();
+        facts.pid_is_ours = true;
+        assert_eq!(judge_foreground(&facts), Err(ForegroundReject::OurProcess));
+        // The process check outranks the rest of the table.
+        facts.visible = false;
+        facts.cloaked = true;
+        assert_eq!(judge_foreground(&facts), Err(ForegroundReject::OurProcess));
+    }
+    #[test]
+    fn judge_foreground_rejects_every_denylisted_shell_class() {
+        // The case-2 pollution: the taskbar, the notification
+        // overflow and the Alt-Tab switcher itself flash through
+        // the foreground around a tray click and must never be
+        // recorded as the window the user was working in.
+        for class in FOREGROUND_CLASS_DENYLIST {
+            let mut facts = work_window_facts();
+            facts.class_name = class.to_string();
+            assert_eq!(
+                judge_foreground(&facts),
+                Err(ForegroundReject::DenylistedClass),
+                "class {class} must be rejected"
+            );
+        }
+        // The denylist is exact-match: a class that merely
+        // contains a listed name is a different window.
+        let mut facts = work_window_facts();
+        facts.class_name = "MyShell_TrayWndClone".to_string();
+        assert_eq!(judge_foreground(&facts), Ok(()));
+    }
+    #[test]
+    fn judge_foreground_rejects_invisible_cloaked_and_owned_windows() {
+        let mut facts = work_window_facts();
+        facts.visible = false;
+        assert_eq!(judge_foreground(&facts), Err(ForegroundReject::NotVisible));
+
+        let mut facts = work_window_facts();
+        facts.cloaked = true;
+        assert_eq!(judge_foreground(&facts), Err(ForegroundReject::Cloaked));
+
+        let mut facts = work_window_facts();
+        facts.has_owner = true;
+        assert_eq!(judge_foreground(&facts), Err(ForegroundReject::HasOwner));
+    }
+    #[test]
+    fn judge_foreground_toolwindow_needs_the_appwindow_bit() {
+        // A bare tool window (floating palette) is not a task
+        // window; a tool window that also forces itself onto the
+        // taskbar is one.
+        let mut facts = work_window_facts();
+        facts.ex_style = WS_EX_TOOLWINDOW;
+        assert_eq!(
+            judge_foreground(&facts),
+            Err(ForegroundReject::ToolwindowWithoutAppWindow)
+        );
+
+        let mut facts = work_window_facts();
+        facts.ex_style = WS_EX_TOOLWINDOW | WS_EX_APPWINDOW;
+        assert_eq!(judge_foreground(&facts), Ok(()));
+
+        let mut facts = work_window_facts();
+        facts.ex_style = WS_EX_APPWINDOW;
+        assert_eq!(judge_foreground(&facts), Ok(()));
+    }
+    #[test]
+    fn handoff_candidates_put_the_pin_first_and_dedupe() {
+        // The pin is the window the user came from; the history
+        // behind it is the fallback. The pin usually IS the
+        // history's head and must not appear twice.
+        assert_eq!(
+            handoff_candidates(Some(0x100), &[0x100, 0x200, 0x300]),
+            vec![0x100, 0x200, 0x300]
+        );
+        assert_eq!(
+            handoff_candidates(Some(0x50), &[0x100, 0x200]),
+            vec![0x50, 0x100, 0x200]
+        );
+        assert_eq!(
+            handoff_candidates(None, &[0x100, 0x200]),
+            vec![0x100, 0x200]
+        );
+        // No pin and no history: no candidates. Null is never a
+        // candidate, from either source.
+        assert!(handoff_candidates(None, &[]).is_empty());
+        assert_eq!(handoff_candidates(Some(0), &[0, 0x100]), vec![0x100]);
+    }
+}

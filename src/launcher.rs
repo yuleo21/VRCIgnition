@@ -7,6 +7,10 @@ use crate::config::{DestinationConfig, VrchatArgs};
 use crate::i18n;
 use crate::logger::Logger;
 
+/// Launcher tracking id for VRChat itself. Registered apps use small
+/// sequential ids, so u64::MAX can never collide with one.
+pub const VRCHAT_ENTRY_ID: u64 = u64::MAX;
+
 /// True for files that can be spawned directly. Anything else is opened
 /// through the shell association on Windows.
 // Only called on Windows; kept for the unit tests on other platforms.
@@ -1055,7 +1059,7 @@ pub struct Launcher {
     app_instance_ports: HashMap<u64, u16>,
     /// The next synthetic tracking id for a VRChat instance whose
     /// launch found the primary entry busy. Counts down from just
-    /// below the primary entry's id (u64::MAX in the app), so it
+    /// below the primary entry's id (VRCHAT_ENTRY_ID), so it
     /// cannot collide with a registered app's runtime id.
     next_vrchat_instance_id: u64,
 }
@@ -1077,7 +1081,7 @@ impl Default for Launcher {
             vrchat_instances_cache: Vec::new(),
             vrchat_instances_dirty: true,
             app_instance_ports: HashMap::new(),
-            next_vrchat_instance_id: u64::MAX - 1,
+            next_vrchat_instance_id: VRCHAT_ENTRY_ID - 1,
         }
     }
 }
@@ -1590,7 +1594,7 @@ impl Launcher {
             return;
         }
 
-        self.spawn_direct(id, &cfg.name.clone(), exe, &args, working_dir, logger);
+        self.spawn_direct(id, &cfg.name, exe, &args, working_dir, logger);
         if self.processes.contains_key(&id) {
             self.app_instance_ports.insert(id, cfg.port);
         }
@@ -3435,8 +3439,8 @@ mod tests {
             instances[0].pid,
             instances[0].has_window
         ));
-        let lines = logger.snapshot().len();
         let instance_id = instances[0].id;
+        let lines = logger.snapshot().len();
         assert!(!launcher.show_vrchat_instance_window(instance_id, &logger));
         assert_eq!(logger.snapshot().len(), lines);
         launcher.stop_all(&logger);

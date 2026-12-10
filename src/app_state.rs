@@ -71,11 +71,17 @@ pub fn move_destination_next_to(
         return false;
     };
     // Adopt the target's folder as displayed: a stored name that is
-    // not in the folder list counts as ungrouped.
+    // not in the folder list counts as ungrouped. The dragged
+    // entry's folder is compared as displayed too, so an entry with
+    // a stale stored name already sitting in place is a no-op
+    // instead of a folder rewrite to the same effective folder.
     let target_folder = effective_folder(folders, &destinations[target_idx].config)
         .unwrap_or_default()
         .to_string();
-    let already_there = destinations[from].config.folder == target_folder
+    let dragged_folder = effective_folder(folders, &destinations[from].config)
+        .unwrap_or_default()
+        .to_string();
+    let already_there = dragged_folder == target_folder
         && if before {
             from + 1 == target_idx
         } else {
@@ -92,6 +98,25 @@ pub fn move_destination_next_to(
         .expect("target entry still present after removing another entry");
     let insert_at = if before { target_idx } else { target_idx + 1 };
     destinations.insert(insert_at, entry);
+    true
+}
+
+/// Swaps two destinations by id, wherever they sit in the list. The
+/// up/down buttons act on the visible section's neighbors, which are
+/// not necessarily adjacent in the flat list when folders interleave.
+/// Returns false when either id is unknown or both name the same
+/// entry.
+pub fn swap_destinations(destinations: &mut [DestinationEntry], a: u64, b: u64) -> bool {
+    if a == b {
+        return false;
+    }
+    let Some(ia) = destinations.iter().position(|d| d.id == a) else {
+        return false;
+    };
+    let Some(ib) = destinations.iter().position(|d| d.id == b) else {
+        return false;
+    };
+    destinations.swap(ia, ib);
     true
 }
 
@@ -212,32 +237,16 @@ pub fn toggle_profile_app_id(app_ids: &mut Vec<String>, dest_id: &str, selected:
     }
 }
 
-/// Makes one launch preset the default, or clears the default
-/// when the target is None: afterwards exactly the target
-/// carries the flag, so "no default preset" is the state with
-/// every flag off. An out-of-range target matches no preset and
-/// so also clears. Returns whether any flag changed.
-pub fn set_default_profile(profiles: &mut [VrchatProfile], target: Option<usize>) -> bool {
-    let mut changed = false;
-    for (i, profile) in profiles.iter_mut().enumerate() {
-        let want = target == Some(i);
-        if profile.is_default != want {
-            profile.is_default = want;
-            changed = true;
-        }
-    }
-    changed
-}
-
 /// The ids in a preset's start set that no longer name a registered
 /// app, in the preset's order. Saved presets are pruned to existing
 /// apps, so a stale id shows up only between an app's removal and
 /// the next save, or in a hand-edited config; a preset launch logs
 /// these instead of dropping them silently.
-pub fn missing_preset_app_ids(app_ids: &[String], existing_ids: &[String]) -> Vec<String> {
+pub fn missing_preset_app_ids(app_ids: &[String], existing_ids: &[&str]) -> Vec<String> {
+    let existing: std::collections::HashSet<&str> = existing_ids.iter().copied().collect();
     app_ids
         .iter()
-        .filter(|id| !existing_ids.contains(id))
+        .filter(|id| !existing.contains(id.as_str()))
         .cloned()
         .collect()
 }
@@ -290,6 +299,18 @@ pub fn start_on_launch_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
         .filter(|d| d.config.start_on_launch)
         .map(|d| d.id)
         .collect()
+}
+
+pub fn set_default_profile(profiles: &mut [VrchatProfile], target: Option<usize>) -> bool {
+    let mut changed = false;
+    for (i, profile) in profiles.iter_mut().enumerate() {
+        let want = target == Some(i);
+        if profile.is_default != want {
+            profile.is_default = want;
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -420,6 +441,43 @@ mod tests {
     }
 
     #[test]
+    fn move_next_to_with_a_stale_folder_name_already_in_place_is_noop() {
+        let folders = vec!["Known".to_string()];
+        let mut ghost = DestinationConfig::default();
+        ghost.folder = "Ghost".to_string();
+        let mut entries = vec![
+            DestinationEntry::from_config(1, ghost),
+            DestinationEntry::from_config(2, DestinationConfig::default()),
+        ];
+        // 1 displays as ungrouped (its stored name is not a folder)
+        // and already sits immediately before the ungrouped 2: the
+        // drop changes nothing, and the stored name stays as it is.
+        assert!(!move_destination_next_to(
+            &mut entries,
+            &folders,
+            1,
+            2,
+            true
+        ));
+        assert_eq!(entries[0].config.folder, "Ghost");
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+
+        // Out of place, the same drop still moves the entry and
+        // normalizes the stored name to the displayed folder.
+        assert!(move_destination_next_to(
+            &mut entries,
+            &folders,
+            1,
+            2,
+            false
+        ));
+        assert_eq!(entries[1].config.folder, "");
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![2, 1]);
+    }
+
+    #[test]
     fn move_next_to_adopts_the_target_folder() {
         let folders = vec!["Streaming".to_string()];
         let mut cfg = DestinationConfig::default();
@@ -462,6 +520,30 @@ mod tests {
 
         assert!(move_destination(&mut entries, 2, 1));
         assert_eq!(ids(&entries), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn swap_destinations_swaps_non_adjacent_entries() {
+        // The interleaved-folder case: the section neighbors of an
+        // entry are not its flat-list neighbors.
+        let mut entries: Vec<DestinationEntry> = (1..=3)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        assert!(swap_destinations(&mut entries, 1, 3));
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn swap_destinations_unknown_or_same_id_is_noop() {
+        let mut entries: Vec<DestinationEntry> = (1..=3)
+            .map(|id| DestinationEntry::from_config(id, DestinationConfig::default()))
+            .collect();
+        assert!(!swap_destinations(&mut entries, 1, 99));
+        assert!(!swap_destinations(&mut entries, 99, 1));
+        assert!(!swap_destinations(&mut entries, 2, 2));
+        let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
     }
 
     #[test]
@@ -611,56 +693,8 @@ mod tests {
     }
 
     #[test]
-    fn set_default_profile_makes_the_target_the_only_default() {
-        let mut profiles = vec![
-            VrchatProfile {
-                name: "One".to_string(),
-                is_default: true,
-                ..Default::default()
-            },
-            VrchatProfile {
-                name: "Two".to_string(),
-                ..Default::default()
-            },
-            VrchatProfile {
-                name: "Three".to_string(),
-                ..Default::default()
-            },
-        ];
-        // Moving the default clears the previous holder.
-        assert!(set_default_profile(&mut profiles, Some(2)));
-        assert_eq!(
-            profiles.iter().map(|p| p.is_default).collect::<Vec<_>>(),
-            vec![false, false, true]
-        );
-        // Setting the same target again changes nothing.
-        assert!(!set_default_profile(&mut profiles, Some(2)));
-    }
-
-    #[test]
-    fn set_default_profile_with_no_target_clears_the_default() {
-        let mut profiles = vec![
-            VrchatProfile {
-                name: "One".to_string(),
-                ..Default::default()
-            },
-            VrchatProfile {
-                name: "Two".to_string(),
-                is_default: true,
-                ..Default::default()
-            },
-        ];
-        // Clearing leaves no default at all, which the panel and
-        // the launch paths already treat as a valid state.
-        assert!(set_default_profile(&mut profiles, None));
-        assert!(profiles.iter().all(|p| !p.is_default));
-        // Clearing when nothing is default changes nothing.
-        assert!(!set_default_profile(&mut profiles, None));
-    }
-
-    #[test]
     fn missing_preset_app_ids_reports_only_gone_ids_in_order() {
-        let existing = vec!["app-1".to_string(), "app-3".to_string()];
+        let existing: Vec<&str> = vec!["app-1", "app-3"];
         let app_ids = vec![
             "app-1".to_string(),
             "app-2".to_string(),
@@ -672,7 +706,8 @@ mod tests {
             vec!["app-2".to_string(), "app-9".to_string()]
         );
         // Nothing missing, and an empty start set, both report none.
-        assert!(missing_preset_app_ids(&existing, &existing).is_empty());
+        let present = vec!["app-1".to_string(), "app-3".to_string()];
+        assert!(missing_preset_app_ids(&present, &existing).is_empty());
         assert!(missing_preset_app_ids(&[], &existing).is_empty());
     }
 
@@ -743,5 +778,51 @@ mod tests {
         entries[2].config.start_on_launch = true;
         entries[0].config.start_on_launch = true;
         assert_eq!(start_on_launch_ids(&entries), vec![1, 3]);
+    }
+    #[test]
+    fn set_default_profile_makes_the_target_the_only_default() {
+        let mut profiles = vec![
+            VrchatProfile {
+                name: "One".to_string(),
+                is_default: true,
+                ..Default::default()
+            },
+            VrchatProfile {
+                name: "Two".to_string(),
+                ..Default::default()
+            },
+            VrchatProfile {
+                name: "Three".to_string(),
+                ..Default::default()
+            },
+        ];
+        // Moving the default clears the previous holder.
+        assert!(set_default_profile(&mut profiles, Some(2)));
+        assert_eq!(
+            profiles.iter().map(|p| p.is_default).collect::<Vec<_>>(),
+            vec![false, false, true]
+        );
+        // Setting the same target again changes nothing.
+        assert!(!set_default_profile(&mut profiles, Some(2)));
+    }
+    #[test]
+    fn set_default_profile_with_no_target_clears_the_default() {
+        let mut profiles = vec![
+            VrchatProfile {
+                name: "One".to_string(),
+                ..Default::default()
+            },
+            VrchatProfile {
+                name: "Two".to_string(),
+                is_default: true,
+                ..Default::default()
+            },
+        ];
+        // Clearing leaves no default at all, which the panel and
+        // the launch paths already treat as a valid state.
+        assert!(set_default_profile(&mut profiles, None));
+        assert!(profiles.iter().all(|p| !p.is_default));
+        // Clearing when nothing is default changes nothing.
+        assert!(!set_default_profile(&mut profiles, None));
     }
 }

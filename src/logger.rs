@@ -19,6 +19,11 @@ pub struct Logger {
     inner: Arc<Mutex<LoggerInner>>,
     file: Arc<Mutex<Option<LogFile>>>,
     repaint_enabled: Arc<AtomicBool>,
+    // Set while a log-file write failure episode is ongoing: the
+    // failure is surfaced once per episode (in-memory line plus
+    // stderr), and a line that reaches the file again clears it,
+    // so a later failure is reported again.
+    file_error_reported: Arc<AtomicBool>,
 }
 
 impl Default for Logger {
@@ -27,6 +32,7 @@ impl Default for Logger {
             inner: Arc::new(Mutex::new(LoggerInner::default())),
             file: Arc::new(Mutex::new(None)),
             repaint_enabled: Arc::new(AtomicBool::new(true)),
+            file_error_reported: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -40,6 +46,21 @@ struct LogFile {
 
 impl LogFile {
     fn write_line(&mut self, line: &str) -> io::Result<()> {
+        // A handle dropped by an earlier failure is reopened
+        // first: the state (path, rotation count) is kept across
+        // failures, so a later line retries instead of file
+        // logging staying off for the rest of the run.
+        if self.file.is_none() {
+            self.file = Some(open_log_file(&self.path)?);
+        }
+        let result = self.write_open_line(line);
+        if result.is_err() {
+            self.file = None;
+        }
+        result
+    }
+
+    fn write_open_line(&mut self, line: &str) -> io::Result<()> {
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
@@ -144,17 +165,24 @@ impl Logger {
             bytes_written,
             limit: LOG_FILE_CAP_BYTES,
         });
+        self.file_error_reported.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     pub fn push(&self, message: impl AsRef<str>) {
-        let (time, datetime) = current_timestamps();
-        let line = format!("[{}] {}", time, message.as_ref());
+        // Each line is formatted only for the sinks that will use
+        // it: the panel line is wasted work once in-memory buffering
+        // is disabled (headless), and the file line is wasted when
+        // no log file is set (GUI). The timestamps are still taken
+        // at most once per push, so the two sinks never disagree.
+        let mut timestamps: Option<(String, String)> = None;
         let ctx = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
             if guard.buffer_lines {
+                let (time, _) = timestamps.get_or_insert_with(current_timestamps);
+                let line = format!("[{}] {}", time, message.as_ref());
                 if guard.lines.len() >= MAX_LOG_LINES {
                     guard.lines.pop_front();
                 }
@@ -162,23 +190,48 @@ impl Logger {
             }
             guard.ctx.clone()
         };
-        let file_line = format!("[{}] {}\n", datetime, message.as_ref());
-        let file_error = match self.file.lock() {
+        let (file_configured, file_error) = match self.file.lock() {
             Ok(mut guard) => {
-                let error = guard
-                    .as_mut()
-                    .and_then(|state| state.write_line(&file_line).err());
-                if error.is_some() {
-                    *guard = None;
-                }
-                error
+                let configured = guard.is_some();
+                let error = guard.as_mut().and_then(|state| {
+                    let (_, datetime) = timestamps.get_or_insert_with(current_timestamps);
+                    let file_line = format!("[{}] {}\n", datetime, message.as_ref());
+                    state.write_line(&file_line).err()
+                });
+                (configured, error)
             }
-            Err(_) => None,
+            Err(_) => (false, None),
         };
-        if let Some(err) = file_error {
-            // English on purpose: the logger reports its own failure
-            // here; it must not depend on i18n.
-            let _ = writeln!(io::stderr().lock(), "headless log write failed: {err}");
+        match &file_error {
+            Some(err) => {
+                // Surface the failure once per episode: a line in
+                // the in-memory log (the GUI's log panel) plus the
+                // stderr line. The file state is kept, so later
+                // lines retry the write (see LogFile::write_line)
+                // instead of file logging staying off.
+                if !self.file_error_reported.swap(true, Ordering::SeqCst) {
+                    // English on purpose: the logger reports its
+                    // own failure here; it must not depend on i18n.
+                    let _ = writeln!(io::stderr().lock(), "headless log write failed: {err}");
+                    if let Ok(mut guard) = self.inner.lock() {
+                        if guard.buffer_lines {
+                            let (time, _) = current_timestamps();
+                            let notice = format!("[{time}] Log file write failed: {err}");
+                            if guard.lines.len() >= MAX_LOG_LINES {
+                                guard.lines.pop_front();
+                            }
+                            guard.lines.push_back(notice);
+                        }
+                    }
+                }
+            }
+            None => {
+                if file_configured {
+                    // A line reached the file again: the episode
+                    // is over, and a later failure reports afresh.
+                    self.file_error_reported.store(false, Ordering::SeqCst);
+                }
+            }
         }
         if let Some(ctx) = ctx {
             if self.repaint_enabled.load(Ordering::SeqCst) {
@@ -402,6 +455,39 @@ mod tests {
         assert!(!contents.contains("first line"));
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(old_path);
+    }
+
+    // /dev/full accepts opens but fails every write with ENOSPC,
+    // which makes it a deterministic failing log target.
+    #[cfg(unix)]
+    #[test]
+    fn file_write_failure_is_reported_once_and_later_lines_retry() {
+        let logger = Logger::new();
+        logger
+            .set_log_file(Path::new("/dev/full"))
+            .expect("open /dev/full");
+        logger.push("first failing line");
+        logger.push("second failing line");
+        let notices = logger
+            .snapshot()
+            .iter()
+            .filter(|line| line.contains("Log file write failed"))
+            .count();
+        assert_eq!(notices, 1);
+
+        // Point the logger at a writable file: lines flow again,
+        // because the failure kept the file state and retried.
+        let path = std::env::temp_dir().join(format!(
+            "vrc_ignition_logger_recovery_test_{}.log",
+            std::process::id()
+        ));
+        logger.set_log_file(&path).expect("open log file");
+        logger.push("recovered line");
+        drop(logger);
+
+        let contents = std::fs::read_to_string(&path).expect("read log file");
+        assert!(contents.contains("recovered line"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
