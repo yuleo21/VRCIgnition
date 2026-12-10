@@ -628,6 +628,10 @@ pub const KEYS: &[&str] = &[
     "common.unknown",
     "log.instance.exit_event_failed",
     "log.instance.mutex_failed",
+    "common.delete",
+    "confirm.delete_app",
+    "confirm.delete_preset",
+    "confirm.delete_folder",
 ];
 
 #[cfg(test)]

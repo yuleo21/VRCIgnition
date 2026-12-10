@@ -434,5 +434,9 @@
   "sum.entry": "{event}：{action}",
   "sum.joiner": "、",
   "args.osc_disabled_hover": "「OSC ポートの指定」をオンにすると編集できます",
-  "log.copied": "コピーしました"
+  "log.copied": "コピーしました",
+  "common.delete": "削除",
+  "confirm.delete_app": "アプリ「{name}」を削除しますか",
+  "confirm.delete_preset": "起動プリセット「{name}」を削除しますか",
+  "confirm.delete_folder": "フォルダ「{name}」を削除しますか。中に入っているアプリは削除されません"
 }

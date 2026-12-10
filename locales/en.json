@@ -434,5 +434,9 @@
   "sum.entry": "{event}: {action}",
   "sum.joiner": ", ",
   "args.osc_disabled_hover": "Turn on Custom OSC ports to edit these fields",
-  "log.copied": "Copied"
+  "log.copied": "Copied",
+  "common.delete": "Delete",
+  "confirm.delete_app": "Delete the app \"{name}\"?",
+  "confirm.delete_preset": "Delete the launch preset \"{name}\"?",
+  "confirm.delete_folder": "Delete the folder \"{name}\"? The apps in it are not deleted."
 }

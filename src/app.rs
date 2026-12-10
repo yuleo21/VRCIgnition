@@ -268,6 +268,9 @@ pub struct OscRelayApp {
     // last, capped in app_state::push_deleted. Runtime state
     // only. Never saved to config.json.
     deleted_stack: Vec<DeletedItem>,
+    // A deletion staged by a delete click, waiting for the
+    // confirmation dialog's answer. Runtime state only.
+    pending_delete: Option<PendingDelete>,
     launch_actions_pending: bool,
     // Start-on-launch apps still waiting to be started. Drained one per
     // frame so a slow launch cannot stall the UI for the rest of them.
@@ -390,6 +393,16 @@ enum PendingFolderAction {
     Delete(String),
     StartAll(String),
     StopAll(String),
+}
+
+/// A deletion staged by a delete click, waiting for the
+/// confirmation dialog: the click alone deletes nothing, and
+/// the dialog's Delete button runs the removal itself.
+#[derive(Clone)]
+enum PendingDelete {
+    App(u64),
+    Preset(usize, String),
+    Folder(String),
 }
 
 /// Actions requested from the apps list and its header controls
@@ -582,6 +595,7 @@ impl OscRelayApp {
             rename_buffer: String::new(),
             save_deadline: None,
             deleted_stack: Vec::new(),
+            pending_delete: None,
             launch_actions_pending: true,
             pending_launch_ids: std::collections::VecDeque::new(),
             close_intent: CloseIntent::Exit,
@@ -1260,38 +1274,10 @@ impl OscRelayApp {
                 }
             }
             PendingProfileAction::Delete(idx) => {
-                if idx < self.config.vrchat_profiles.len() {
-                    // Sync the editor into the selected profile while
-                    // the indexes are still valid, then remove and
-                    // rebuild the selection without another write-back
-                    // (indexes shift in the removal).
-                    if let (Some(sel), Some(editor)) = (self.selected_profile, &self.profile_editor)
-                    {
-                        if let Some(profile) = self.config.vrchat_profiles.get_mut(sel) {
-                            profile.args = editor.args.clone();
-                        }
-                    }
-                    let removed = self.config.vrchat_profiles.remove(idx);
-                    self.logger.push(i18n::tf(
-                        "log.app.preset_deleted",
-                        &[("name", &removed.name)],
-                    ));
-                    // The deletion joins the shared undo stack; an
-                    // eviction here prunes nothing (only an evicted
-                    // app loses its profile references, in the app
-                    // delete path).
-                    let _ =
-                        push_deleted(&mut self.deleted_stack, DeletedItem::Preset(removed, idx));
-                    self.selected_profile = index_after_removal(self.selected_profile, idx);
-                    // The rename target shifts with the list too:
-                    // without this, deleting an earlier preset while
-                    // renaming a later one renames the wrong preset.
-                    self.renaming_profile = index_after_removal(self.renaming_profile, idx);
-                    self.profile_editor = self
-                        .selected_profile
-                        .and_then(|i| self.config.vrchat_profiles.get(i))
-                        .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
-                    self.mark_config_dirty();
+                // The click only stages the deletion; the
+                // confirmation dialog runs it (see delete_preset_now).
+                if let Some(profile) = self.config.vrchat_profiles.get(idx) {
+                    self.pending_delete = Some(PendingDelete::Preset(idx, profile.name.clone()));
                 }
             }
             PendingProfileAction::SetDefault(idx) => {
@@ -1468,6 +1454,126 @@ impl OscRelayApp {
     /// The label for the deletion undo button, or None while
     /// nothing is restorable. With more than one deletion
     /// stacked, the label carries the count still restorable.
+    /// Runs an app deletion the confirmation dialog approved.
+    fn delete_app_now(&mut self, entry_id: u64, config_dirty: &mut bool) {
+        let Some(idx) = self.destinations.iter().position(|d| d.id == entry_id) else {
+            return;
+        };
+        let entry = self.destinations.remove(idx);
+        self.expanded_destinations.remove(&entry.id);
+        self.trigger_scheduler.cancel_app(entry.id);
+        if self.launcher.is_running(entry.id) {
+            self.launcher
+                .stop(entry.id, &entry.config.name, &self.logger);
+        }
+        // Keep the deleted app on the undo stack so "Undo delete"
+        // can restore it. The stack is capped; when a push drops
+        // the oldest entry, that app can no longer be restored,
+        // so its profile references end here, in the runtime
+        // lists too. Without this they would linger until the
+        // next save pruned them, and a new app handed the freed
+        // id in between would silently join the dropped app's
+        // presets.
+        if let Some(DeletedItem::App(evicted, _)) = push_deleted(
+            &mut self.deleted_stack,
+            DeletedItem::App(entry.config.clone(), idx),
+        ) {
+            prune_profile_app_id(&mut self.config.vrchat_profiles, &evicted.id);
+        }
+        *config_dirty = true;
+    }
+
+    /// Runs a launch-preset deletion the confirmation dialog
+    /// approved.
+    fn delete_preset_now(&mut self, idx: usize) {
+        if idx < self.config.vrchat_profiles.len() {
+            // Sync the editor into the selected profile while
+            // the indexes are still valid, then remove and
+            // rebuild the selection without another write-back
+            // (indexes shift in the removal).
+            if let (Some(sel), Some(editor)) = (self.selected_profile, &self.profile_editor) {
+                if let Some(profile) = self.config.vrchat_profiles.get_mut(sel) {
+                    profile.args = editor.args.clone();
+                }
+            }
+            let removed = self.config.vrchat_profiles.remove(idx);
+            self.logger.push(i18n::tf(
+                "log.app.preset_deleted",
+                &[("name", &removed.name)],
+            ));
+            // The deletion joins the shared undo stack; an
+            // eviction here prunes nothing (only an evicted
+            // app loses its profile references, in the app
+            // delete path).
+            let _ = push_deleted(&mut self.deleted_stack, DeletedItem::Preset(removed, idx));
+            self.selected_profile = index_after_removal(self.selected_profile, idx);
+            // The rename target shifts with the list too:
+            // without this, deleting an earlier preset while
+            // renaming a later one renames the wrong preset.
+            self.renaming_profile = index_after_removal(self.renaming_profile, idx);
+            self.profile_editor = self
+                .selected_profile
+                .and_then(|i| self.config.vrchat_profiles.get(i))
+                .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
+            self.mark_config_dirty();
+        }
+    }
+
+    /// Runs a folder deletion the confirmation dialog approved.
+    fn delete_folder_now(&mut self, name: String, config_dirty: &mut bool) {
+        // Snapshot the folder's position and members
+        // before the removal clears them, for the undo
+        // stack.
+        let folder_index = self.config.folders.iter().position(|f| f == &name);
+        let member_ids: Vec<String> = self
+            .destinations
+            .iter()
+            .filter(|d| d.config.folder == name)
+            .map(|d| d.config.id.clone())
+            .collect();
+        if self.apply_folder_op(|cfg| cfg.remove_folder(&name)) {
+            if self.renaming_folder.as_deref() == Some(name.as_str()) {
+                self.renaming_folder = None;
+            }
+            if let Some(index) = folder_index {
+                let _ = push_deleted(
+                    &mut self.deleted_stack,
+                    DeletedItem::Folder(name, index, member_ids),
+                );
+            }
+            *config_dirty = true;
+        }
+    }
+
+    /// Runs the staged deletion the confirmation dialog approved.
+    fn run_pending_delete(&mut self, pending: PendingDelete, config_dirty: &mut bool) {
+        match pending {
+            PendingDelete::App(id) => self.delete_app_now(id, config_dirty),
+            PendingDelete::Preset(idx, name) => {
+                // The list may have shifted since the click: the
+                // staged index counts only while the name there
+                // still matches, otherwise the name decides.
+                let idx = if self
+                    .config
+                    .vrchat_profiles
+                    .get(idx)
+                    .is_some_and(|p| p.name == name)
+                {
+                    Some(idx)
+                } else {
+                    self.config
+                        .vrchat_profiles
+                        .iter()
+                        .position(|p| p.name == name)
+                };
+                if let Some(idx) = idx {
+                    self.delete_preset_now(idx);
+                }
+            }
+            PendingDelete::Folder(name) => self.delete_folder_now(name, config_dirty),
+        }
+    }
+
     fn undo_delete_label(&self) -> Option<String> {
         if self.deleted_stack.is_empty() {
             None
@@ -2910,28 +3016,9 @@ impl OscRelayApp {
             );
         }
         if let Some(idx) = apps.remove_idx {
-            let entry = self.destinations.remove(idx);
-            self.expanded_destinations.remove(&entry.id);
-            self.trigger_scheduler.cancel_app(entry.id);
-            if self.launcher.is_running(entry.id) {
-                self.launcher
-                    .stop(entry.id, &entry.config.name, &self.logger);
-            }
-            // Keep the deleted app on the undo stack so "Undo delete"
-            // can restore it. The stack is capped; when a push drops
-            // the oldest entry, that app can no longer be restored,
-            // so its profile references end here, in the runtime
-            // lists too. Without this they would linger until the
-            // next save pruned them, and a new app handed the freed
-            // id in between would silently join the dropped app's
-            // presets.
-            if let Some(DeletedItem::App(evicted, _)) = push_deleted(
-                &mut self.deleted_stack,
-                DeletedItem::App(entry.config.clone(), idx),
-            ) {
-                prune_profile_app_id(&mut self.config.vrchat_profiles, &evicted.id);
-            }
-            config_dirty = true;
+            // The click only stages the deletion; the confirmation
+            // dialog runs it (see delete_app_now).
+            self.pending_delete = Some(PendingDelete::App(self.destinations[idx].id));
         }
 
         if apps.undo_delete {
@@ -3067,28 +3154,10 @@ impl OscRelayApp {
                     }
                 }
                 PendingFolderAction::Delete(name) => {
-                    // Snapshot the folder's position and members
-                    // before the removal clears them, for the undo
-                    // stack.
-                    let folder_index = self.config.folders.iter().position(|f| f == &name);
-                    let member_ids: Vec<String> = self
-                        .destinations
-                        .iter()
-                        .filter(|d| d.config.folder == name)
-                        .map(|d| d.config.id.clone())
-                        .collect();
-                    if self.apply_folder_op(|cfg| cfg.remove_folder(&name)) {
-                        if self.renaming_folder.as_deref() == Some(name.as_str()) {
-                            self.renaming_folder = None;
-                        }
-                        if let Some(index) = folder_index {
-                            let _ = push_deleted(
-                                &mut self.deleted_stack,
-                                DeletedItem::Folder(name, index, member_ids),
-                            );
-                        }
-                        config_dirty = true;
-                    }
+                    // The click only stages the deletion; the
+                    // confirmation dialog runs it (see
+                    // delete_folder_now).
+                    self.pending_delete = Some(PendingDelete::Folder(name));
                 }
                 PendingFolderAction::StartAll(name) => {
                     let ids: Vec<u64> = self
@@ -3137,6 +3206,62 @@ impl OscRelayApp {
                 before,
             ) {
                 config_dirty = true;
+            }
+        }
+
+        // A staged deletion waits for its confirmation dialog:
+        // the dialog names what will be deleted, and only its
+        // Delete button runs the removal. Escape or a click on
+        // the backdrop cancels.
+        if let Some(pending) = self.pending_delete.clone() {
+            let message = match &pending {
+                PendingDelete::App(id) => self
+                    .destinations
+                    .iter()
+                    .find(|d| d.id == *id)
+                    .map(|d| i18n::tf("confirm.delete_app", &[("name", &d.config.name)])),
+                PendingDelete::Preset(_, name) => {
+                    Some(i18n::tf("confirm.delete_preset", &[("name", name)]))
+                }
+                PendingDelete::Folder(name) => {
+                    Some(i18n::tf("confirm.delete_folder", &[("name", name)]))
+                }
+            };
+            match message {
+                Some(message) => {
+                    let mut answer: Option<bool> = None;
+                    let modal =
+                        egui::Modal::new(egui::Id::new("delete_confirm")).show(ui.ctx(), |ui| {
+                            ui.set_width(340.0);
+                            ui.label(message);
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button(i18n::t("common.delete")).clicked() {
+                                    answer = Some(true);
+                                }
+                                if ui.button(i18n::t("common.cancel")).clicked() {
+                                    answer = Some(false);
+                                }
+                            });
+                        });
+                    if modal.should_close() {
+                        answer = Some(false);
+                    }
+                    match answer {
+                        Some(true) => {
+                            self.pending_delete = None;
+                            self.run_pending_delete(pending, &mut config_dirty);
+                        }
+                        Some(false) => {
+                            self.pending_delete = None;
+                        }
+                        None => {}
+                    }
+                }
+                None => {
+                    // The staged target is already gone.
+                    self.pending_delete = None;
+                }
             }
         }
 
