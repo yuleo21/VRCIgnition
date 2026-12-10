@@ -19,9 +19,9 @@ use crate::fonts::setup_fonts;
 use crate::app_state::{
     display_advertised_ip, effective_folder, format_missing_preset_ids, format_preset_app_id,
     index_after_removal, missing_preset_app_ids, move_destination_next_to,
-    move_destination_to_folder, prune_profile_app_id, push_deleted, restore_deleted,
+    move_destination_to_folder, prune_profile_app_id, push_deleted, restore_deleted, restore_index,
     selected_entry_ids, set_default_profile, start_on_launch_ids, swap_destinations,
-    toggle_profile_app_id,
+    toggle_profile_app_id, DeletedItem,
 };
 use crate::config::{
     self, AppConfig, ConditionRule, DestinationConfig, EventSetting, Requirement, TriggerAction,
@@ -263,10 +263,11 @@ pub struct OscRelayApp {
     // When set, the config is written once this time is reached. Every
     // change pushes the deadline out, so typing does not save per key.
     save_deadline: Option<Instant>,
-    // Recently deleted apps and their indexes, for "Undo delete":
-    // a stack, newest last, capped in app_state::push_deleted.
-    // Runtime state only. Never saved to config.json.
-    deleted_stack: Vec<(DestinationConfig, usize)>,
+    // Recent deletions and their positions, for the undo button:
+    // apps, launch presets and folders share one stack, newest
+    // last, capped in app_state::push_deleted. Runtime state
+    // only. Never saved to config.json.
+    deleted_stack: Vec<DeletedItem>,
     launch_actions_pending: bool,
     // Start-on-launch apps still waiting to be started. Drained one per
     // frame so a slow launch cannot stall the UI for the rest of them.
@@ -1008,8 +1009,10 @@ impl OscRelayApp {
             // The undo stack keeps its ids; do not hand one of those
             // ids to a new app, or a later undo would restore a
             // duplicate.
-            for (snapshot, _) in &self.deleted_stack {
-                existing.push(snapshot.id.as_str());
+            for item in &self.deleted_stack {
+                if let DeletedItem::App(snapshot, _) = item {
+                    existing.push(snapshot.id.as_str());
+                }
             }
             cfg.id = config::fresh_destination_id(&existing);
         }
@@ -1269,6 +1272,12 @@ impl OscRelayApp {
                         "log.app.preset_deleted",
                         &[("name", &removed.name)],
                     ));
+                    // The deletion joins the shared undo stack; an
+                    // eviction here prunes nothing (only an evicted
+                    // app loses its profile references, in the app
+                    // delete path).
+                    let _ =
+                        push_deleted(&mut self.deleted_stack, DeletedItem::Preset(removed, idx));
                     self.selected_profile = index_after_removal(self.selected_profile, idx);
                     // The rename target shifts with the list too:
                     // without this, deleting an earlier preset while
@@ -2914,21 +2923,64 @@ impl OscRelayApp {
             // next save pruned them, and a new app handed the freed
             // id in between would silently join the dropped app's
             // presets.
-            if let Some((evicted, _)) =
-                push_deleted(&mut self.deleted_stack, (entry.config.clone(), idx))
-            {
+            if let Some(DeletedItem::App(evicted, _)) = push_deleted(
+                &mut self.deleted_stack,
+                DeletedItem::App(entry.config.clone(), idx),
+            ) {
                 prune_profile_app_id(&mut self.config.vrchat_profiles, &evicted.id);
             }
             config_dirty = true;
         }
 
         if apps.undo_delete {
-            if let Some((cfg, index)) = self.deleted_stack.pop() {
-                let id = self.alloc_id();
-                let name = cfg.name.clone();
-                restore_deleted(&mut self.destinations, cfg, index, id);
-                self.logger
-                    .push(i18n::tf("log.app.restored", &[("name", &name)]));
+            if let Some(item) = self.deleted_stack.pop() {
+                match item {
+                    DeletedItem::App(cfg, index) => {
+                        let id = self.alloc_id();
+                        let name = cfg.name.clone();
+                        restore_deleted(&mut self.destinations, cfg, index, id);
+                        self.logger
+                            .push(i18n::tf("log.app.restored", &[("name", &name)]));
+                    }
+                    DeletedItem::Preset(profile, index) => {
+                        let name = profile.name.clone();
+                        let at = restore_index(index, self.config.vrchat_profiles.len());
+                        self.config.vrchat_profiles.insert(at, profile);
+                        // The selection and the rename target shift
+                        // with the list, the mirror of the removal.
+                        if let Some(sel) = self.selected_profile {
+                            if at <= sel {
+                                self.selected_profile = Some(sel + 1);
+                            }
+                        }
+                        if let Some(ren) = self.renaming_profile {
+                            if at <= ren {
+                                self.renaming_profile = Some(ren + 1);
+                            }
+                        }
+                        self.profile_editor = self
+                            .selected_profile
+                            .and_then(|i| self.config.vrchat_profiles.get(i))
+                            .map(|profile| VrchatArgsEditor::from_args(profile.args.clone()));
+                        self.logger
+                            .push(i18n::tf("log.preset.restored", &[("name", &name)]));
+                    }
+                    DeletedItem::Folder(name, index, member_ids) => {
+                        if !self.config.folders.iter().any(|f| f == &name) {
+                            let at = restore_index(index, self.config.folders.len());
+                            self.config.folders.insert(at, name.clone());
+                        }
+                        for entry in &mut self.destinations {
+                            if entry.config.folder.is_empty()
+                                && member_ids.contains(&entry.config.id)
+                            {
+                                entry.config.folder = name.clone();
+                            }
+                        }
+                        self.logger
+                            .push(i18n::tf("log.folder.restored", &[("name", &name)]));
+                    }
+                }
                 config_dirty = true;
             }
         }
@@ -3013,9 +3065,25 @@ impl OscRelayApp {
                     }
                 }
                 PendingFolderAction::Delete(name) => {
+                    // Snapshot the folder's position and members
+                    // before the removal clears them, for the undo
+                    // stack.
+                    let folder_index = self.config.folders.iter().position(|f| f == &name);
+                    let member_ids: Vec<String> = self
+                        .destinations
+                        .iter()
+                        .filter(|d| d.config.folder == name)
+                        .map(|d| d.config.id.clone())
+                        .collect();
                     if self.apply_folder_op(|cfg| cfg.remove_folder(&name)) {
                         if self.renaming_folder.as_deref() == Some(name.as_str()) {
                             self.renaming_folder = None;
+                        }
+                        if let Some(index) = folder_index {
+                            let _ = push_deleted(
+                                &mut self.deleted_stack,
+                                DeletedItem::Folder(name, index, member_ids),
+                            );
                         }
                         config_dirty = true;
                     }

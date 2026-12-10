@@ -155,14 +155,23 @@ pub fn restore_deleted(
 /// drops the oldest entry, which can no longer be restored.
 pub const DELETED_STACK_CAP: usize = 5;
 
-/// Pushes a deleted app onto the undo stack, newest last. When the
+/// One deletion the undo button can restore: an app, a launch
+/// preset, or a folder, each with the position it was deleted
+/// from. A folder also records the ids of the apps that belonged
+/// to it, so the restore can put them back; an app the user has
+/// since moved into another folder is left where it is.
+#[derive(Clone, Debug)]
+pub enum DeletedItem {
+    App(DestinationConfig, usize),
+    Preset(VrchatProfile, usize),
+    Folder(String, usize, Vec<String>),
+}
+
+/// Pushes a deletion onto the undo stack, newest last. When the
 /// push passes the cap, the oldest entry falls off and is returned:
-/// it can no longer be restored, so the caller prunes its profile
-/// references at that moment.
-pub fn push_deleted(
-    stack: &mut Vec<(DestinationConfig, usize)>,
-    entry: (DestinationConfig, usize),
-) -> Option<(DestinationConfig, usize)> {
+/// it can no longer be restored, so when it is an app the caller
+/// prunes its profile references at that moment.
+pub fn push_deleted(stack: &mut Vec<DeletedItem>, entry: DeletedItem) -> Option<DeletedItem> {
     stack.push(entry);
     if stack.len() > DELETED_STACK_CAP {
         Some(stack.remove(0))
@@ -172,15 +181,16 @@ pub fn push_deleted(
 }
 
 /// The (id, name) of the undo stack entry holding `app_id`, for the
-/// preset logs that name a deleted app.
+/// preset logs that name a deleted app. Only app entries match;
+/// presets and folders hold no app ids.
 pub fn deleted_stack_entry<'a>(
-    stack: &'a [(DestinationConfig, usize)],
+    stack: &'a [DeletedItem],
     app_id: &str,
 ) -> Option<(&'a str, &'a str)> {
-    stack
-        .iter()
-        .find(|(cfg, _)| cfg.id == app_id)
-        .map(|(cfg, _)| (cfg.id.as_str(), cfg.name.as_str()))
+    stack.iter().find_map(|item| match item {
+        DeletedItem::App(cfg, _) if cfg.id == app_id => Some((cfg.id.as_str(), cfg.name.as_str())),
+        _ => None,
+    })
 }
 pub fn selected_entry_ids(destinations: &[DestinationEntry]) -> Vec<u64> {
     destinations
@@ -271,7 +281,7 @@ pub fn display_advertised_ip(
 /// an app currently held by the delete undo stack, its name is
 /// appended: the id alone cannot be traced back once the app is
 /// gone, but the just-deleted app is the usual suspect.
-pub fn format_preset_app_id(id: &str, deleted: &[(DestinationConfig, usize)]) -> String {
+pub fn format_preset_app_id(id: &str, deleted: &[DeletedItem]) -> String {
     match deleted_stack_entry(deleted, id) {
         Some((_, name)) => crate::i18n::tf("app_state.deleted_app", &[("id", id), ("name", name)]),
         None => id.to_string(),
@@ -281,10 +291,7 @@ pub fn format_preset_app_id(id: &str, deleted: &[(DestinationConfig, usize)]) ->
 /// Renders the missing start-set ids for the preset launch log,
 /// through `format_preset_app_id` so both preset log sites render
 /// a deleted app's id the same way.
-pub fn format_missing_preset_ids(
-    missing: &[String],
-    deleted: &[(DestinationConfig, usize)],
-) -> String {
+pub fn format_missing_preset_ids(missing: &[String], deleted: &[DeletedItem]) -> String {
     missing
         .iter()
         .map(|id| format_preset_app_id(id, deleted))
@@ -597,32 +604,59 @@ mod tests {
 
     #[test]
     fn deleted_stack_pops_in_lifo_order() {
-        let mut stack: Vec<(DestinationConfig, usize)> = Vec::new();
+        let mut stack: Vec<DeletedItem> = Vec::new();
         for n in 1..=3 {
             let mut cfg = DestinationConfig::default();
             cfg.id = format!("app-{n}");
-            assert!(push_deleted(&mut stack, (cfg, n)).is_none());
+            assert!(push_deleted(&mut stack, DeletedItem::App(cfg, n)).is_none());
         }
         let popped: Vec<String> = std::iter::from_fn(|| stack.pop())
-            .map(|(cfg, _)| cfg.id)
+            .map(|item| match item {
+                DeletedItem::App(cfg, _) => cfg.id,
+                _ => panic!("only apps were pushed"),
+            })
             .collect();
         assert_eq!(popped, vec!["app-3", "app-2", "app-1"]);
     }
 
     #[test]
+    fn deleted_stack_lookup_ignores_presets_and_folders() {
+        let mut stack: Vec<DeletedItem> = Vec::new();
+        let mut profile = VrchatProfile::default();
+        profile.name = "Preset".to_string();
+        assert!(push_deleted(&mut stack, DeletedItem::Preset(profile, 0)).is_none());
+        assert!(push_deleted(
+            &mut stack,
+            DeletedItem::Folder("Folder".to_string(), 0, vec!["app-1".to_string()])
+        )
+        .is_none());
+        // Neither a preset nor a folder entry names a deleted app,
+        // not even through the folder's recorded member ids.
+        assert!(deleted_stack_entry(&stack, "app-1").is_none());
+        let mut cfg = DestinationConfig::default();
+        cfg.id = "app-1".to_string();
+        cfg.name = "App".to_string();
+        assert!(push_deleted(&mut stack, DeletedItem::App(cfg, 0)).is_none());
+        assert_eq!(deleted_stack_entry(&stack, "app-1"), Some(("app-1", "App")));
+    }
+
+    #[test]
     fn deleted_stack_evicts_oldest_past_cap_and_prunes_its_profile_refs() {
-        let mut stack: Vec<(DestinationConfig, usize)> = Vec::new();
+        let mut stack: Vec<DeletedItem> = Vec::new();
         let mut evicted = None;
         for n in 1..=(DELETED_STACK_CAP + 1) {
             let mut cfg = DestinationConfig::default();
             cfg.id = format!("app-{n}");
-            if let Some(old) = push_deleted(&mut stack, (cfg, 0)) {
+            if let Some(old) = push_deleted(&mut stack, DeletedItem::App(cfg, 0)) {
                 evicted = Some(old);
             }
         }
         assert_eq!(stack.len(), DELETED_STACK_CAP);
         // The first delete fell off; the rest are still restorable.
-        let (evicted_cfg, _) = evicted.expect("one entry evicted past the cap");
+        let DeletedItem::App(evicted_cfg, _) = evicted.expect("one entry evicted past the cap")
+        else {
+            panic!("only apps were pushed");
+        };
         assert_eq!(evicted_cfg.id, "app-1");
         assert!(deleted_stack_entry(&stack, "app-1").is_none());
         assert_eq!(deleted_stack_entry(&stack, "app-2"), Some(("app-2", "App")));
@@ -729,11 +763,11 @@ mod tests {
         assert_eq!(display_advertised_ip("not-an-ip", cached), cached);
     }
 
-    fn deleted_entry(id: &str, name: &str) -> (DestinationConfig, usize) {
+    fn deleted_entry(id: &str, name: &str) -> DeletedItem {
         let mut cfg = DestinationConfig::default();
         cfg.id = id.to_string();
         cfg.name = name.to_string();
-        (cfg, 0)
+        DeletedItem::App(cfg, 0)
     }
 
     #[test]
