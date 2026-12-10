@@ -30,7 +30,7 @@
   "common.port_invalid": "Enter a port number from 1 to 65535",
   "common.running": "Running",
   "common.stopped": "Stopped",
-  "common.stopping": "Stopping…",
+  "common.stopping": "Ending",
   "conflict.dismiss": "Dismiss",
   "conflict.note_skipped": " Note: Apps on port {port} are skipped while fallback is active.",
   "conflict.owner_none": "No process (possibly in Windows excluded port range)",
