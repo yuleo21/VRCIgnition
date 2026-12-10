@@ -357,6 +357,9 @@ pub struct OscRelayApp {
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
     update_status: Option<String>,
     balloon_shown_for: Option<String>,
+    // When the log's Copy button was last pressed; the button
+    // shows its confirmation label for a few seconds after.
+    log_copied_at: Option<std::time::Instant>,
     // The side card column's current width in the two-column
     // layout. The first frame places it at the even split of
     // the window (see even_split_side_width); dragging the
@@ -607,6 +610,7 @@ impl OscRelayApp {
             update_rx: None,
             update_status: None,
             balloon_shown_for: None,
+            log_copied_at: None,
             side_column_width: SIDE_COLUMN_MIN_WIDTH,
             side_column_placed: false,
         };

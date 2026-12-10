@@ -114,12 +114,13 @@ pub(super) fn show_destination(
         ui.set_width(ui.available_width());
         // At rest the row is the name line and a Details
         // header: everything else — the OSC switches, one
-        // line per field, the order controls, the Automation
-        // section, the folder selector, and Remove — sits in
-        // the Details section, so a list of rows reads as a
-        // list. Inside the section the elements are stacked
-        // in short lines instead of one long horizontal run,
-        // so the section reads in full in a narrow column.
+        // line per field, the order controls and the folder
+        // selector (the list-management parts, side by side),
+        // the Automation section, and Remove — sits in the
+        // Details section, so a list of rows reads as a list.
+        // Inside the section the elements are stacked in
+        // short lines instead of one long horizontal run, so
+        // the section reads in full in a narrow column.
         let use_osc = entry.config.use_osc;
         // The name line's natural width is summed from its
         // parts (see the end of this function): the fixed
@@ -467,6 +468,57 @@ pub(super) fn show_destination(
                     })
                     .inner;
                 natural_inner = natural_inner.max(line_w);
+                let line_w = ui
+                    .horizontal(|ui| {
+                        ui.label(i18n::t("common.folder"));
+                        let mut selected = if !entry.config.folder.is_empty()
+                            && folders.iter().any(|f| f == &entry.config.folder)
+                        {
+                            entry.config.folder.clone()
+                        } else {
+                            String::new()
+                        };
+                        let selected_text = if selected.is_empty() {
+                            i18n::t("apps.ungrouped").to_string()
+                        } else {
+                            selected.clone()
+                        };
+                        let mut picked = false;
+                        egui::ComboBox::from_id_salt((entry.id, "folder"))
+                            .selected_text(selected_text)
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut selected,
+                                        String::new(),
+                                        i18n::t("apps.ungrouped"),
+                                    )
+                                    .changed()
+                                {
+                                    picked = true;
+                                }
+                                for folder in folders {
+                                    if ui
+                                        .selectable_value(
+                                            &mut selected,
+                                            folder.clone(),
+                                            folder.as_str(),
+                                        )
+                                        .changed()
+                                    {
+                                        picked = true;
+                                    }
+                                }
+                            });
+                        if picked {
+                            entry.config.folder = selected;
+                            actions.changed = true;
+                        }
+                        ui.min_rect().right() - content_left
+                    })
+                    .inner;
+                natural_inner = natural_inner.max(line_w);
                 // The summary names the applied settings (the config);
                 // unapplied draft edits get their own marker on the header
                 // so they are visible while the section is collapsed.
@@ -687,57 +739,6 @@ pub(super) fn show_destination(
                 }
                 actions.move_up = move_up;
                 actions.move_down = move_down;
-                let line_w = ui
-                    .horizontal(|ui| {
-                        ui.label(i18n::t("common.folder"));
-                        let mut selected = if !entry.config.folder.is_empty()
-                            && folders.iter().any(|f| f == &entry.config.folder)
-                        {
-                            entry.config.folder.clone()
-                        } else {
-                            String::new()
-                        };
-                        let selected_text = if selected.is_empty() {
-                            i18n::t("apps.ungrouped").to_string()
-                        } else {
-                            selected.clone()
-                        };
-                        let mut picked = false;
-                        egui::ComboBox::from_id_salt((entry.id, "folder"))
-                            .selected_text(selected_text)
-                            .width(140.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_value(
-                                        &mut selected,
-                                        String::new(),
-                                        i18n::t("apps.ungrouped"),
-                                    )
-                                    .changed()
-                                {
-                                    picked = true;
-                                }
-                                for folder in folders {
-                                    if ui
-                                        .selectable_value(
-                                            &mut selected,
-                                            folder.clone(),
-                                            folder.as_str(),
-                                        )
-                                        .changed()
-                                    {
-                                        picked = true;
-                                    }
-                                }
-                            });
-                        if picked {
-                            entry.config.folder = selected;
-                            actions.changed = true;
-                        }
-                        ui.min_rect().right() - content_left
-                    })
-                    .inner;
-                natural_inner = natural_inner.max(line_w);
                 // Remove sits at the bottom of the Details section,
                 // away from the Start/Stop buttons on the name line
                 // that are pressed over and over.

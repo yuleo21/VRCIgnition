@@ -300,6 +300,7 @@ pub const KEYS: &[&str] = &[
     "log.config.serialize_failed",
     "log.config.stale_port",
     "log.copy",
+    "log.copied",
     "log.copy_hover",
     "log.font.candidate_skipped",
     "log.font.loaded",

@@ -433,5 +433,6 @@
   "sum.vrchat_exit": "On VRChat exit",
   "sum.entry": "{event}: {action}",
   "sum.joiner": ", ",
-  "args.osc_disabled_hover": "Turn on Custom OSC ports to edit these fields"
+  "args.osc_disabled_hover": "Turn on Custom OSC ports to edit these fields",
+  "log.copied": "Copied"
 }

@@ -433,5 +433,6 @@
   "sum.vrchat_exit": "VRChat 終了時",
   "sum.entry": "{event}：{action}",
   "sum.joiner": "、",
-  "args.osc_disabled_hover": "「OSC ポートの指定」をオンにすると編集できます"
+  "args.osc_disabled_hover": "「OSC ポートの指定」をオンにすると編集できます",
+  "log.copied": "コピーしました"
 }

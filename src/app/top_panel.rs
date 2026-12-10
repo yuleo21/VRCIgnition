@@ -704,12 +704,28 @@ impl OscRelayApp {
                         if ui.button(i18n::t("log.clear")).clicked() {
                             self.logger.clear();
                         }
+                        // The button itself confirms the copy
+                        // for a few seconds; the clipboard gives
+                        // no other sign that anything happened.
+                        let copied_recently = self
+                            .log_copied_at
+                            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2));
+                        if copied_recently {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                        let copy_label = if copied_recently {
+                            i18n::t("log.copied")
+                        } else {
+                            i18n::t("log.copy")
+                        };
                         if ui
-                            .button(i18n::t("log.copy"))
+                            .button(copy_label)
                             .on_hover_text(i18n::t("log.copy_hover"))
                             .clicked()
                         {
                             ui.ctx().copy_text(self.logger.text());
+                            self.log_copied_at = Some(std::time::Instant::now());
                         }
                     });
                 });
