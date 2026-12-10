@@ -491,7 +491,6 @@ pub const KEYS: &[&str] = &[
     "update.dismiss_version",
     "update.downloading",
     "update.downloading_unknown",
-    "update.later",
     "update.launching_installer",
     "update.now",
     "update.remind_next",

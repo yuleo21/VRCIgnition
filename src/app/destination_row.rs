@@ -211,9 +211,10 @@ pub(super) fn show_destination(
                     if start_resp.clicked() {
                         actions.start = true;
                     }
-                    name_fixed += status_label(ui, Status::Stopped, i18n::t("common.stopped"))
-                        .rect
-                        .width();
+                    name_fixed +=
+                        status_label(ui, Status::NotRunning, i18n::t("common.not_running"))
+                            .rect
+                            .width();
                 }
 
                 // The name field takes the space left over by the
