@@ -689,7 +689,6 @@ impl OscRelayApp {
                     .strong(),
             );
             ui.label(text);
-            ui.label(egui::RichText::new(i18n::t("conflict.fallback_note")).weak());
             ui.horizontal(|ui| {
                 if ui.button(i18n::t("conflict.use_fallback")).clicked() {
                     self.start_fallback_flow();

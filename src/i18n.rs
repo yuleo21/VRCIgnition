@@ -224,7 +224,6 @@ pub const KEYS: &[&str] = &[
     "common.stopped",
     "common.stopping",
     "conflict.dismiss",
-    "conflict.fallback_note",
     "conflict.note_skipped",
     "conflict.owner_none",
     "conflict.text",
