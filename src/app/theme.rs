@@ -16,7 +16,6 @@ pub(super) enum Status {
     Warning,
     Error,
     Accent,
-    Conflict,
 }
 
 impl Status {
@@ -55,15 +54,6 @@ impl Status {
                     egui::Color32::from_rgb(90, 170, 255)
                 } else {
                     egui::Color32::from_rgb(0, 95, 184)
-                }
-            }
-            // The port-conflict banner's paler yellow, kept apart
-            // from Warning's deeper one.
-            Self::Conflict => {
-                if dark_mode {
-                    egui::Color32::from_rgb(230, 200, 90)
-                } else {
-                    egui::Color32::from_rgb(148, 112, 0)
                 }
             }
         }
@@ -181,18 +171,6 @@ mod tests {
         assert_ne!(
             invalid_field_color(false, false),
             invalid_field_color(true, false)
-        );
-    }
-
-    #[test]
-    fn conflict_color_matches_main_values() {
-        assert_eq!(
-            Status::Conflict.color(true),
-            egui::Color32::from_rgb(230, 200, 90)
-        );
-        assert_eq!(
-            Status::Conflict.color(false),
-            egui::Color32::from_rgb(148, 112, 0)
         );
     }
 }
