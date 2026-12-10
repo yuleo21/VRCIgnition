@@ -296,7 +296,6 @@ impl OscRelayApp {
                     &mut self.config.auto_start_relay,
                     i18n::t("settings.auto_start_relay"),
                 )
-                .on_hover_text(i18n::t("settings.auto_start_relay_hover"))
                 .changed()
             {
                 self.mark_config_dirty();

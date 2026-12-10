@@ -425,7 +425,6 @@ pub const KEYS: &[&str] = &[
     "settings.auto_fallback",
     "settings.auto_fallback_hover",
     "settings.auto_start_relay",
-    "settings.auto_start_relay_hover",
     "settings.config_path",
     "settings.group_operation",
     "settings.group_setup",

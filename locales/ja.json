@@ -231,7 +231,6 @@
   "settings.auto_fallback": "OSCQuery フォールバックの自動使用",
   "settings.auto_fallback_hover": "中継の受信ポートが使用中のとき、確認せずに OSCQuery フォールバックを開始します",
   "settings.auto_start_relay": "VRC Ignition 起動時に中継を開始",
-  "settings.auto_start_relay_hover": "VRC Ignition の起動時に中継を開始します",
   "settings.config_path": "設定ファイル：{path}",
   "settings.group_operation": "動作",
   "settings.group_setup": "表示と情報",

@@ -379,9 +379,13 @@ impl OscRelayApp {
                 profile_actions.push(PendingProfileAction::New);
             }
         });
-        ui.label(egui::RichText::new(i18n::t("preset.note")).weak().small());
+        // With no presets yet, the empty text already explains
+        // what a preset saves; the copy note joins once one
+        // exists, so the two explanations do not overlap.
         if self.config.vrchat_profiles.is_empty() {
             ui.label(egui::RichText::new(i18n::t("preset.empty")).weak());
+        } else {
+            ui.label(egui::RichText::new(i18n::t("preset.note")).weak().small());
         }
         for idx in 0..self.config.vrchat_profiles.len() {
             let selected = self.selected_profile == Some(idx);

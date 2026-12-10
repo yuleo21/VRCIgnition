@@ -256,6 +256,10 @@ pub struct OscRelayApp {
     // toggles its own, and any number can be open at once.
     // Runtime state only. Never saved to config.json.
     expanded_destinations: HashSet<u64>,
+    // The first-run guide: on when the session started with no
+    // apps registered, off once the relay receives its first
+    // packet. Runtime state only.
+    guide_active: bool,
     new_folder_text: String,
     // Runtime state for folder rename edit mode. Never saved to config.json.
     renaming_folder: Option<String>,
@@ -557,6 +561,7 @@ impl OscRelayApp {
             .collect();
 
         let cached_app_ports: Vec<u16> = destinations.iter().map(|d| d.config.port).collect();
+        let guide_active = destinations.is_empty();
 
         // No window context yet: the repaint targets are attached
         // with the first window (attach_window) and rebound on
@@ -599,6 +604,7 @@ impl OscRelayApp {
             pending_conflict: None,
             fallback_ephemeral_port: None,
             expanded_destinations: HashSet::new(),
+            guide_active,
             new_folder_text: String::new(),
             renaming_folder: None,
             rename_buffer: String::new(),
@@ -1846,17 +1852,23 @@ impl OscRelayApp {
         ui.separator();
 
         ui.push_id("dest_scroll", |ui| {
-            if self.destinations.is_empty() {
+            // The first-run guide: the steps to a working relay,
+            // in order, with a check mark on the steps this
+            // state can already see done. It stays above the
+            // list until the relay receives its first packet,
+            // so steps 2 and 3 can still be checked after the
+            // first app is registered.
+            if self.guide_active && self.relay.stats().rx() > 0 {
+                self.guide_active = false;
+            }
+            if self.destinations.is_empty() || self.guide_active {
                 ui.add_space(12.0);
-                ui.label(egui::RichText::new(i18n::t("apps.empty")).weak());
-                // The first-run guide: the steps to a
-                // working relay, in order. The steps this
-                // state can already see done carry a check
-                // mark; registering an app replaces the
-                // guide with the list.
-                ui.add_space(6.0);
+                if self.destinations.is_empty() {
+                    ui.label(egui::RichText::new(i18n::t("apps.empty")).weak());
+                    ui.add_space(6.0);
+                }
                 for (done, key) in [
-                    (false, "apps.guide_step1"),
+                    (!self.destinations.is_empty(), "apps.guide_step1"),
                     (self.relay.is_running(), "apps.guide_step2"),
                     (self.relay.stats().rx() > 0, "apps.guide_step3"),
                 ] {
@@ -1867,7 +1879,10 @@ impl OscRelayApp {
                         ui.label(text);
                     }
                 }
-                return;
+                if self.destinations.is_empty() {
+                    return;
+                }
+                ui.add_space(6.0);
             }
 
             // Sections in display order: each folder in

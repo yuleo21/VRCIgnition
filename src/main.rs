@@ -142,7 +142,7 @@ fn run_window(app: &mut OscRelayApp) -> Result<(), String> {
     };
     let options = eframe::NativeOptions {
         viewport: viewport
-            .with_inner_size([960.0, 640.0])
+            .with_inner_size([1280.0, 720.0])
             // The app rows anchor their fixed controls to the
             // right edge and give the name field the width that
             // remains, so no window width pushes the row's tail

@@ -231,7 +231,6 @@
   "settings.auto_fallback": "Use OSCQuery fallback automatically",
   "settings.auto_fallback_hover": "Start OSCQuery fallback without confirmation when the relay listen port is in use",
   "settings.auto_start_relay": "Start relay when VRC Ignition launches",
-  "settings.auto_start_relay_hover": "Start the relay when VRC Ignition launches",
   "settings.config_path": "Config file: {path}",
   "settings.group_operation": "Behavior",
   "settings.group_setup": "Display and info",
