@@ -201,6 +201,7 @@ pub const KEYS: &[&str] = &[
     "apps.guide_step1",
     "apps.guide_step2",
     "apps.guide_step3",
+    "apps.no_selection_hover",
     "apps.select_all",
     "apps.selected_count",
     "apps.start_selected",

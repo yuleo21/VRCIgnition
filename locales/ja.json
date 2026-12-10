@@ -8,6 +8,7 @@
   "apps.guide_step1": "1. アプリ追加",
   "apps.guide_step2": "2. 中継開始",
   "apps.guide_step3": "3. VRChat の OSC 有効化（アクションメニュー > オプション > OSC）",
+  "apps.no_selection_hover": "アプリが選択されていません",
   "apps.select_all": "すべて選択",
   "apps.start_selected": "選択中を開始",
   "apps.selected_count": "{count} 件選択中",

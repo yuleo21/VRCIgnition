@@ -8,6 +8,7 @@
   "apps.guide_step1": "1. Add an app",
   "apps.guide_step2": "2. Start the relay",
   "apps.guide_step3": "3. Enable OSC in VRChat (Action Menu > Options > OSC)",
+  "apps.no_selection_hover": "No apps are selected",
   "apps.select_all": "Select All",
   "apps.start_selected": "Start Selected",
   "apps.selected_count": "{count} selected",

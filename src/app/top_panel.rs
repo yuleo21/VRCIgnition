@@ -534,6 +534,7 @@ impl OscRelayApp {
             if ui
                 .add_enabled(!checking, egui::Button::new(i18n::t("update.check_button")))
                 .on_hover_text(i18n::t("update.check_hover"))
+                .on_disabled_hover_text(i18n::t("update.check_disabled_hover"))
                 .clicked()
             {
                 self.start_update_check(true, ui.ctx());

@@ -1537,6 +1537,7 @@ impl OscRelayApp {
                     selected_count > 0,
                     egui::Button::new(i18n::t("apps.start_selected")),
                 )
+                .on_disabled_hover_text(i18n::t("apps.no_selection_hover"))
                 .clicked()
             {
                 acts.start_selected = true;
@@ -1546,6 +1547,7 @@ impl OscRelayApp {
                     selected_count > 0,
                     egui::Button::new(i18n::t("apps.stop_selected")),
                 )
+                .on_disabled_hover_text(i18n::t("apps.no_selection_hover"))
                 .clicked()
             {
                 acts.stop_selected = true;

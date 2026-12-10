@@ -142,6 +142,7 @@ impl OscRelayApp {
                         crate::launcher::show_window_enabled(instance.pid, instance.has_window),
                         egui::Button::new(i18n::t("vrchat.show_window")),
                     )
+                    .on_disabled_hover_text(i18n::t("vrchat.show_window_disabled_hover"))
                     .clicked()
                 {
                     *show_vrchat_instance = Some(instance.id);
