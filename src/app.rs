@@ -1509,64 +1509,69 @@ impl OscRelayApp {
         } else {
             ui.label(egui::RichText::new(i18n::t("apps.drop_hint")).weak());
         }
-        ui.horizontal(|ui| {
-            ui.label(i18n::t("common.folder"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_folder_text)
-                    .desired_width(120.0)
-                    .hint_text(i18n::t("apps.folder_name_hint")),
-            );
-            if ui.button(i18n::t("apps.create_folder")).clicked() {
-                let name = self.new_folder_text.trim().to_string();
-                if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
-                    self.new_folder_text.clear();
-                    *config_dirty = true;
-                } else {
-                    self.logger.push(i18n::t("log.app.folder_not_added"));
+        // With no apps registered, the folder and selection
+        // controls have nothing to act on; only the title row
+        // (Add) and the drop hint above stay.
+        if !self.destinations.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(i18n::t("common.folder"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_folder_text)
+                        .desired_width(120.0)
+                        .hint_text(i18n::t("apps.folder_name_hint")),
+                );
+                if ui.button(i18n::t("apps.create_folder")).clicked() {
+                    let name = self.new_folder_text.trim().to_string();
+                    if self.apply_folder_op(|cfg| cfg.add_folder(&name)) {
+                        self.new_folder_text.clear();
+                        *config_dirty = true;
+                    } else {
+                        self.logger.push(i18n::t("log.app.folder_not_added"));
+                    }
                 }
-            }
-        });
-        ui.horizontal(|ui| {
-            // The bulk buttons act on the selection; with
-            // nothing selected they used to run and log
-            // "started 0 apps", so they are disabled at zero
-            // and the row states how many are selected.
-            let selected_count = selected_entry_ids(&self.destinations).len();
-            if ui
-                .add_enabled(
-                    selected_count > 0,
-                    egui::Button::new(i18n::t("apps.start_selected")),
-                )
-                .on_disabled_hover_text(i18n::t("apps.no_selection_hover"))
-                .clicked()
-            {
-                acts.start_selected = true;
-            }
-            if ui
-                .add_enabled(
-                    selected_count > 0,
-                    egui::Button::new(i18n::t("apps.stop_selected")),
-                )
-                .on_disabled_hover_text(i18n::t("apps.no_selection_hover"))
-                .clicked()
-            {
-                acts.stop_selected = true;
-            }
-            if selected_count > 0 {
-                ui.label(i18n::tf(
-                    "apps.selected_count",
-                    &[("count", &selected_count.to_string())],
-                ));
-            }
-        });
-        ui.horizontal(|ui| {
-            if ui.button(i18n::t("apps.select_all")).clicked() {
-                acts.select_all = true;
-            }
-            if ui.button(i18n::t("apps.clear_selection")).clicked() {
-                acts.clear_selection = true;
-            }
-        });
+            });
+            ui.horizontal(|ui| {
+                // The bulk buttons act on the selection; with
+                // nothing selected they used to run and log
+                // "started 0 apps", so they are disabled at zero
+                // and the row states how many are selected.
+                let selected_count = selected_entry_ids(&self.destinations).len();
+                if ui
+                    .add_enabled(
+                        selected_count > 0,
+                        egui::Button::new(i18n::t("apps.start_selected")),
+                    )
+                    .on_disabled_hover_text(i18n::t("apps.no_selection_hover"))
+                    .clicked()
+                {
+                    acts.start_selected = true;
+                }
+                if ui
+                    .add_enabled(
+                        selected_count > 0,
+                        egui::Button::new(i18n::t("apps.stop_selected")),
+                    )
+                    .on_disabled_hover_text(i18n::t("apps.no_selection_hover"))
+                    .clicked()
+                {
+                    acts.stop_selected = true;
+                }
+                if selected_count > 0 {
+                    ui.label(i18n::tf(
+                        "apps.selected_count",
+                        &[("count", &selected_count.to_string())],
+                    ));
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button(i18n::t("apps.select_all")).clicked() {
+                    acts.select_all = true;
+                }
+                if ui.button(i18n::t("apps.clear_selection")).clicked() {
+                    acts.clear_selection = true;
+                }
+            });
+        }
         ui.separator();
 
         ui.push_id("dest_scroll", |ui| {
