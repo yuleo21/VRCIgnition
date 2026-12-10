@@ -21,9 +21,11 @@ jobs:
         run: cargo fmt --check
 
       - name: Check the build
+        if: always()
         shell: pwsh
         run: cargo check --release --all-targets
 
       - name: Run the tests
+        if: always()
         shell: pwsh
-        run: cargo test --release
+        run: cargo test --release --no-fail-fast
