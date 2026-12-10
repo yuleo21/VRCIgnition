@@ -366,7 +366,7 @@
   "row.host": "Host",
   "row.port": "Port",
   "row.test_packet": "Send test packet",
-  "row.test_packet_hover": "Send one OSC /ping packet to this app's host and port to verify reachability",
+  "row.test_packet_hover": "Send one OSC /ping packet to this app's host and port. Whether it arrived can only be checked on the receiving side.",
   "row.file": "File",
   "row.args": "Args",
   "row.auto_header_empty": "Automation",

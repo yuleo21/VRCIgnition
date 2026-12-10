@@ -366,7 +366,7 @@
   "row.host": "ホスト",
   "row.port": "ポート",
   "row.test_packet": "テストパケット送信",
-  "row.test_packet_hover": "このアプリのホストとポートへ OSC の /ping パケットを 1 個送り、アドレスに届くか確認します",
+  "row.test_packet_hover": "このアプリのホストとポートへ OSC の /ping パケットを 1 個送ります。届いたかどうかは受信側でしか分かりません",
   "row.file": "ファイル",
   "row.args": "引数",
   "row.auto_header_empty": "自動化",
