@@ -617,35 +617,41 @@ pub(super) fn show_vrchat_args_editor(
         }
     });
 
-    ui.horizontal(|ui| {
-        if ui
-            .checkbox(&mut editor.args.debug_gui, i18n::t("args.debug_gui"))
-            .on_hover_text(i18n::t("args.debug_gui_hover"))
-            .changed()
-        {
-            changed = true;
-        }
-        if ui
-            .checkbox(&mut editor.args.sdk_log_levels, i18n::t("args.sdk_log"))
-            .on_hover_text(i18n::t("args.sdk_log_hover"))
-            .changed()
-        {
-            changed = true;
-        }
-    });
-
-    ui.horizontal(|ui| {
-        if ui
-            .checkbox(
-                &mut editor.args.udon_debug_logging,
-                i18n::t("args.udon_log"),
-            )
-            .on_hover_text(i18n::t("args.udon_log_hover"))
-            .changed()
-        {
-            changed = true;
-        }
-    });
+    let debug_open =
+        editor.args.debug_gui || editor.args.sdk_log_levels || editor.args.udon_debug_logging;
+    egui::CollapsingHeader::new(i18n::t("args.debug_group"))
+        .id_salt(format!("{id_prefix}_debug"))
+        .default_open(debug_open)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut editor.args.debug_gui, i18n::t("args.debug_gui"))
+                    .on_hover_text(i18n::t("args.debug_gui_hover"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(&mut editor.args.sdk_log_levels, i18n::t("args.sdk_log"))
+                    .on_hover_text(i18n::t("args.sdk_log_hover"))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(
+                        &mut editor.args.udon_debug_logging,
+                        i18n::t("args.udon_log"),
+                    )
+                    .on_hover_text(i18n::t("args.udon_log_hover"))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        });
 
     ui.horizontal(|ui| {
         ui.label(i18n::t("args.midi_label"));
@@ -780,15 +786,28 @@ pub(super) fn show_vrchat_args_editor(
     changed
 }
 
+/// One priority level as number and word: -2 is the lowest
+/// and 0 is normal, per VRChat's launch-options reference.
+fn priority_label(value: i32) -> String {
+    let word = match value {
+        -2 => i18n::t("args.priority_lowest"),
+        -1 => i18n::t("args.priority_below"),
+        0 => i18n::t("args.priority_normal"),
+        1 => i18n::t("args.priority_above"),
+        _ => i18n::t("args.priority_highest"),
+    };
+    format!("{value} ({word})")
+}
+
 fn priority_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<i32>) -> bool {
     let mut changed = false;
     let text = match value {
         None => i18n::t("args.hint_default").to_string(),
-        Some(v) => v.to_string(),
+        Some(v) => priority_label(*v),
     };
     let resp = egui::ComboBox::from_id_salt(salt)
         .selected_text(text)
-        .width(84.0)
+        .width(150.0)
         .show_ui(ui, |ui| {
             if ui
                 .selectable_value(value, None, i18n::t("args.hint_default"))
@@ -797,7 +816,10 @@ fn priority_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<i32>) -> boo
                 changed = true;
             }
             for v in -2..=2_i32 {
-                if ui.selectable_value(value, Some(v), v.to_string()).changed() {
+                if ui
+                    .selectable_value(value, Some(v), priority_label(v))
+                    .changed()
+                {
                     changed = true;
                 }
             }

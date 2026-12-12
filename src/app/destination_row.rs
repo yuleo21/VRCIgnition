@@ -438,7 +438,7 @@ pub(super) fn show_destination(
                     .horizontal(|ui| {
                         ui.label(i18n::t("row.order"));
                         if ui
-                            .add_enabled(can_move_up, egui::Button::new(i18n::t("row.up")))
+                            .add_enabled(can_move_up, egui::Button::new("\u{25b2}"))
                             .on_hover_text(i18n::t("row.up_hover"))
                             .on_disabled_hover_text(i18n::t("row.up_disabled_hover"))
                             .clicked()
@@ -446,7 +446,7 @@ pub(super) fn show_destination(
                             move_up = true;
                         }
                         if ui
-                            .add_enabled(can_move_down, egui::Button::new(i18n::t("row.down")))
+                            .add_enabled(can_move_down, egui::Button::new("\u{25bc}"))
                             .on_hover_text(i18n::t("row.down_hover"))
                             .on_disabled_hover_text(i18n::t("row.down_disabled_hover"))
                             .clicked()
