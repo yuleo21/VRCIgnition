@@ -1,16 +1,15 @@
 # VRC Ignition
 
-VRC Ignition is a lightweight VRChat launcher. It has launch presets, companion tools and an OSC relay. It can also start and stop apps automatically on HMD connection, SteamVR events and VRChat events.
+VRC Ignition is a VRChat launcher with launch presets, companion tools and an OSC relay. It can also start and stop apps automatically on HMD connection, SteamVR events and VRChat events.
 
-Its main design goal is minimal overhead.
 
 ## Status
 
-In development. The specification is [SPEC.md](SPEC.md).
+Beta. The specification is [SPEC.md](SPEC.md).
 
 ## Install
 
-Setup is the only published form of VRC Ignition. Download the Setup file, `VRCIgnition-Setup-<version>.exe`, from the Releases page and run it. Setup first asks for a language, English or Japanese. It remembers the choice for later runs and for the uninstaller.
+Download the Setup file, `VRCIgnition-Setup-<version>.exe`, from the Releases page and run it. Setup first asks for a language, English or Japanese. It remembers the choice for later runs and for the uninstaller.
 
 | Item | What Setup does |
 | --- | --- |
@@ -57,11 +56,11 @@ The option set follows VRChat's official Launch Options documentation.
 
 A launch preset saves a set of launch options together with the apps to start alongside VRChat. Launching a preset starts its apps, then VRChat with the preset's options. One preset can be marked as the default for a one-click launch.
 
-The panel's own controls are a separate "custom" setup. Presets are copied from it when they are created. Later changes to either side do not affect the other.
+The VRChat panel's own launch options are the custom setup, used when no preset is selected. A preset copies them when it is created. Later changes to either side do not affect the other. The panel names which settings the next launch uses.
 
 ### Managing apps
 
-**Adding and replacing.** Use "Add App" to register a file from a file-open dialog. The new entry is named after the picked file. Drag and drop onto the window works too: a dropped file is added as a new entry. To replace the file of an existing entry, use the "Browse" button next to its path. If the entry still has the name it got from its old file, it is renamed after the new file. A name you typed yourself is kept.
+**Adding and replacing.** Use "Add app" to register a file from a file-open dialog. The new entry is named after the picked file. Drag and drop onto the window works too: a dropped file is added as a new entry. To replace the file of an existing entry, use the "Browse" button next to its path. If the entry still has the name it got from its old file, it is renamed after the new file. A name you typed yourself is kept.
 
 **File types.** Registered files do not have to be executables. Files such as `.py` scripts are opened through their Windows default association and tracked like directly started programs. Stopping an app stops its whole process tree, including programs that a script started under it. An app with no working directory set starts in the folder its file is in.
 
@@ -71,7 +70,7 @@ The panel's own controls are a separate "custom" setup. Presets are copied from 
 
 **Order.** Each row has "Up" and "Down" buttons, next to its "Start on launch" checkbox. They change the app's position in the list. Dragging a row by its grip handle reorders it too.
 
-**Undo and redo.** Every change to the settings — adding, editing or deleting apps, folders and launch presets, and the settings themselves — can be undone with Ctrl+Z and redone with Ctrl+Y. The "Undo" and "Redo" buttons next to "Add App" do the same. Starting and stopping apps or the relay is not undone.
+**Undo and redo.** Every change to the settings (adding, editing or deleting apps, folders and launch presets, and the settings themselves) can be undone with Ctrl+Z and redone with Ctrl+Y. The "Undo" and "Redo" buttons next to "Add app" do the same. Starting and stopping apps or the relay is not undone.
 
 ### OSC relay
 
@@ -102,7 +101,7 @@ Each action can carry a delay in seconds. The action then runs that long after t
 
 To start an app when VRC Ignition launches, tick "Start on launch" in the app's row, next to the order buttons. The relay auto-start runs first, so the relay is listening before those apps start.
 
-### Headless mode
+### Background mode (--headless)
 
 For a run with no window, start:
 
@@ -110,11 +109,11 @@ For a run with no window, start:
 VRCIgnition.exe --headless
 ```
 
-Headless mode reads the same `config.json`. It runs process monitoring, automation triggers, OSC relay auto-start, and apps marked "Start on launch". Runtime logs are appended to `headless.log` beside the config file; at startup, a log past 1 MiB is rotated to `headless.log.old`.
+Background mode reads the same `config.json`. It runs process monitoring, automation triggers, OSC relay auto-start, and apps marked "Start on launch". Runtime logs are appended to `headless.log` beside the config file; at startup, a log past 1 MiB is rotated to `headless.log.old`.
 
 - To stop it when it was launched from a console, press Ctrl+C. The "Stop launched apps when VRC Ignition exits" setting is respected.
 - It has no settings window and no update UI.
-- When "Minimize to tray on close" is enabled, its lightweight tray icon remains available. "Show" hands the runtime back to a GUI window. "Exit" stops the service normally.
+- When "Minimize to tray on close" is enabled, its tray icon remains available. "Show" hands the runtime back to a GUI window. "Exit" stops the service normally.
 
 ### Settings
 
@@ -143,6 +142,6 @@ The design and behavior of this tool are based on the works below.
 
 - "Connection detection methods for PCVR software" by en129 (Zenn article): the source of the HMD connection detection methods in use. These are process presence for Oculus and SteamVR, the Virtual Desktop streamer TCP connection, and the PICO Connect log tailing. <https://zenn.dev/en129/articles/a53e02b89de487>
 - VRChat Launch Options documentation (docs.vrchat.com/docs/launch-options, and the official VRChat wiki page of the same name): the launch option set and semantics behind the VRChat panel's controls.
-- VRChat OSC documentation: the port layout this tool follows (VRChat sends OSC on UDP 9001 and receives on 9000) and the OSC enable setting in VRChat that the relay hints point at. No URL is recorded in this repository.
-- OSCQuery protocol: the discovery protocol behind the fallback receive mode. It uses an mDNS advertisement plus a small HTTP tree that VRChat reads to find the app. No URL is recorded in this repository.
-- OSC 1.0 specification: the wire format of the test packet the app can send (address pattern, type tag string, 4-byte alignment). No URL is recorded in this repository.
+- [VRChat OSC documentation](https://docs.vrchat.com/docs/osc-overview): the port layout this tool follows (VRChat sends OSC on UDP 9001 and receives on 9000) and the OSC enable setting in VRChat that the relay hints point at.
+- [OSCQuery protocol](https://github.com/Vidvox/OSCQueryProposal): the discovery protocol behind the fallback receive mode. It uses an mDNS advertisement plus a small HTTP tree that VRChat reads to find the app.
+- [OSC 1.0 specification](https://opensoundcontrol.stanford.edu/spec-1_0.html): the wire format of the test packet the app can send (address pattern, type tag string, 4-byte alignment).
