@@ -186,7 +186,16 @@ impl OscRelayApp {
                     status_label(ui, Status::Running, i18n::t("common.running"));
                 }
             } else {
-                if ui.button(i18n::t("top.start_relay")).clicked() {
+                // Starting with invalid port text would bind the
+                // previously saved port while the field shows
+                // something else; the button waits for a valid
+                // value instead.
+                let port_ok = port_text_valid(&self.listen_port_text);
+                if ui
+                    .add_enabled(port_ok, egui::Button::new(i18n::t("top.start_relay")))
+                    .on_disabled_hover_text(i18n::t("common.port_invalid"))
+                    .clicked()
+                {
                     self.start_relay_flow();
                 }
                 status_label(ui, Status::Stopped, i18n::t("common.stopped"));
