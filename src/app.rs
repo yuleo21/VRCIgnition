@@ -2424,10 +2424,11 @@ impl OscRelayApp {
                 if let Some(tray) = &self.tray {
                     tray.show_balloon(i18n::t("tray.notice_title"), i18n::t("tray.notice_text"));
                 }
-                self.logger.push(i18n::t("log.app.tray_notice"));
+                self.logger.push_debug(i18n::t("log.app.tray_notice"));
             }
             TrayNoticeAction::SkipNoTray => {
-                self.logger.push(i18n::t("log.app.tray_notice_skipped"));
+                self.logger
+                    .push_debug(i18n::t("log.app.tray_notice_skipped"));
             }
             TrayNoticeAction::NotPending => {}
         }
@@ -2508,7 +2509,7 @@ impl OscRelayApp {
                 .map(|b| format!("{:.1}", b as f64 / 1_048_576.0))
                 .unwrap_or_else(|| "-".to_string())
         };
-        self.logger.push(i18n::tf(
+        self.logger.push_debug(i18n::tf(
             "log.app.memory",
             &[
                 ("when", i18n::t(when_key)),
@@ -2714,6 +2715,7 @@ impl OscRelayApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.logger.set_debug_enabled(self.config.show_debug_log);
         // Publish the main window handle for the tray thread's Win32
         // wake (see tray.rs): the tray shows the window and posts
         // WM_CLOSE with plain window calls, because commands queued
@@ -2882,7 +2884,7 @@ impl OscRelayApp {
                                 i18n::t("tray.notice_text"),
                             );
                         }
-                        self.logger.push(i18n::t("log.app.tray_notice"));
+                        self.logger.push_debug(i18n::t("log.app.tray_notice"));
                     }
                 } else {
                     // The close path polls at once, not on the
@@ -3518,6 +3520,7 @@ mod tests {
             minimize_to_tray: false,
             tray_close_default_migrated: true,
             tray_notice_shown: true,
+            show_debug_log: true,
             advertised_address_override: "192.168.1.50".to_string(),
             auto_update_check: false,
             last_update_check_unix: 1_700_000_000,

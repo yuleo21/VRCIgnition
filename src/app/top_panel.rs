@@ -516,6 +516,18 @@ impl OscRelayApp {
                         self.mark_config_dirty();
                     }
                 });
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.config.show_debug_log,
+                            i18n::t("settings.debug_log"),
+                        )
+                        .on_hover_text(i18n::t("settings.debug_log_hover"))
+                        .changed()
+                    {
+                        self.mark_config_dirty();
+                    }
+                });
                 ui.label(i18n::t("settings.advertised_override"));
                 ui.horizontal(|ui| {
                     let resp = ui.add(

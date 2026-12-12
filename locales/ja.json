@@ -224,6 +224,8 @@
   "settings.advertised_override_hover": "OSCQuery で VRChat に知らせる、この PC の IPv4 アドレスです。空欄なら自動で選びます。自動のアドレスが合っていないときだけ設定してください。間違った値では、エラーも出ないまま VRChat から見つからなくなります",
   "settings.auto_fallback": "OSCQuery フォールバックの自動使用",
   "settings.auto_fallback_hover": "中継の待ち受けポートが使用中のとき、確認せずに OSCQuery フォールバックを開始します",
+  "settings.debug_log": "診断ログを表示",
+  "settings.debug_log_hover": "メモリの読みやフォントの読み込みなど、診断用の行もログに出します",
   "settings.auto_start_relay": "VRC Ignition 起動時に中継を開始",
   "settings.config_path": "設定ファイル：{path}",
   "settings.group_operation": "動作",

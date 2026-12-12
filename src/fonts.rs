@@ -55,7 +55,7 @@ fn adopted_fonts(logger: Option<&Logger>) -> Option<&'static AdoptedFonts> {
 fn resolve_adopted_fonts(logger: Option<&Logger>) -> Option<AdoptedFonts> {
     let system = system_font_source_logged(logger)?;
     if let Some(logger) = logger {
-        logger.push(i18n::tf("log.font.loaded", &[("path", system.path)]));
+        logger.push_debug(i18n::tf("log.font.loaded", &[("path", system.path)]));
     }
     // A monospace candidate that is the system font itself needs no
     // second registration under another name.

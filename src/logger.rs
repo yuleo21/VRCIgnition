@@ -19,6 +19,10 @@ pub struct Logger {
     inner: Arc<Mutex<LoggerInner>>,
     file: Arc<Mutex<Option<LogFile>>>,
     repaint_enabled: Arc<AtomicBool>,
+    // Diagnostic lines (memory readings, font loading, tray
+    // notice bookkeeping) only reach the log while this is on;
+    // the setting defaults off so the log stays readable.
+    debug_enabled: Arc<AtomicBool>,
     // Set while a log-file write failure episode is ongoing: the
     // failure is surfaced once per episode (in-memory line plus
     // stderr), and a line that reaches the file again clears it,
@@ -32,6 +36,7 @@ impl Default for Logger {
             inner: Arc::new(Mutex::new(LoggerInner::default())),
             file: Arc::new(Mutex::new(None)),
             repaint_enabled: Arc::new(AtomicBool::new(true)),
+            debug_enabled: Arc::new(AtomicBool::new(false)),
             file_error_reported: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -167,6 +172,18 @@ impl Logger {
         });
         self.file_error_reported.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn set_debug_enabled(&self, enabled: bool) {
+        self.debug_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// A diagnostic line: kept only while the diagnostic-log
+    /// setting is on.
+    pub fn push_debug(&self, message: impl AsRef<str>) {
+        if self.debug_enabled.load(Ordering::SeqCst) {
+            self.push(message);
+        }
     }
 
     pub fn push(&self, message: impl AsRef<str>) {

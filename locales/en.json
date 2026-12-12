@@ -224,6 +224,8 @@
   "settings.advertised_override_hover": "The IPv4 address of this PC that the OSCQuery fallback tells VRChat. Leave blank to choose automatically. Set this only when the automatic address is wrong. If this is wrong, VRChat cannot find VRC Ignition, and no error is shown.",
   "settings.auto_fallback": "Use OSCQuery fallback automatically",
   "settings.auto_fallback_hover": "Start OSCQuery fallback without confirmation when the relay listen port is in use",
+  "settings.debug_log": "Show diagnostic log",
+  "settings.debug_log_hover": "Also log diagnostic lines such as memory readings and font loading",
   "settings.auto_start_relay": "Start relay when VRC Ignition launches",
   "settings.config_path": "Config file: {path}",
   "settings.group_operation": "Behavior",

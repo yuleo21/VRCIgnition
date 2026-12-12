@@ -418,6 +418,8 @@ pub const KEYS: &[&str] = &[
     "settings.advertised_override_hover",
     "settings.auto_fallback",
     "settings.auto_fallback_hover",
+    "settings.debug_log",
+    "settings.debug_log_hover",
     "settings.auto_start_relay",
     "settings.config_path",
     "settings.group_operation",

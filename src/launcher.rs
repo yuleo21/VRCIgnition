@@ -1239,7 +1239,7 @@ impl Launcher {
             return false;
         }
         let name = self.vrchat_display_name(id);
-        logger.push(i18n::tf("log.launcher.window_shown", &[("name", &name)]));
+        logger.push_debug(i18n::tf("log.launcher.window_shown", &[("name", &name)]));
         true
     }
 

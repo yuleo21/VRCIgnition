@@ -470,6 +470,11 @@ pub struct AppConfig {
     // without this field load as false.
     #[serde(default)]
     pub tray_notice_shown: bool,
+    // Whether diagnostic log lines (memory readings, font
+    // loading, tray notice bookkeeping) are shown. Off by
+    // default; config files without this field load as false.
+    #[serde(default)]
+    pub show_debug_log: bool,
     // Optional IPv4 address the OSCQuery fallback advertises instead of
     // the automatically detected one (multi-NIC / VPN setups). Empty
     // means automatic. Config files without this field load as empty.
@@ -655,6 +660,7 @@ impl Default for AppConfig {
             minimize_to_tray: cfg!(windows),
             tray_close_default_migrated: true,
             tray_notice_shown: false,
+            show_debug_log: false,
             advertised_address_override: String::new(),
             auto_update_check: true,
             last_update_check_unix: 0,
