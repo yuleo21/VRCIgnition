@@ -54,9 +54,9 @@ The option set follows VRChat's official Launch Options documentation.
 
 ### Launch presets
 
-A launch preset saves a set of launch options together with the apps to start alongside VRChat. Launching a preset starts its apps, then VRChat with the preset's options. One preset can be marked as the default for a one-click launch.
+A launch preset saves launch options together with the apps to start alongside VRChat. Launching a preset starts its apps, then VRChat with the preset's options. One preset can be marked as the default for a one-click launch.
 
-The VRChat panel's own launch options are the custom setup, used when no preset is selected. A preset copies them when it is created. Later changes to either side do not affect the other. The panel names which settings the next launch uses.
+The selector beside the launch button chooses what a launch uses: the custom setup, or one of the presets. The launch-options editor below it edits whichever is selected. A preset copies the custom options when it is created. Later changes to either side do not affect the other.
 
 ### Managing apps
 
