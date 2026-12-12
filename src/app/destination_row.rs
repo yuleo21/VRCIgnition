@@ -547,75 +547,52 @@ pub(super) fn show_destination(
                             ui.label(i18n::t("row.auto_note"));
                         }
                         ui.label(egui::RichText::new(i18n::t("row.apply_note")).weak());
-                        // One line per event, named for its own
-                        // source: the HMD connects and disconnects,
-                        // SteamVR and VRChat start and stop — one
-                        // shared label used to assert both verbs
-                        // at once, so neither event was pinned.
-                        egui::Grid::new((entry.id, "automation_grid"))
-                            .num_columns(2)
-                            .spacing([8.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label(i18n::t("row.on_hmd_connect"));
+                        // One line per source, its two events side
+                        // by side: the source name appears once,
+                        // and the event words match the summary
+                        // and log names for the same events.
+                        for (source_label, on_word, off_word, source, on_salt, off_salt) in [
+                            (
+                                i18n::t("row.hmd"),
+                                i18n::t("row.event_connect"),
+                                i18n::t("row.event_disconnect"),
+                                crate::triggers::TriggerSource::Hmd,
+                                "hmd_connect",
+                                "hmd_disconnect",
+                            ),
+                            (
+                                "SteamVR",
+                                i18n::t("row.event_start"),
+                                i18n::t("row.event_stop"),
+                                crate::triggers::TriggerSource::SteamVr,
+                                "steamvr_start",
+                                "steamvr_stop",
+                            ),
+                            (
+                                "VRChat",
+                                i18n::t("row.event_start"),
+                                i18n::t("row.event_stop"),
+                                crate::triggers::TriggerSource::VrChat,
+                                "vrchat_start",
+                                "vrchat_stop",
+                            ),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(source_label);
+                                ui.label(on_word);
                                 trigger_combo_cell(
                                     ui,
-                                    (entry.id, "hmd_connect"),
-                                    entry
-                                        .automation_draft
-                                        .event_mut(crate::triggers::TriggerSource::Hmd, true),
+                                    (entry.id, on_salt),
+                                    entry.automation_draft.event_mut(source, true),
                                 );
-                                ui.end_row();
-
-                                ui.label(i18n::t("row.on_hmd_disconnect"));
+                                ui.label(off_word);
                                 trigger_combo_cell(
                                     ui,
-                                    (entry.id, "hmd_disconnect"),
-                                    entry
-                                        .automation_draft
-                                        .event_mut(crate::triggers::TriggerSource::Hmd, false),
+                                    (entry.id, off_salt),
+                                    entry.automation_draft.event_mut(source, false),
                                 );
-                                ui.end_row();
-
-                                ui.label(i18n::t("row.on_steamvr_start"));
-                                trigger_combo_cell(
-                                    ui,
-                                    (entry.id, "steamvr_start"),
-                                    entry
-                                        .automation_draft
-                                        .event_mut(crate::triggers::TriggerSource::SteamVr, true),
-                                );
-                                ui.end_row();
-
-                                ui.label(i18n::t("row.on_steamvr_stop"));
-                                trigger_combo_cell(
-                                    ui,
-                                    (entry.id, "steamvr_stop"),
-                                    entry
-                                        .automation_draft
-                                        .event_mut(crate::triggers::TriggerSource::SteamVr, false),
-                                );
-                                ui.end_row();
-
-                                ui.label(i18n::t("row.on_vrchat_start"));
-                                trigger_combo_cell(
-                                    ui,
-                                    (entry.id, "vrchat_start"),
-                                    entry
-                                        .automation_draft
-                                        .event_mut(crate::triggers::TriggerSource::VrChat, true),
-                                );
-                                ui.end_row();
-
-                                ui.label(i18n::t("row.on_vrchat_stop"));
-                                trigger_combo_cell(
-                                    ui,
-                                    (entry.id, "vrchat_stop"),
-                                    entry
-                                        .automation_draft
-                                        .event_mut(crate::triggers::TriggerSource::VrChat, false),
-                                );
-                                ui.end_row();
                             });
+                        }
                         ui.add_space(4.0);
                         ui.label(i18n::t("row.conditions"));
                         ui.label(i18n::t("row.conditions_note"));

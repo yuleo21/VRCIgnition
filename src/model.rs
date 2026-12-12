@@ -91,10 +91,9 @@ impl AutomationDraft {
 /// Compact summary of the non-None trigger actions, shown in the
 /// Automation header while the subsection is collapsed.
 fn compute_automation_summary(cfg: &DestinationConfig) -> String {
-    // The summary has its own short event labels (sum.*): the log
-    // context names (ctx.*) are clauses or bare state words that
-    // read as duplicated actions when an action label follows
-    // them ("VRChat stopped Stop").
+    // One event-name set (sum.*) serves the summary, the log
+    // context and the automation editor, so the same event is
+    // named the same way everywhere it appears.
     let mut parts = Vec::new();
     for (label, action) in [
         (i18n::t("sum.hmd_connect"), cfg.on_hmd_connect),
@@ -102,7 +101,7 @@ fn compute_automation_summary(cfg: &DestinationConfig) -> String {
         (i18n::t("sum.steamvr_start"), cfg.on_steamvr_start),
         (i18n::t("sum.steamvr_stop"), cfg.on_steamvr_stop),
         (i18n::t("sum.vrchat_start"), cfg.on_vrchat_start),
-        (i18n::t("sum.vrchat_exit"), cfg.on_vrchat_stop),
+        (i18n::t("sum.vrchat_stop"), cfg.on_vrchat_stop),
     ] {
         if action != TriggerAction::None {
             parts.push(i18n::tf(
@@ -196,21 +195,21 @@ mod tests {
         cfg.on_steamvr_stop = TriggerAction::Start;
         assert_eq!(
             compute_automation_summary(&cfg),
-            "On HMD connect: Start, On SteamVR stop: Start"
+            "HMD connect: Start, SteamVR stop: Start"
         );
         // Start on launch is not automation (it moved out of the
         // subsection in revision 41) and stays out of the summary.
         cfg.start_on_launch = true;
         assert_eq!(
             compute_automation_summary(&cfg),
-            "On HMD connect: Start, On SteamVR stop: Start"
+            "HMD connect: Start, SteamVR stop: Start"
         );
         cfg.on_vrchat_start = TriggerAction::Start;
         cfg.on_vrchat_stop = TriggerAction::Stop;
         assert_eq!(
             compute_automation_summary(&cfg),
-            "On HMD connect: Start, On SteamVR stop: Start, \
-                 On VRChat start: Start, On VRChat exit: Stop"
+            "HMD connect: Start, SteamVR stop: Start, \
+                 VRChat start: Start, VRChat stop: Stop"
         );
     }
 
@@ -219,7 +218,7 @@ mod tests {
         let mut cfg = DestinationConfig::default();
         cfg.on_hmd_connect = TriggerAction::Start;
         let mut entry = DestinationEntry::from_config(1, cfg);
-        assert_eq!(entry.automation_summary(), "On HMD connect: Start");
+        assert_eq!(entry.automation_summary(), "HMD connect: Start");
 
         // Editing the draft alone leaves the cached summary at
         // the applied settings.
@@ -227,7 +226,7 @@ mod tests {
             .automation_draft
             .event_mut(TriggerSource::SteamVr, false)
             .action = TriggerAction::Stop;
-        assert_eq!(entry.automation_summary(), "On HMD connect: Start");
+        assert_eq!(entry.automation_summary(), "HMD connect: Start");
 
         // Applying the draft and refreshing — the row's Apply
         // path — updates the cached summary.
@@ -236,7 +235,7 @@ mod tests {
         entry.refresh_automation_summary();
         assert_eq!(
             entry.automation_summary(),
-            "On HMD connect: Start, On SteamVR stop: Stop"
+            "HMD connect: Start, SteamVR stop: Stop"
         );
     }
 }

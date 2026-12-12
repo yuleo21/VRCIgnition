@@ -2243,8 +2243,8 @@ impl OscRelayApp {
                 TriggerSource::Hmd,
                 was_hmd,
                 status.hmd_connected,
-                i18n::t("ctx.hmd_connect"),
-                i18n::t("ctx.hmd_disconnect"),
+                i18n::t("sum.hmd_connect"),
+                i18n::t("sum.hmd_disconnect"),
                 now,
             );
             crate::automation::handle_trigger_transition(
@@ -2252,8 +2252,8 @@ impl OscRelayApp {
                 TriggerSource::SteamVr,
                 was_steamvr,
                 status.steamvr_running,
-                i18n::t("ctx.steamvr_start"),
-                i18n::t("ctx.steamvr_stop"),
+                i18n::t("sum.steamvr_start"),
+                i18n::t("sum.steamvr_stop"),
                 now,
             );
             crate::automation::handle_trigger_transition(
@@ -2261,8 +2261,8 @@ impl OscRelayApp {
                 TriggerSource::VrChat,
                 was_vrchat,
                 status.vrchat_running,
-                i18n::t("ctx.vrchat_start"),
-                i18n::t("ctx.vrchat_exit"),
+                i18n::t("sum.vrchat_start"),
+                i18n::t("sum.vrchat_stop"),
                 now,
             );
         }
