@@ -391,6 +391,7 @@ pub struct OscRelayApp {
 enum PendingProfileAction {
     New,
     Select(usize),
+    SelectCustom,
     Launch(usize),
     Duplicate(usize),
     Delete(usize),
@@ -1263,6 +1264,9 @@ impl OscRelayApp {
                 let idx = self.config.vrchat_profiles.len() - 1;
                 self.select_profile(Some(idx));
                 self.mark_config_dirty();
+            }
+            PendingProfileAction::SelectCustom => {
+                self.select_profile(None);
             }
             PendingProfileAction::Select(idx) => {
                 // The name is a toggle: pressing the selected

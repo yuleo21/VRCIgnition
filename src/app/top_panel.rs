@@ -39,6 +39,7 @@ impl OscRelayApp {
                 stop_vrchat_instance,
                 show_vrchat_instance,
                 launch_default_profile,
+                profile_actions,
             );
         });
         card(ui, Some(i18n::t("card.relay")), |ui| {
@@ -46,7 +47,7 @@ impl OscRelayApp {
             self.show_conflict_banner(ui);
         });
         card(ui, Some(i18n::t("preset.title")), |ui| {
-            self.show_launch_presets(ui, config_dirty, profile_actions);
+            self.show_launch_presets(ui, profile_actions);
         });
         card(ui, Some(i18n::t("card.settings")), |ui| {
             self.show_settings_controls(ui);

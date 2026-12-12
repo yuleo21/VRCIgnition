@@ -36,6 +36,7 @@ impl OscRelayApp {
         stop_vrchat_instance: &mut Option<u64>,
         show_vrchat_instance: &mut Option<u64>,
         launch_default_profile: &mut bool,
+        profile_actions: &mut Vec<PendingProfileAction>,
     ) {
         let tracked = self.launcher.vrchat_tracked();
         // With several instances running, the header Stop —
@@ -44,26 +45,54 @@ impl OscRelayApp {
         // Stop in its block below is the way to stop one.
         let multiple_instances = self.launcher.vrchat_instances().len() > 1;
         let any_queued = !self.launcher.vrchat_deferred_launches().is_empty();
-        // Which settings the next launch uses, named beside
-        // the button that uses them: the selected preset, or
-        // the custom options when none is selected.
-        let using = match self
-            .selected_profile
-            .and_then(|idx| self.config.vrchat_profiles.get(idx))
-        {
-            Some(profile) => profile.name.clone(),
-            None => i18n::t("vrchat.using_custom").to_string(),
-        };
-        ui.label(
-            egui::RichText::new(i18n::tf("vrchat.using_settings", &[("name", &using)])).weak(),
-        );
+        // Which settings the next launch uses, chosen beside
+        // the button that uses them: the custom options, or
+        // one of the launch presets. The editor below edits
+        // whichever is chosen here.
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("preset.title"));
+            let selected_name = match self
+                .selected_profile
+                .and_then(|idx| self.config.vrchat_profiles.get(idx))
+            {
+                Some(profile) => profile.name.clone(),
+                None => i18n::t("vrchat.using_custom").to_string(),
+            };
+            egui::ComboBox::from_id_salt("vrchat_launch_settings")
+                .selected_text(selected_name)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            self.selected_profile.is_none(),
+                            i18n::t("vrchat.using_custom"),
+                        )
+                        .clicked()
+                        && self.selected_profile.is_some()
+                    {
+                        profile_actions.push(PendingProfileAction::SelectCustom);
+                    }
+                    for idx in 0..self.config.vrchat_profiles.len() {
+                        let name = self.config.vrchat_profiles[idx].name.clone();
+                        if ui
+                            .selectable_label(self.selected_profile == Some(idx), name)
+                            .clicked()
+                            && self.selected_profile != Some(idx)
+                        {
+                            profile_actions.push(PendingProfileAction::Select(idx));
+                        }
+                    }
+                });
+        });
         ui.horizontal(|ui| {
             if ui
                 .button(i18n::t("vrchat.launch"))
                 .on_hover_text(i18n::t("vrchat.launch_hover"))
                 .clicked()
             {
-                *launch_manual = true;
+                match self.selected_profile {
+                    Some(idx) => profile_actions.push(PendingProfileAction::Launch(idx)),
+                    None => *launch_manual = true,
+                }
             }
             // The header Stop acts on a queued launch first, so
             // while one is queued the button names that action
@@ -306,12 +335,53 @@ impl OscRelayApp {
 
         let osc_check = self.osc_check_context();
 
-        egui::CollapsingHeader::new(i18n::t("vrchat.custom_options"))
-            .id_salt("vrchat_custom_options")
+        egui::CollapsingHeader::new(i18n::t("vrchat.launch_options"))
+            .id_salt("vrchat_launch_options")
             .default_open(false)
             .show(ui, |ui| {
-                if show_vrchat_args_editor(ui, &mut self.vrchat_editor, "custom", &osc_check) {
-                    *config_dirty = true;
+                // One editor for both setups: it edits the
+                // selected preset, or the custom options while
+                // no preset is selected. A preset also carries
+                // the apps that start with it.
+                match self.selected_profile {
+                    Some(idx) => {
+                        if let Some(editor) = &mut self.profile_editor {
+                            if show_vrchat_args_editor(ui, editor, "profile", &osc_check) {
+                                *config_dirty = true;
+                            }
+                        }
+                        ui.add_space(2.0);
+                        ui.label(i18n::t("preset.apps_label"));
+                        if self.destinations.is_empty() {
+                            ui.label(egui::RichText::new(i18n::t("preset.no_apps")).weak());
+                        }
+                        for dest_idx in 0..self.destinations.len() {
+                            let dest_id = self.destinations[dest_idx].config.id.clone();
+                            let dest_name = self.destinations[dest_idx].config.name.clone();
+                            if let Some(profile) = self.config.vrchat_profiles.get_mut(idx) {
+                                let mut checked = profile.app_ids.iter().any(|id| id == &dest_id);
+                                if ui.checkbox(&mut checked, dest_name).changed() {
+                                    if toggle_profile_app_id(
+                                        &mut profile.app_ids,
+                                        &dest_id,
+                                        checked,
+                                    ) {
+                                        *config_dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if show_vrchat_args_editor(
+                            ui,
+                            &mut self.vrchat_editor,
+                            "custom",
+                            &osc_check,
+                        ) {
+                            *config_dirty = true;
+                        }
+                    }
                 }
                 // The port deconfliction switches are panel-wide,
                 // not part of a launch setup: they apply to preset
@@ -346,16 +416,14 @@ impl OscRelayApp {
             });
     }
 
-    /// The launch presets: the list, the rename row, and the
-    /// selected preset's editor. Drawn as a card of the side
-    /// column.
+    /// The launch presets: the list and its management
+    /// buttons. Selecting one edits and launches it from the
+    /// VRChat card. Drawn as a card of the side column.
     pub(super) fn show_launch_presets(
         &mut self,
         ui: &mut egui::Ui,
-        config_dirty: &mut bool,
         profile_actions: &mut Vec<PendingProfileAction>,
     ) {
-        let osc_check = self.osc_check_context();
         ui.horizontal(|ui| {
             if ui
                 .button(i18n::t("preset.new"))
@@ -407,9 +475,6 @@ impl OscRelayApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button(i18n::t("preset.launch")).clicked() {
-                        profile_actions.push(PendingProfileAction::Launch(idx));
-                    }
                     if is_default {
                         if ui.button(i18n::t("preset.clear_default")).clicked() {
                             profile_actions.push(PendingProfileAction::ClearDefault(idx));
@@ -436,31 +501,6 @@ impl OscRelayApp {
                         }
                     });
                 }
-            }
-            if selected {
-                ui.indent(("profile_body", idx), |ui| {
-                    if let Some(editor) = &mut self.profile_editor {
-                        if show_vrchat_args_editor(ui, editor, "profile", &osc_check) {
-                            *config_dirty = true;
-                        }
-                    }
-                    ui.add_space(2.0);
-                    ui.label(i18n::t("preset.apps_label"));
-                    if self.destinations.is_empty() {
-                        ui.label(egui::RichText::new(i18n::t("preset.no_apps")).weak());
-                    }
-                    for dest_idx in 0..self.destinations.len() {
-                        let dest_id = self.destinations[dest_idx].config.id.clone();
-                        let dest_name = self.destinations[dest_idx].config.name.clone();
-                        let profile = &mut self.config.vrchat_profiles[idx];
-                        let mut checked = profile.app_ids.iter().any(|id| id == &dest_id);
-                        if ui.checkbox(&mut checked, dest_name).changed() {
-                            if toggle_profile_app_id(&mut profile.app_ids, &dest_id, checked) {
-                                *config_dirty = true;
-                            }
-                        }
-                    }
-                });
             }
         }
         ui.separator();
