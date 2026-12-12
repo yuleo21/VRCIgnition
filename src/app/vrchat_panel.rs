@@ -22,15 +22,14 @@ impl OscRelayApp {
         }
     }
 
-    /// The VRChat controls: the status line and the launch
-    /// buttons under it, the per-instance lines, the launcher
+    /// The VRChat controls: which settings the next launch
+    /// uses, the launch buttons, the per-instance lines, the
     /// path, and the custom launch options. Drawn as the
     /// first card of the side column.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn show_vrchat_controls(
         &mut self,
         ui: &mut egui::Ui,
-        hmd_status: &HmdStatus,
         config_dirty: &mut bool,
         launch_manual: &mut bool,
         stop_vrchat: &mut bool,
@@ -39,38 +38,25 @@ impl OscRelayApp {
         launch_default_profile: &mut bool,
     ) {
         let tracked = self.launcher.vrchat_tracked();
-        let stopping = self.launcher.vrchat_stopping();
         // With several instances running, the header Stop —
         // which stops only the newest — reads as stopping all
         // of them; it is disabled then, and each instance's own
         // Stop in its block below is the way to stop one.
         let multiple_instances = self.launcher.vrchat_instances().len() > 1;
-        // While an instance is still starting (or queued), the
-        // header says so: the watcher does not see VRChat as
-        // running yet, and a plain not-running header would
-        // contradict the instance block right below it.
-        let any_starting = self
-            .launcher
-            .vrchat_instances()
-            .iter()
-            .any(|i| i.state == crate::launcher::VrchatInstanceState::Starting);
         let any_queued = !self.launcher.vrchat_deferred_launches().is_empty();
-        ui.horizontal(|ui| {
-            if stopping {
-                status_label(ui, Status::Stopping, i18n::t("common.stopping"));
-            } else if hmd_status.vrchat_running {
-                status_label(ui, Status::Running, i18n::t("common.running"));
-                if !tracked {
-                    ui.label(egui::RichText::new(i18n::t("vrchat.not_tracked")).weak());
-                }
-            } else if any_starting {
-                status_label(ui, Status::Accent, i18n::t("vrchat.instance_starting"));
-            } else if any_queued {
-                status_label(ui, Status::Accent, i18n::t("vrchat.instance_queued"));
-            } else {
-                status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
-            }
-        });
+        // Which settings the next launch uses, named beside
+        // the button that uses them: the selected preset, or
+        // the custom options when none is selected.
+        let using = match self
+            .selected_profile
+            .and_then(|idx| self.config.vrchat_profiles.get(idx))
+        {
+            Some(profile) => profile.name.clone(),
+            None => i18n::t("vrchat.using_custom").to_string(),
+        };
+        ui.label(
+            egui::RichText::new(i18n::tf("vrchat.using_settings", &[("name", &using)])).weak(),
+        );
         ui.horizontal(|ui| {
             if ui
                 .button(i18n::t("vrchat.launch"))

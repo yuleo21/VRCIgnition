@@ -528,6 +528,8 @@ pub const KEYS: &[&str] = &[
     "vrchat.target_missing_suffix",
     "vrchat.target_steam",
     "vrchat.target_steam_missing_suffix",
+    "vrchat.using_custom",
+    "vrchat.using_settings",
     "args.desktop_mode",
     "args.desktop_mode_hover",
     "args.fps_cap",

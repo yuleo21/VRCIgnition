@@ -306,6 +306,8 @@
   "vrchat.launch": "Launch VRChat",
   "vrchat.launch_default": "Launch default preset",
   "vrchat.launch_default_hover": "Start VRChat with the default launch preset's apps and options",
+  "vrchat.using_custom": "Custom",
+  "vrchat.using_settings": "Settings for the next launch: {name}",
   "vrchat.launch_hover": "Start VRChat with the custom launch options below",
   "vrchat.launcher_hint": "Auto-detect from Steam",
   "vrchat.launcher_hover": "Path to the file used to start VRChat. If blank, it is found automatically from Steam installations, preferring launch.exe. A path pointing to VRChat.exe uses launch.exe from the same folder when present. Non-existent paths fall back to auto-detection.",

@@ -5,10 +5,10 @@ use super::*;
 
 impl OscRelayApp {
     /// The left-hand card column of the two-column layout:
-    /// the VRChat controls, the relay, the launch presets and
-    /// the settings, each in a card with the same titled
-    /// heading. The update banner lives at the top of the
-    /// settings card.
+    /// the update banner when one is showing, the status row,
+    /// then the VRChat controls, the relay, the launch presets
+    /// and the settings, each in a card with the same titled
+    /// heading.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn show_side_cards(
         &mut self,
@@ -22,10 +22,17 @@ impl OscRelayApp {
         show_vrchat_instance: &mut Option<u64>,
         launch_default_profile: &mut bool,
     ) {
+        if self.update_banner_visible() {
+            card(ui, None, |ui| {
+                self.show_update_banner(ui);
+            });
+        }
+        card(ui, None, |ui| {
+            self.show_status_row(ui, hmd_status);
+        });
         card(ui, Some("VRChat"), |ui| {
             self.show_vrchat_controls(
                 ui,
-                hmd_status,
                 config_dirty,
                 launch_manual,
                 stop_vrchat,
@@ -35,25 +42,89 @@ impl OscRelayApp {
             );
         });
         card(ui, Some(i18n::t("card.relay")), |ui| {
-            self.show_relay_controls(ui, hmd_status);
+            self.show_relay_controls(ui);
             self.show_conflict_banner(ui);
         });
         card(ui, Some(i18n::t("preset.title")), |ui| {
             self.show_launch_presets(ui, config_dirty, profile_actions);
         });
         card(ui, Some(i18n::t("card.settings")), |ui| {
-            self.show_update_banner(ui);
             self.show_settings_controls(ui);
             self.show_update_controls(ui);
             self.show_quit_row(ui);
         });
     }
 
+    /// Whether the update banner has anything to show, so
+    /// the column only draws its card then.
+    fn update_banner_visible(&self) -> bool {
+        match &self.update_state {
+            UpdateState::Available(info) => info.version != self.config.dismissed_update_version,
+            UpdateState::Downloading { .. } | UpdateState::Launching => true,
+            _ => false,
+        }
+    }
+
+    /// The status row at the top of the side column: VRChat,
+    /// SteamVR and HMD state in one place, in the order the
+    /// automation events name them.
+    fn show_status_row(&mut self, ui: &mut egui::Ui, hmd_status: &HmdStatus) {
+        let tracked = self.launcher.vrchat_tracked();
+        let stopping = self.launcher.vrchat_stopping();
+        // While an instance is still starting (or queued), the
+        // row says so: the watcher does not see VRChat as
+        // running yet, and a plain not-running state would
+        // contradict the instance block in the VRChat card.
+        let any_starting = self
+            .launcher
+            .vrchat_instances()
+            .iter()
+            .any(|i| i.state == crate::launcher::VrchatInstanceState::Starting);
+        let any_queued = !self.launcher.vrchat_deferred_launches().is_empty();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("VRChat");
+            if stopping {
+                status_label(ui, Status::Stopping, i18n::t("common.stopping"));
+            } else if hmd_status.vrchat_running {
+                status_label(ui, Status::Running, i18n::t("common.running"));
+                if !tracked {
+                    ui.label(egui::RichText::new(i18n::t("vrchat.not_tracked")).weak());
+                }
+            } else if any_starting {
+                status_label(ui, Status::Accent, i18n::t("vrchat.instance_starting"));
+            } else if any_queued {
+                status_label(ui, Status::Accent, i18n::t("vrchat.instance_queued"));
+            } else {
+                status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
+            }
+            ui.separator();
+            ui.label("SteamVR");
+            if hmd_status.steamvr_running {
+                status_label(ui, Status::Running, i18n::t("common.running"));
+            } else {
+                status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
+            }
+            ui.separator();
+            ui.label(i18n::t("top.hmd"));
+            if hmd_status.hmd_connected {
+                let text = match hmd_status.method {
+                    Some(method) => {
+                        i18n::tf("top.connected_method", &[("method", &method.to_string())])
+                    }
+                    None => i18n::t("common.connected").to_string(),
+                };
+                status_label(ui, Status::Connected, text);
+            } else {
+                status_label(ui, Status::NotConnected, i18n::t("common.not_connected"));
+            }
+        });
+    }
+
     /// The relay block, stacked in short lines: the listen
-    /// port with the start/stop button and state, the packet
-    /// counters, then the HMD and SteamVR lines. VRChat's state
-    /// is not repeated here; it heads the VRChat card.
-    fn show_relay_controls(&mut self, ui: &mut egui::Ui, hmd_status: &HmdStatus) {
+    /// port with the start/stop button and state, then the
+    /// packet counters. VRChat, SteamVR and HMD state live in
+    /// the status row at the column's top.
+    fn show_relay_controls(&mut self, ui: &mut egui::Ui) {
         let is_relay_running = self.relay.is_running();
         let relay_mode = self.relay.mode();
         let discovery_stage = self.relay.discovery_stage();
@@ -254,30 +325,6 @@ impl OscRelayApp {
                 i18n::t("top.stale_port_hint"),
             );
         }
-
-        ui.horizontal(|ui| {
-            ui.label(i18n::t("top.hmd"));
-            if hmd_status.hmd_connected {
-                let text = match hmd_status.method {
-                    Some(method) => {
-                        i18n::tf("top.connected_method", &[("method", &method.to_string())])
-                    }
-                    None => i18n::t("common.connected").to_string(),
-                };
-                status_label(ui, Status::Connected, text);
-            } else {
-                status_label(ui, Status::NotConnected, i18n::t("common.not_connected"));
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("SteamVR");
-            if hmd_status.steamvr_running {
-                status_label(ui, Status::Running, i18n::t("common.running"));
-            } else {
-                status_label(ui, Status::NotRunning, i18n::t("common.not_running"));
-            }
-        });
     }
 
     /// The settings rows: the relay auto-start toggle, the UI
@@ -287,8 +334,7 @@ impl OscRelayApp {
         // The card's contents are grouped by nature: first
         // the behavior the user steers day to day, then the
         // set-once details. The update controls and the Quit
-        // button follow in their own functions (the banner
-        // is shown above this, at the card's top).
+        // button follow in their own functions.
         ui.label(egui::RichText::new(i18n::t("settings.group_operation")).strong());
         ui.horizontal(|ui| {
             if ui
@@ -546,9 +592,9 @@ impl OscRelayApp {
     }
 
     /// The update banner (SPEC 2.11), shown at the top of
-    /// the settings card: an available update is the one
-    /// thing in the card that asks for a decision, so it
-    /// does not sit under the set-once details.
+    /// the side column: an available update asks for a
+    /// decision, so it does not sit inside the settings card
+    /// under the set-once details.
     fn show_update_banner(&mut self, ui: &mut egui::Ui) {
         // The update banner (SPEC 2.11): an available update,
         // a download in progress, or the installer hand-off.
