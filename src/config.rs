@@ -120,7 +120,11 @@ pub struct DestinationConfig {
     pub args_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
-    // Missing in old config files means the app was an OSC destination.
+    // Legacy: the row once had separate Use OSC and Relay
+    // switches. They are one switch now (enabled); a false
+    // here folds into enabled at load and the field is
+    // written back true. Missing means the app was an OSC
+    // destination.
     #[serde(default = "default_use_osc")]
     pub use_osc: bool,
     #[serde(default)]
@@ -293,13 +297,15 @@ impl Default for DestinationConfig {
             name: default_name(),
             host: default_host(),
             port: default_port(),
-            enabled: default_true(),
+            // New destinations start with relay off (the old
+            // launcher-only state); the row's one relay switch
+            // turns forwarding and the OSC fields on together.
+            enabled: false,
             folder: String::new(),
             exe_path: String::new(),
             args_template: String::new(),
             working_dir: None,
-            // New destinations created in the GUI start as launcher-only.
-            use_osc: false,
+            use_osc: true,
             on_hmd_connect: TriggerAction::None,
             on_hmd_disconnect: TriggerAction::None,
             on_steamvr_start: TriggerAction::None,
@@ -551,6 +557,23 @@ impl AppConfig {
     /// occurrence on: two apps sharing one id would link their
     /// profile checkboxes together. Returns how many ids were
     /// assigned.
+    /// Folds the legacy use_osc switch into enabled: an app
+    /// that did not use OSC was not a relay target, whatever
+    /// its relay switch said. Returns whether anything changed.
+    pub fn fold_use_osc_into_enabled(&mut self) -> bool {
+        let mut changed = false;
+        for dest in &mut self.destinations {
+            if !dest.use_osc {
+                dest.use_osc = true;
+                if dest.enabled {
+                    dest.enabled = false;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn assign_missing_ids(&mut self) -> usize {
         let mut assigned = 0;
         let mut seen: HashSet<String> = HashSet::new();
@@ -1019,8 +1042,24 @@ mod tests {
     }
 
     #[test]
-    fn new_destination_defaults_to_no_osc() {
-        assert!(!DestinationConfig::default().use_osc);
+    fn new_destination_defaults_to_relay_off() {
+        assert!(!DestinationConfig::default().enabled);
+    }
+
+    #[test]
+    fn use_osc_false_folds_into_enabled_at_load() {
+        let raw = r#"{"destinations": [
+            {"name": "Off", "use_osc": false, "enabled": true},
+            {"name": "On", "use_osc": true, "enabled": true},
+            {"name": "Paused", "use_osc": true, "enabled": false}
+        ]}"#;
+        let mut config: AppConfig = serde_json::from_str(raw).expect("config must load");
+        assert!(config.fold_use_osc_into_enabled());
+        assert!(!config.destinations[0].enabled);
+        assert!(config.destinations[1].enabled);
+        assert!(!config.destinations[2].enabled);
+        assert!(config.destinations.iter().all(|d| d.use_osc));
+        assert!(!config.fold_use_osc_into_enabled());
     }
 
     #[test]

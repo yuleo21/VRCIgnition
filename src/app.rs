@@ -450,6 +450,7 @@ struct AppsActions {
 /// (new() then saves once at startup).
 fn prepare_startup_config(mut config: AppConfig) -> (AppConfig, Vec<DestinationConfig>, bool) {
     let ids_assigned = config.assign_missing_ids();
+    let use_osc_folded = config.fold_use_osc_into_enabled();
     // A hand-edited config can mark several profiles default;
     // only the first may stay default (the panel launches the
     // first, so keeping the rest would mislead).
@@ -467,7 +468,7 @@ fn prepare_startup_config(mut config: AppConfig) -> (AppConfig, Vec<DestinationC
     (
         config,
         destinations,
-        ids_assigned > 0 || defaults_normalized || tray_notice_classified,
+        ids_assigned > 0 || defaults_normalized || tray_notice_classified || use_osc_folded,
     )
 }
 
@@ -569,7 +570,7 @@ impl OscRelayApp {
         let relay = RelayController::new(logger.clone(), None);
         let targets: Vec<RelayTarget> = destinations
             .iter()
-            .filter(|d| d.config.use_osc && d.config.enabled)
+            .filter(|d| d.config.enabled)
             .map(DestinationEntry::to_relay_target)
             .collect();
         let synced_target_keys: Vec<(String, u16)> =
@@ -806,7 +807,7 @@ impl OscRelayApp {
         let keys: Vec<(String, u16)> = self
             .destinations
             .iter()
-            .filter(|d| d.config.use_osc && d.config.enabled)
+            .filter(|d| d.config.enabled)
             .map(|d| (d.config.host.clone(), d.config.port))
             .collect();
         if keys == self.synced_target_keys {
@@ -816,7 +817,7 @@ impl OscRelayApp {
         let targets = self
             .destinations
             .iter()
-            .filter(|d| d.config.use_osc && d.config.enabled)
+            .filter(|d| d.config.enabled)
             .map(DestinationEntry::to_relay_target)
             .collect();
         self.relay.update_targets(targets);
@@ -912,7 +913,7 @@ impl OscRelayApp {
         cfg: &DestinationConfig,
         local_ip: std::net::Ipv4Addr,
     ) -> bool {
-        if !cfg.use_osc || cfg.port != self.config.listen_port {
+        if !cfg.enabled || cfg.port != self.config.listen_port {
             return false;
         }
         // Same local-host test the relay loop applies when it skips
@@ -921,7 +922,7 @@ impl OscRelayApp {
         crate::relay::is_local_host(&cfg.host, local_ip)
     }
 
-    /// New entries start with Use OSC off, so a relay can be running
+    /// New entries start with relay off, so a relay can be running
     /// with nothing to forward to. Say so once per start instead of
     /// leaving the user to guess why no app receives anything.
     fn log_no_relay_targets_hint(&self) {
@@ -3833,7 +3834,7 @@ mod tests {
         assert_eq!(cfg.name, "My Tool");
         assert_eq!(cfg.exe_path, "C:/tools/My Tool.exe");
         assert_eq!(cfg.port, 9007);
-        assert!(!cfg.use_osc);
+        assert!(!cfg.enabled);
     }
 
     #[test]

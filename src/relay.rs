@@ -80,7 +80,7 @@ pub enum StartOutcome {
 pub fn any_relay_targets<'a>(
     configs: impl Iterator<Item = &'a crate::config::DestinationConfig>,
 ) -> bool {
-    configs.into_iter().any(|d| d.use_osc && d.enabled)
+    configs.into_iter().any(|d| d.enabled)
 }
 
 /// The launch-time relay start both runtimes perform when

@@ -247,7 +247,7 @@ impl OscRelayApp {
         let mut target_ports: Vec<u16> = self
             .destinations
             .iter()
-            .filter(|d| d.config.use_osc && d.config.enabled)
+            .filter(|d| d.config.enabled)
             .map(|d| d.config.port)
             .collect();
         target_ports.sort_unstable();
@@ -320,10 +320,7 @@ impl OscRelayApp {
             if no_packets {
                 ui.colored_label(warn, i18n::t("top.no_packets_hint"));
             }
-            let has_target = self
-                .destinations
-                .iter()
-                .any(|d| d.config.use_osc && d.config.enabled);
+            let has_target = self.destinations.iter().any(|d| d.config.enabled);
             if !has_target {
                 ui.colored_label(warn, i18n::t("top.no_targets_hint"));
             }

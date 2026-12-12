@@ -121,7 +121,7 @@ pub(super) fn show_destination(
         // Inside the section the elements are stacked in
         // short lines instead of one long horizontal run, so
         // the section reads in full in a narrow column.
-        let use_osc = entry.config.use_osc;
+        let relay_on = entry.config.enabled;
         // The name line's natural width is summed from its
         // parts (see the end of this function): the fixed
         // controls' own widths, the name field at its minimum,
@@ -250,20 +250,13 @@ pub(super) fn show_destination(
                 let line_w = ui
                     .horizontal(|ui| {
                         if ui
-                            .checkbox(&mut entry.config.use_osc, i18n::t("row.use_osc"))
-                            .on_hover_text(i18n::t("row.use_osc_hover"))
+                            .checkbox(&mut entry.config.enabled, i18n::t("row.relay"))
+                            .on_hover_text(i18n::t("row.relay_hover"))
                             .changed()
                         {
                             actions.changed = true;
                         }
-                        if use_osc {
-                            if ui
-                                .checkbox(&mut entry.config.enabled, i18n::t("row.relay"))
-                                .on_hover_text(i18n::t("row.relay_hover"))
-                                .changed()
-                            {
-                                actions.changed = true;
-                            }
+                        if relay_on {
                             if ui
                                 .button(i18n::t("row.test_packet"))
                                 .on_hover_text(i18n::t("row.test_packet_hover"))
@@ -276,12 +269,12 @@ pub(super) fn show_destination(
                     })
                     .inner;
                 natural_inner = natural_inner.max(line_w);
-                // The host and port lines exist only while OSC is on:
+                // The host and port lines exist only while relay is on:
                 // with it off they held no function but still took two
                 // lines of the row, shown disabled. The relay target
                 // and test controls on the line above already hide the
                 // same way.
-                if use_osc {
+                if relay_on {
                     let line_w = ui
                         .horizontal(|ui| {
                             ui.label(i18n::t("row.host"));
@@ -907,7 +900,6 @@ mod tests {
         cfg.name = "ToN".to_string();
         cfg.exe_path = "C:\\Program Files (x86)\\SomeApp\\some-app.exe".to_string();
         cfg.args_template = "{RcvIp} {RcvPort}".to_string();
-        cfg.use_osc = true;
         cfg.enabled = true;
         cfg.port = 9005;
         DestinationEntry::from_config(id, cfg)
@@ -1144,7 +1136,6 @@ mod tests {
             cfg.name = "ToN".to_string();
             cfg.exe_path = "C:\\Program Files (x86)\\SomeApp\\some-app.exe".to_string();
             cfg.args_template = "{RcvIp} {RcvPort}".to_string();
-            cfg.use_osc = true;
             cfg.enabled = true;
             cfg.port = 9005;
             // Every event set: the summary names them all, so

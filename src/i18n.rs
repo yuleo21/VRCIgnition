@@ -409,8 +409,6 @@ pub const KEYS: &[&str] = &[
     "row.running_unstoppable",
     "row.select_hover",
     "row.stop_elevated_hover",
-    "row.use_osc",
-    "row.use_osc_hover",
     "row.working_dir",
     "settings.advanced",
     "settings.advertised_override",
