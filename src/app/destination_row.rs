@@ -544,7 +544,7 @@ pub(super) fn show_destination(
                         // by side: the source name appears once,
                         // and the event words match the summary
                         // and log names for the same events.
-                        for (source_label, on_word, off_word, source, on_salt, off_salt) in [
+                        let rows = [
                             (
                                 i18n::t("row.hmd"),
                                 i18n::t("row.event_connect"),
@@ -569,23 +569,34 @@ pub(super) fn show_destination(
                                 "vrchat_start",
                                 "vrchat_stop",
                             ),
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.label(source_label);
-                                ui.label(on_word);
-                                trigger_combo_cell(
-                                    ui,
-                                    (entry.id, on_salt),
-                                    entry.automation_draft.event_mut(source, true),
-                                );
-                                ui.label(off_word);
-                                trigger_combo_cell(
-                                    ui,
-                                    (entry.id, off_salt),
-                                    entry.automation_draft.event_mut(source, false),
-                                );
+                        ];
+                        // A grid, so the dropdowns line up in
+                        // columns whatever the source names'
+                        // widths and whether a delay field is
+                        // showing beside the first one.
+                        egui::Grid::new((entry.id, "automation_events"))
+                            .num_columns(5)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                for (source_label, on_word, off_word, source, on_salt, off_salt) in
+                                    rows
+                                {
+                                    ui.label(source_label);
+                                    ui.label(on_word);
+                                    trigger_combo_cell(
+                                        ui,
+                                        (entry.id, on_salt),
+                                        entry.automation_draft.event_mut(source, true),
+                                    );
+                                    ui.label(off_word);
+                                    trigger_combo_cell(
+                                        ui,
+                                        (entry.id, off_salt),
+                                        entry.automation_draft.event_mut(source, false),
+                                    );
+                                    ui.end_row();
+                                }
                             });
-                        }
                         ui.add_space(4.0);
                         ui.label(i18n::t("row.conditions"));
                         ui.label(i18n::t("row.conditions_note"));

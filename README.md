@@ -2,10 +2,11 @@
 
 VRC Ignition is a VRChat launcher with launch presets, companion tools and an OSC relay. It can also start and stop apps automatically on HMD connection, SteamVR events and VRChat events.
 
-
 ## Status
 
 Beta. The specification is [SPEC.md](SPEC.md).
+
+In background mode the working set drops below 1 MB, with about 70 MB of private bytes committed (measured 2026-12-13).
 
 ## Install
 
