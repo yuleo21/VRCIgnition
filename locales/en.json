@@ -72,7 +72,7 @@
   "log.app.stopped_selected": "Stopped {count} selected app(s)",
   "log.app.tray_create_failed": "Could not create tray icon; closing the window will exit",
   "log.app.background_started": "Background mode started",
-  "log.app.memory": "Memory ({when}): private WS {pws} MB, working set {ws} MB, private bytes {pb} MB",
+  "log.app.memory": "Memory ({when}): private WS {pws} MB, working set {ws} MB, private bytes {pb} MB, live allocations {live} MB, page faults {faults}",
   "log.app.memory_when_background": "window closed, background mode starting",
   "log.app.memory_when_background_settled": "5 seconds after background mode started",
   "log.app.memory_background_periodic": "just before the periodic release in background mode",

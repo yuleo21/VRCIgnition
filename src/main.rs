@@ -12,6 +12,12 @@ use vrc_ignition::{exit_lifecycle, instance, platform};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// Default builds count live allocated bytes for the diagnostic
+// memory line (see platform::CountingAllocator).
+#[cfg(not(feature = "memory-mimalloc"))]
+#[global_allocator]
+static GLOBAL: platform::CountingAllocator = platform::CountingAllocator;
+
 #[derive(Debug, PartialEq, Eq)]
 enum StartupMode {
     Gui,

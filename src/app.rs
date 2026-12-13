@@ -2524,6 +2524,14 @@ impl OscRelayApp {
                 ("pws", &mb(memory.private_working_set)),
                 ("ws", &mb(memory.working_set)),
                 ("pb", &mb(memory.private_bytes)),
+                ("live", &mb(Some(platform::live_allocated_bytes()))),
+                (
+                    "faults",
+                    &memory
+                        .page_fault_count
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                ),
             ],
         ));
     }

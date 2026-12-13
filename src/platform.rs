@@ -27,6 +27,7 @@ pub struct ProcessMemory {
     pub private_working_set: Option<u64>,
     pub working_set: Option<u64>,
     pub private_bytes: Option<u64>,
+    pub page_fault_count: Option<u64>,
 }
 
 /// Reads the current process's memory counters. Windows:
@@ -57,6 +58,7 @@ pub fn process_memory() -> Option<ProcessMemory> {
         private_working_set: Some(counters.PrivateWorkingSetSize as u64),
         working_set: Some(counters.WorkingSetSize as u64),
         private_bytes: Some(counters.PrivateUsage as u64),
+        page_fault_count: Some(counters.PageFaultCount as u64),
     })
 }
 
@@ -72,6 +74,7 @@ pub fn process_memory() -> Option<ProcessMemory> {
         private_working_set: None,
         working_set: Some(process.memory()),
         private_bytes: None,
+        page_fault_count: None,
     })
 }
 
@@ -106,6 +109,49 @@ pub fn release_unused_memory() {
 /// resident figure there is not the shipped metric).
 #[cfg(not(windows))]
 pub fn release_unused_memory() {}
+
+/// Live bytes handed out by the Rust allocator, counted by
+/// CountingAllocator. The diagnostic memory line reports it
+/// beside the private commit: the difference is what the
+/// driver, system DLLs and heap fragmentation hold, which no
+/// Rust-side change can reach.
+static LIVE_ALLOCATED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn live_allocated_bytes() -> u64 {
+    LIVE_ALLOCATED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The system allocator with a live-byte counter. Installed as
+/// the global allocator in main.rs (except the mimalloc A/B
+/// feature build); the counter update is one relaxed atomic
+/// add per allocation, which the diagnostic log reads.
+pub struct CountingAllocator;
+
+unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let ptr = unsafe { std::alloc::System.alloc(layout) };
+        if !ptr.is_null() {
+            LIVE_ALLOCATED_BYTES
+                .fetch_add(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        LIVE_ALLOCATED_BYTES.fetch_sub(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let new_ptr = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() {
+            LIVE_ALLOCATED_BYTES.fetch_add(new_size as u64, std::sync::atomic::Ordering::Relaxed);
+            LIVE_ALLOCATED_BYTES
+                .fetch_sub(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        new_ptr
+    }
+}
 
 /// A NUL-terminated UTF-16 copy of `s`, the shape most Win32
 /// wide-string parameters take. The one shared copy of this

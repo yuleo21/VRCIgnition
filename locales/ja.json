@@ -72,7 +72,7 @@
   "log.app.stopped_selected": "選択中のアプリを {count} 件停止しました",
   "log.app.tray_create_failed": "トレイアイコンを作成できませんでした。ウィンドウを閉じると終了します",
   "log.app.background_started": "バックグラウンドモードを開始しました",
-  "log.app.memory": "メモリ（{when}）: プライベートWS {pws} MB、ワーキングセット {ws} MB、プライベートバイト {pb} MB",
+  "log.app.memory": "メモリ（{when}）: プライベートWS {pws} MB、ワーキングセット {ws} MB、プライベートバイト {pb} MB、生存確保 {live} MB、ページフォルト {faults}",
   "log.app.memory_when_background": "ウィンドウを閉じてバックグラウンドへ移行した時点",
   "log.app.memory_when_background_settled": "バックグラウンド開始から5秒後",
   "log.app.memory_background_periodic": "バックグラウンド中の定期解放の直前",
