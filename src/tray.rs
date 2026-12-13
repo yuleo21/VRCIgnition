@@ -46,7 +46,7 @@ pub(crate) use logic::*;
 #[cfg(windows)]
 pub use win::{capture_startup_foreground, TrayIcon};
 #[cfg(windows)]
-pub(crate) use win::{request_exit_installer, request_foreground_handoff, seed_startup_foreground};
+pub(crate) use win::{request_exit_installer, seed_startup_foreground};
 
 /// The one channel between the app and the tray thread, created
 /// once by the app and shared with every tray spawn, so a settings
@@ -60,9 +60,9 @@ pub(crate) use win::{request_exit_installer, request_foreground_handoff, seed_st
 /// `icon_registered` is the tray thread's report that the shell
 /// holds the icon; the app counts the tray as available only
 /// while the thread runs and this is set (see tray_is_available).
-/// `foreground_history` and `pinned_target` hold the hand-off
-/// candidates (see foreground.rs); `pending_handoff` is the hide
-/// snapshot the tray thread consumes once the window is hidden.
+/// `foreground_history` and `pinned_target` hold the foreground
+/// hand-off candidates the hidden exit activates (see
+/// foreground.rs).
 /// `exit_latched` lets the tray thread verify its hidden-exit
 /// wake landed; nothing in the app waits on the tray thread in
 /// return, so the exit path cannot deadlock against the wake.
@@ -89,8 +89,6 @@ pub struct TrayChannel {
     pub foreground_history: std::sync::Mutex<ForegroundHistory>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub pinned_target: std::sync::Mutex<Option<usize>>,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub pending_handoff: std::sync::Mutex<Option<PendingHandoff>>,
 }
 
 impl TrayChannel {
@@ -104,36 +102,22 @@ impl TrayChannel {
             icon_registered: AtomicBool::new(false),
             foreground_history: std::sync::Mutex::new(ForegroundHistory::new()),
             pinned_target: std::sync::Mutex::new(None),
-            pending_handoff: std::sync::Mutex::new(None),
             exit_latched: AtomicBool::new(false),
         }
     }
 }
 
-/// Whether the tray counts as available to hide the window into:
+/// Whether the tray counts as available to close into
+/// background mode behind:
 /// the tray thread must be running AND the shell must actually
 /// hold the icon. Thread liveness alone is not enough — after an
 /// Explorer restart the thread survives, and if the icon's
 /// re-registration failed there is nothing to click and no way
-/// back from a hidden window, so that state must read as absent
+/// back from the background, so that state must read as absent
 /// and take the same tray-lost path as a dead thread.
 #[allow(dead_code)] // Used by the app's availability check; tests cover it everywhere.
 pub(crate) fn tray_is_available(thread_alive: bool, icon_registered: bool) -> bool {
     thread_alive && icon_registered
-}
-
-/// A focus hand-off snapshot, taken by the app in the frame that
-/// decides to hide: the pinned target (the window the user came
-/// from when the main window last became the foreground) and the
-/// foreground history at that moment. The tray thread works from
-/// the snapshot, not the live values, because the hide itself
-/// fires a foreground event — to whatever window the OS picks —
-/// that must not become the target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Built by the app's hide handler on Windows; tests cover it everywhere.
-pub struct PendingHandoff {
-    pub pinned: Option<usize>,
-    pub history: Vec<usize>,
 }
 
 /// Non-Windows stub: there is no notification area integration, so no

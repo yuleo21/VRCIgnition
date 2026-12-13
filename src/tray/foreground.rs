@@ -187,8 +187,8 @@ pub(crate) fn handoff_candidates(pinned: Option<usize>, history: &[usize]) -> Ve
 /// first non-minimized one, else the first minimized one, else
 /// none. SetForegroundWindow does not restore a minimized
 /// window, so handing the foreground to one leaves it on a
-/// window the user cannot see (and the guard then reports the
-/// landing as held); a minimized candidate is therefore only
+/// window the user cannot see; a minimized candidate is
+/// therefore only
 /// ever the fallback when nothing visible is on offer. The
 /// chosen window's show state is never changed here — restoring
 /// a window the user minimized is not this app's call.

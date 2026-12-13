@@ -1,6 +1,6 @@
 //! OS-independent tray decisions: callback decoding, menu and
-//! activation outcomes, the exit-wake choice, and the hand-off
-//! guard reaction. Pure functions over plain data; the Win32
+//! activation outcomes, and the exit-wake choice. Pure
+//! functions over plain data; the Win32
 //! layer in win.rs gathers the facts and carries out the results.
 
 pub(crate) const MENU_SHOW: usize = 1;
@@ -185,28 +185,6 @@ pub(crate) fn in_frame_focus_needed(outcome: ActivationOutcome) -> bool {
     outcome != ActivationOutcome::Foreground
 }
 
-/// How long the tray thread guards a completed hand-off. A
-/// foreground theft can land seconds after the hide; three
-/// seconds covers the observed cases without holding the
-/// foreground hostage for long.
-#[allow(dead_code)] // Used by the Windows guard; tests cover it everywhere.
-pub(crate) const GUARD_WINDOW_MS: u32 = 3_000;
-
-/// A foreground switch this soon after the last user input is
-/// read as the user's own doing: his click or keypress caused
-/// the switch, and the guard must not fight him for the
-/// foreground he just took.
-#[allow(dead_code)] // Used by the Windows guard; tests cover it everywhere.
-pub(crate) const GUARD_FRESH_INPUT_MS: u32 = 150;
-
-/// How many times the guard re-asserts the hand-off target
-/// before it concedes. Each re-assert is a real foreground
-/// change the user can see; five is enough to outlast a thief
-/// that fires once or twice, and few enough that a genuinely
-/// competing app is not fought forever.
-#[allow(dead_code)] // Used by the Windows guard; tests cover it everywhere.
-pub(crate) const GUARD_MAX_REASSERTS: u32 = 5;
-
 /// How long the tray thread waits, after the no-flash exit
 /// wake, for the app to latch the exit (the channel's
 /// exit_latched flag) before falling back to the plain show
@@ -253,87 +231,13 @@ pub(crate) fn exit_wake(main_known: bool, main_visible: bool) -> ExitWake {
     }
 }
 
-/// What the post-hand-off guard does with one foreground
-/// switch (see guard_reaction).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Produced by guard_reaction on Windows; tests cover it everywhere.
-pub(crate) enum GuardReaction {
-    /// The target holds the foreground: keep guarding.
-    Keep,
-    /// A programmatic switch took the foreground: re-assert
-    /// the target.
-    Reassert,
-    /// The user took the foreground himself: end the guard
-    /// and leave his choice alone.
-    EndUser,
-    /// The main window is back: the user's intent changed, end
-    /// the guard.
-    EndShown,
-    /// The re-assert cap is spent and the foreground is still
-    /// being taken: end the guard, conceding to the taker.
-    EndCap,
-}
-
-/// The guard's one reaction rule, applied to every foreground
-/// switch seen while a hand-off is guarded (hook events and
-/// the guard timer's polls alike — one code path). The inputs
-/// are the facts of the switch: whether the new foreground is
-/// the hand-off target, whether the main window is shown again
-/// (as the new foreground, or visible at all), how long before
-/// the switch the last user input was, and how many re-asserts
-/// the guard has already spent. The order is the priority: the
-/// target holding is always fine; the main window coming back
-/// outranks the input reading (coming back to this app is the
-/// user's intent whatever the gap says); fresh input outranks
-/// the cap (the user outranks the guard's bookkeeping); and a
-/// switch with no fresh input behind it is a programmatic
-/// theft, re-asserted until the cap is spent.
-#[allow(dead_code)] // Used by the Windows guard; tests cover it everywhere.
-pub(crate) fn guard_reaction(
-    is_target: bool,
-    main_shown: bool,
-    input_delta_ms: u32,
-    reasserts: u32,
-) -> GuardReaction {
-    if is_target {
-        return GuardReaction::Keep;
-    }
-    if main_shown {
-        return GuardReaction::EndShown;
-    }
-    if input_delta_ms <= GUARD_FRESH_INPUT_MS {
-        return GuardReaction::EndUser;
-    }
-    if reasserts >= GUARD_MAX_REASSERTS {
-        return GuardReaction::EndCap;
-    }
-    GuardReaction::Reassert
-}
-
-/// Whether a hide may record a focus hand-off at all: the
-/// window being hidden must be the one holding the foreground.
-/// A close can also reach a background window — the taskbar
-/// thumbnail's close button is the common case — and hiding a
-/// window that is not the foreground moves nothing on screen,
-/// so raising the remembered window would tear the foreground
-/// away from the window the user is actually working in. The
-/// inputs are the current foreground window normalized to its
-/// root owner, and the main window's handle (0 while
-/// unpublished, which never holds the foreground for this
-/// purpose).
-#[allow(dead_code)] // Used by the Windows hide handler; tests cover it everywhere.
-pub(crate) fn we_hold_foreground(foreground_root: usize, main_hwnd: usize) -> bool {
-    main_hwnd != 0 && foreground_root == main_hwnd
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         activation_code, activation_fallback_needed, activation_from_code, activation_outcome,
-        decode_tray_callback, exit_wake, guard_reaction, in_frame_focus_needed, tray_anchor,
-        tray_event, tray_menu_action, we_hold_foreground, ActivationOutcome, ExitWake,
-        GuardReaction, TrayIntent, TrayMenuAction, ACTIVATION_NONE, GUARD_FRESH_INPUT_MS,
-        GUARD_MAX_REASSERTS, MENU_EXIT, MENU_SHOW,
+        decode_tray_callback, exit_wake, in_frame_focus_needed, tray_anchor, tray_event,
+        tray_menu_action, ActivationOutcome, ExitWake, TrayIntent, TrayMenuAction, ACTIVATION_NONE,
+        MENU_EXIT, MENU_SHOW,
     };
 
     #[test]
@@ -351,102 +255,6 @@ mod tests {
         // must never select the hand-off path.
         assert_eq!(exit_wake(false, false), ExitWake::Plain);
         assert_eq!(exit_wake(false, true), ExitWake::Plain);
-    }
-    #[test]
-    fn handoff_requires_the_main_window_to_hold_the_foreground() {
-        // The ordinary close: the user is looking at this
-        // window, it is the foreground, and the hand-off may
-        // give the foreground back.
-        assert!(we_hold_foreground(0x100, 0x100));
-        // The background close (taskbar thumbnail × while
-        // working in another window): the foreground is the
-        // other window, and nothing may be recorded.
-        assert!(!we_hold_foreground(0x200, 0x100));
-        // No foreground window at all: nothing to hand back.
-        assert!(!we_hold_foreground(0, 0x100));
-        // The main handle is not published yet: never treated
-        // as holding the foreground, whatever the OS reports.
-        assert!(!we_hold_foreground(0x100, 0));
-        assert!(!we_hold_foreground(0, 0));
-    }
-    #[test]
-    fn guard_keeps_watching_while_the_target_holds() {
-        // The target in the foreground is the state the guard
-        // exists to protect: nothing about it ends or spends
-        // anything — not even a spent cap or a fresh-input
-        // reading (the user clicking the target window itself
-        // is not a theft).
-        assert_eq!(guard_reaction(true, false, 10_000, 0), GuardReaction::Keep);
-        assert_eq!(
-            guard_reaction(true, false, 0, GUARD_MAX_REASSERTS),
-            GuardReaction::Keep
-        );
-        assert_eq!(
-            guard_reaction(true, true, 0, GUARD_MAX_REASSERTS),
-            GuardReaction::Keep
-        );
-    }
-    #[test]
-    fn guard_ends_when_the_main_window_is_shown_again() {
-        // The user came back to this app: his intent changed,
-        // and the guard ends whatever the other readings say —
-        // shown outranks even a fresh-input reading.
-        assert_eq!(
-            guard_reaction(false, true, 10_000, 0),
-            GuardReaction::EndShown
-        );
-        assert_eq!(guard_reaction(false, true, 0, 0), GuardReaction::EndShown);
-        assert_eq!(
-            guard_reaction(false, true, 10_000, GUARD_MAX_REASSERTS),
-            GuardReaction::EndShown
-        );
-    }
-    #[test]
-    fn guard_yields_to_fresh_user_input() {
-        // A switch within the fresh-input window of the last
-        // input is the user taking the foreground himself; the
-        // boundary itself counts as fresh. Fresh input also
-        // outranks the cap: the user outranks the guard's
-        // bookkeeping.
-        assert_eq!(guard_reaction(false, false, 0, 0), GuardReaction::EndUser);
-        assert_eq!(
-            guard_reaction(false, false, GUARD_FRESH_INPUT_MS, 0),
-            GuardReaction::EndUser
-        );
-        assert_eq!(
-            guard_reaction(false, false, 0, GUARD_MAX_REASSERTS),
-            GuardReaction::EndUser
-        );
-    }
-    #[test]
-    fn guard_reasserts_programmatic_theft_up_to_the_cap() {
-        // No fresh input behind the switch: a programmatic
-        // theft, re-asserted — from just past the fresh-input
-        // boundary up to the last re-assert the cap allows.
-        assert_eq!(
-            guard_reaction(false, false, GUARD_FRESH_INPUT_MS + 1, 0),
-            GuardReaction::Reassert
-        );
-        assert_eq!(
-            guard_reaction(false, false, 10_000, GUARD_MAX_REASSERTS - 1),
-            GuardReaction::Reassert
-        );
-        // A failed input read (u32::MAX) is "no recent input",
-        // never a reason to yield.
-        assert_eq!(
-            guard_reaction(false, false, u32::MAX, 0),
-            GuardReaction::Reassert
-        );
-        // The cap spent, the foreground still being taken: the
-        // guard concedes to the taker instead of fighting on.
-        assert_eq!(
-            guard_reaction(false, false, 10_000, GUARD_MAX_REASSERTS),
-            GuardReaction::EndCap
-        );
-        assert_eq!(
-            guard_reaction(false, false, u32::MAX, GUARD_MAX_REASSERTS),
-            GuardReaction::EndCap
-        );
     }
     #[test]
     fn activation_fallback_runs_only_after_a_denial() {

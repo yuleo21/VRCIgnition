@@ -1,67 +1,15 @@
 //! The Windows tray thread and its Win32 calls: the hidden
 //! top-level window, the icon, the foreground hook, activation,
-//! the foreground hand-off, and the hidden-exit wake. Decisions
-//! live in logic.rs and foreground.rs; this file gathers facts
-//! and carries the decisions out.
+//! and the hidden-exit wake. Decisions live in logic.rs and
+//! foreground.rs; this file gathers facts and carries the
+//! decisions out.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use super::foreground::*;
 use super::logic::*;
-use super::{PendingHandoff, TrayChannel};
-
-/// Records a pending focus hand-off for the tray thread and
-/// posts it the hand-off message. Called from the app's close
-/// handler in the frame that decided to hide. A hand-off is
-/// recorded only when the main window itself holds the
-/// foreground at this moment (see we_hold_foreground): a
-/// background close has no foreground to hand back, and raising
-/// the remembered window would steal the one the user is in.
-/// All this frame does is snapshot the pinned target and the
-/// hook-tracked history into the channel: the activation
-/// itself runs in the tray thread, after the queued
-/// Visible(false) has drained and the window is actually
-/// hidden (see perform_handoff), because an activation issued
-/// before the hide is overwritten when the hide lands and the
-/// OS runs its own foreground re-selection. The snapshot (not
-/// the live values) is what the tray thread works from: the
-/// hide itself fires a foreground event, to whatever window
-/// the OS picks, and that event must not become the target.
-#[cfg(windows)]
-pub(crate) fn request_foreground_handoff(channel: &TrayChannel) {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
-
-    // Only a window that holds the foreground hands it back.
-    // A background close (the taskbar thumbnail's ×, while the
-    // user works in another window) hides a window whose loss
-    // moves nothing; recording a hand-off here would raise the
-    // remembered window over the one in use.
-    let main = channel.main_hwnd.load(std::sync::atomic::Ordering::SeqCst);
-    let foreground_root = root_owner(unsafe { GetForegroundWindow() } as usize);
-    if !we_hold_foreground(foreground_root, main) {
-        return;
-    }
-
-    let pinned = channel.pinned_target.lock().map(|pin| *pin).unwrap_or(None);
-    let history = channel
-        .foreground_history
-        .lock()
-        .map(|history| history.snapshot())
-        .unwrap_or_default();
-    if let Ok(mut pending) = channel.pending_handoff.lock() {
-        *pending = Some(PendingHandoff { pinned, history });
-    }
-    let tray = channel.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst);
-    if tray == 0 {
-        // The hide decision required a live tray, so the handle
-        // is published by now; if it is somehow not, the pending
-        // snapshot stays in the channel and no hand-off runs.
-        return;
-    }
-    unsafe { PostMessageW(tray as HWND, MSG_TRAY_HANDOFF, 0, 0) };
-}
+use super::TrayChannel;
 
 #[cfg(windows)]
 pub struct TrayIcon {
@@ -86,11 +34,6 @@ struct TrayShared {
     // Tray failures (a failed registration, a failed hook
     // install) are pushed here.
     logger: crate::logger::Logger,
-    // The post-hand-off foreground guard (see HandoffGuard). Both
-    // writers — the hook callback, which queues events, and the
-    // window proc, which runs the reactions and the deadline —
-    // reach it through here, and both run on the tray thread.
-    guard: std::sync::Mutex<GuardShared>,
     // The foreground hook's handle (HWINEVENTHOOK as usize, 0
     // while none is installed), behind a lock because the
     // install can happen after the thread starts: a tray
@@ -122,32 +65,6 @@ impl TrayShared {
     }
 }
 
-/// The tray thread's post-hand-off guard state: the active
-/// guard, if any, and the foreground switches the hook callback
-/// has queued for the window proc since the guard started. The
-/// queue is the hand-off between the callback (which never calls
-/// focus APIs) and the proc (which owns the reactions).
-#[cfg(windows)]
-#[derive(Default)]
-struct GuardShared {
-    active: Option<HandoffGuard>,
-    events: std::collections::VecDeque<(usize, u32)>,
-}
-
-/// One running guard over a completed hand-off: the window the
-/// foreground was handed to, and what the guard needs to watch
-/// it — when it started (a GetTickCount reading, the same clock
-/// the hook's event times and GetLastInputInfo use), how many
-/// re-asserts it has spent, and the last foreground it knows
-/// of (so the guard timer only reports real changes).
-#[cfg(windows)]
-struct HandoffGuard {
-    target: usize,
-    started_tick: u32,
-    reasserts: u32,
-    last_foreground: usize,
-}
-
 #[cfg(windows)]
 impl TrayIcon {
     pub fn spawn(
@@ -177,7 +94,6 @@ impl TrayIcon {
             ctx: std::sync::Mutex::new(ctx),
             channel,
             logger,
-            guard: std::sync::Mutex::new(GuardShared::default()),
             fg_hook: std::sync::Mutex::new(0),
         });
         let shared_ptr = Box::into_raw(shared) as usize;
@@ -199,9 +115,9 @@ impl TrayIcon {
     }
 
     /// Whether the tray thread is still running its message loop.
-    /// The app consults this before hiding the window into the tray:
+    /// The app consults this before closing into background mode:
     /// a thread that ended after a successful start took the icon
-    /// with it, and hiding then would leave no way back.
+    /// with it, and backgrounding then would leave no way back.
     pub fn is_alive(&self) -> bool {
         self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
@@ -503,7 +419,7 @@ unsafe extern "system" fn foreground_event_proc(
     id_object: i32,
     id_child: i32,
     _event_thread: u32,
-    event_time: u32,
+    _event_time: u32,
 ) {
     // OBJID_WINDOW with child 0: only the window-level event for
     // the window itself names the window the user is now on
@@ -524,31 +440,6 @@ unsafe extern "system" fn foreground_event_proc(
     let shared = unsafe { &*(ptr as *const TrayShared) };
     let channel = &shared.channel;
     let fg = hwnd as usize;
-    // While a hand-off guard is running, every foreground switch
-    // is also a guard event. The callback only queues it, with
-    // the switch's own tick (the same clock GetLastInputInfo
-    // reports on, so the window proc can measure the gap to the
-    // last input); the reactions run in the window proc, which
-    // owns every focus call this thread makes. This goes before
-    // the pin branch below so a switch TO the main window — the
-    // guard's "user came back" signal — is queued too.
-    if let Ok(mut guard) = shared.guard.lock() {
-        if guard.active.is_some() {
-            guard.events.push_back((fg, event_time));
-            drop(guard);
-            let tray = channel.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst);
-            if tray != 0 {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        tray as windows_sys::Win32::Foundation::HWND,
-                        MSG_TRAY_GUARD_CHECK,
-                        0,
-                        0,
-                    )
-                };
-            }
-        }
-    }
     let main = channel.main_hwnd.load(std::sync::atomic::Ordering::SeqCst);
     if main != 0 && fg == main {
         // Our window just became the foreground: pin the window
@@ -578,10 +469,6 @@ unsafe extern "system" fn foreground_event_proc(
 const TRAY_CALLBACK: u32 = 0x8000 + 1; // WM_APP + 1
 #[cfg(windows)]
 const MSG_TRAY_SHUTDOWN: u32 = 0x8000 + 2; // WM_APP + 2
-#[cfg(windows)]
-const MSG_TRAY_HANDOFF: u32 = 0x8000 + 3; // WM_APP + 3
-#[cfg(windows)]
-const MSG_TRAY_GUARD_CHECK: u32 = 0x8000 + 4; // WM_APP + 4
 /// Posted by the app when a background phase starts: the tray
 /// drops the window context it retained (see TrayShared.ctx).
 /// The Win32 wake carries Show/Exit delivery from then on, as
@@ -590,15 +477,10 @@ const MSG_TRAY_GUARD_CHECK: u32 = 0x8000 + 4; // WM_APP + 4
 const MSG_TRAY_RELEASE_CTX: u32 = 0x8000 + 5; // WM_APP + 5
 /// Posted by the app when a window is attached for a tray that
 /// was spawned without one (a --headless start): the tray
-/// installs the foreground hook it skipped at spawn, so a later
-/// hide gets its focus hand-off like a GUI-started tray's.
+/// installs the foreground hook it skipped at spawn, so the
+/// foreground history is tracked like a GUI-started tray's.
 #[cfg(windows)]
 const MSG_TRAY_WINDOW_AVAILABLE: u32 = 0x8000 + 6; // WM_APP + 6
-/// The tray window's timer while a hand-off guard runs: it
-/// enforces the guard's deadline and polls for changes the
-/// hook missed (see guard_on_timer).
-#[cfg(windows)]
-const GUARD_TIMER_ID: usize = 1;
 /// The tray window's one-shot timer for the single retry of a
 /// failed TaskbarCreated re-registration (see tray_wnd_proc).
 #[cfg(windows)]
@@ -609,8 +491,6 @@ const TRAY_REREGISTER_TIMER_ID: usize = 2;
 /// reported to the app promptly.
 #[cfg(windows)]
 const TRAY_REREGISTER_DELAY_MS: u32 = 500;
-#[cfg(windows)]
-const GUARD_TIMER_MS: u32 = 100;
 #[cfg(windows)]
 const TRAY_UID: u32 = 1;
 #[allow(dead_code)] // Used by the Windows menu code; tests cover them everywhere.
@@ -893,25 +773,6 @@ fn tray_wnd_proc(
             }
             0
         }
-        m if m == MSG_TRAY_HANDOFF => {
-            // Posted by the app at a hide decision, with the
-            // history snapshot already stored in the channel. The
-            // activation runs here, on this thread, after the
-            // window has actually hidden (see perform_handoff).
-            if let Some(shared) = unsafe { shared_ptr.as_ref() } {
-                perform_handoff(shared, hwnd);
-            }
-            0
-        }
-        m if m == MSG_TRAY_GUARD_CHECK => {
-            // Posted by the hook callback for every foreground
-            // switch it queued while a hand-off guard runs. The
-            // reactions run here (see process_guard_events).
-            if let Some(shared) = unsafe { shared_ptr.as_ref() } {
-                process_guard_events(shared, hwnd);
-            }
-            0
-        }
         m if m == MSG_TRAY_RELEASE_CTX => {
             // A background phase started: drop the retained window
             // context so its allocations go with the window (see
@@ -925,20 +786,11 @@ fn tray_wnd_proc(
         m if m == MSG_TRAY_WINDOW_AVAILABLE => {
             // A window was attached for a tray spawned without
             // one: install the foreground hook the spawn skipped,
-            // so a hide of this window hands focus back like a
-            // GUI-started tray's does. A no-op when the hook is
+            // so the foreground history is tracked like a
+            // GUI-started tray's. A no-op when the hook is
             // already installed.
             if let Some(shared) = unsafe { shared_ptr.as_ref() } {
                 install_foreground_hook(shared, shared_ptr as usize);
-            }
-            0
-        }
-        m if m == WM_TIMER && wparam == GUARD_TIMER_ID => {
-            // The guard's clock: deadline enforcement and the
-            // poll for changes the hook missed (see
-            // guard_on_timer).
-            if let Some(shared) = unsafe { shared_ptr.as_ref() } {
-                guard_on_timer(shared, hwnd);
             }
             0
         }
@@ -1086,13 +938,8 @@ fn request_exit(shared: &TrayShared) {
 /// thread: Setup's exit request (see instance.rs). It runs the
 /// same request_exit the tray menu uses — the flag, the wake
 /// chosen by the window's state, the latch verification — on a
-/// throwaway TrayShared: the context, channel and logger are the
-/// app's own, and the hand-off guard is a fresh, always idle one.
-/// The guard is the one part not shared with a running tray
-/// thread: that thread's guard cannot be ended from here, and a
-/// guard left over from a hide aims at the same remembered
-/// window the exit activates, so the two do not fight over the
-/// foreground in practice.
+/// throwaway TrayShared carrying the app's own context, channel
+/// and logger.
 #[cfg(windows)]
 pub(crate) fn request_exit_installer(
     channel: &Arc<TrayChannel>,
@@ -1103,13 +950,12 @@ pub(crate) fn request_exit_installer(
         ctx: std::sync::Mutex::new(ctx),
         channel: Arc::clone(channel),
         logger: logger.clone(),
-        guard: std::sync::Mutex::new(GuardShared::default()),
         fg_hook: std::sync::Mutex::new(0),
     };
     request_exit(&shared);
 }
 
-/// A tray Exit picked while the window is hidden into the tray:
+/// A tray Exit picked while the window exists but is hidden:
 /// the whole exit foreground sequence, run here in the menu
 /// pick's dispatch, with no round trip to the app. Splitting
 /// the sequence across the two threads would deadlock: the
@@ -1118,25 +964,22 @@ pub(crate) fn request_exit_installer(
 /// confirmation would pump none. Here
 /// the order is chosen so nothing can starve:
 ///
-/// 1. A guard still running from the hide hand-off is ended
-///    (superseded-by-exit), so it cannot re-assert its target
-///    over this activation.
-/// 2. The candidates — the pinned target, then the history —
+/// 1. The candidates — the pinned target, then the history —
 ///    are snapshotted from the channel, and the pin is
-///    consumed, exactly as the hide hand-off takes them.
-/// 3. The first live, still-eligible candidate is activated
+///    consumed.
+/// 2. The first live, still-eligible candidate is activated
 ///    with raise_foreground, now, while the menu pick's
 ///    foreground right is fresh and before the main window is
 ///    shown at all — so nothing the exit does afterwards can
 ///    take the foreground away from it.
-/// 4. The app is woken with the no-flash wake (see
+/// 3. The app is woken with the no-flash wake (see
 ///    wake_main_window_offscreen): the window becomes visible
 ///    to the window manager off-screen and without activation,
 ///    so the pass that latches the exit runs, but the user
 ///    never sees the window and it never becomes the
 ///    foreground — it is destroyed, later, as a non-foreground
 ///    window, and the OS runs no re-selection over step 3.
-/// 5. The wake is verified, not trusted: the app sets the
+/// 4. The wake is verified, not trusted: the app sets the
 ///    channel's exit_latched flag in the frame that latches
 ///    the exit, and this thread polls it — holding no lock,
 ///    only loading an atomic between sleeps — for up to
@@ -1150,24 +993,10 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
 
     let logger = &shared.logger;
     let channel = &shared.channel;
-    // Step 1: end a running guard: its re-asserts are aimed
-    // at the hide's landing and would fight this activation.
-    let guard_running = shared
-        .guard
-        .lock()
-        .map(|guard| guard.active.is_some())
-        .unwrap_or(false);
-    if guard_running {
-        end_guard(
-            shared,
-            channel.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND,
-        );
-    }
-    // Step 2: snapshot the candidates from the channel. The
-    // pin is consumed (cleared) as the hide hand-off consumes
-    // it, so it is used exactly once. Both locks are released
+    // Step 1: snapshot the candidates from the channel. The
+    // pin is consumed (cleared), so it is used exactly once. Both locks are released
     // before anything below runs — in particular before the
-    // verification wait in step 5.
+    // verification wait in step 4.
     let pinned = channel
         .pinned_target
         .lock()
@@ -1178,7 +1007,7 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
         .lock()
         .map(|history| history.snapshot())
         .unwrap_or_default();
-    // Step 3: activate the first live, still-eligible
+    // Step 2: activate the first live, still-eligible
     // candidate. With no candidates, or none still usable, the
     // exit proceeds without a named successor and the OS
     // default applies — but the no-flash wake below still
@@ -1187,10 +1016,10 @@ fn exit_from_hidden(shared: &TrayShared, main: usize) {
     if let Some(target) = pick_live_target(&candidates) {
         raise_foreground(target as HWND);
     }
-    // Step 4: the no-flash wake. It returns the window's
+    // Step 3: the no-flash wake. It returns the window's
     // original position so the fallback can restore it.
     let origin = wake_main_window_offscreen(shared, main);
-    // Step 5: verify the app latched the exit. The poll holds
+    // Step 4: verify the app latched the exit. The poll holds
     // no lock: the body only loads the flag and sleeps, so
     // neither side blocks the other — the wake above is
     // asynchronous and this wait holds nothing.
@@ -1358,8 +1187,8 @@ fn activate_main_window(shared: &TrayShared) -> ActivationOutcome {
 /// thread's input queue to the current foreground window's
 /// thread, retry under its right, detach. Shared by
 /// activate_main_window (raising our own window for a Show) and
-/// perform_handoff (handing the foreground to the remembered
-/// window after a hide), which face the same permission rules.
+/// the hidden exit (handing the foreground to the remembered
+/// window), which face the same permission rules.
 #[cfg(windows)]
 fn raise_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> ActivationOutcome {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -1393,7 +1222,7 @@ fn raise_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> ActivationOut
     }
 }
 
-/// The candidate a hand-off activates: the first that still
+/// The candidate a foreground hand-off activates: the first that still
 /// exists AND still passes the eligibility test, preferring a
 /// non-minimized window over a minimized one (see
 /// preferred_handoff_candidate). A window recorded while it
@@ -1416,333 +1245,6 @@ fn pick_live_target(candidates: &[usize]) -> Option<usize> {
         }
     }
     preferred_handoff_candidate(&live)
-}
-
-/// Runs a pending focus hand-off recorded by the app at a hide
-/// decision (see request_foreground_handoff): waits until the
-/// main window is actually hidden, then activates the snapshot's
-/// first candidate — pinned target, then history — that still
-/// exists and still passes the eligibility test, through
-/// raise_foreground. Running after the hide is the point — an
-/// activation issued before it is overwritten when the hide
-/// lands and the OS runs its own foreground re-selection.
-/// Taking the snapshot consumes the pin: the
-/// channel's pinned target is cleared here whatever the outcome,
-/// so a later hide without an intervening activation of the main
-/// window falls back to the live history head instead of reusing
-/// a stale pin.
-///
-/// The activation is not the end of the hand-off: it starts the
-/// guard (see guard_on_event), which watches the landing for up
-/// to GUARD_WINDOW_MS from this thread's message loop and
-/// re-asserts the target when something takes the foreground
-/// without the user's input behind it. The old design watched
-/// the landing from inside this function for about 200 ms —
-/// which also blocked this thread's loop — and the real-machine
-/// log showed the foreground being taken seconds after that
-/// watch ended, with no input at all. If the initial attempt
-/// did not land, one settle re-assert runs here, before the
-/// guard starts, exactly as that old watch did; everything
-/// after it goes through the guard's one reaction rule.
-#[cfg(windows)]
-fn perform_handoff(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWND) {
-    use std::time::Duration;
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsWindowVisible, SetTimer,
-    };
-
-    let channel = &shared.channel;
-    let pending = channel
-        .pending_handoff
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    let Some(pending) = pending else {
-        return;
-    };
-    // The snapshot carried the pin out of the channel; clear the
-    // channel's copy so it is used exactly once.
-    if let Ok(mut pin) = channel.pinned_target.lock() {
-        *pin = None;
-    }
-    let candidates = handoff_candidates(pending.pinned, &pending.history);
-    if candidates.is_empty() {
-        return;
-    }
-    let main = channel.main_hwnd.load(std::sync::atomic::Ordering::SeqCst);
-    if main == 0 {
-        return;
-    }
-    // The hide was decided in the app's frame and lands when that
-    // frame drains; this message can be processed before that, so
-    // wait for the window to actually become invisible first
-    // (bounded, so a hide that never lands cannot wedge this
-    // thread's loop).
-    let mut hidden = false;
-    for _ in 0..100 {
-        if unsafe { IsWindowVisible(main as HWND) } == 0 {
-            hidden = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !hidden {
-        return;
-    }
-    // The first candidate that still exists AND still passes
-    // the eligibility test is the target (see pick_live_target).
-    let Some(target) = pick_live_target(&candidates) else {
-        return;
-    };
-    raise_foreground(target as HWND);
-    let mut now = unsafe { GetForegroundWindow() } as usize;
-    // The settle re-assert, folded into the guard as its first
-    // phase: if the initial attempt did not leave the target in
-    // the foreground, assert it once more now, before the guard
-    // starts. It counts as the
-    // guard's first re-assert, and it is not run through the
-    // reaction rule: there is no switch to judge yet, only a
-    // landing that has not happened.
-    let mut reasserts = 0;
-    if now != target {
-        raise_foreground(target as HWND);
-        reasserts = 1;
-        now = unsafe { GetForegroundWindow() } as usize;
-    }
-    // The guard starts here and runs from this thread's message
-    // loop (hook events, plus the timer below for the deadline),
-    // so this function returns and the loop pumps again. A guard
-    // cannot still be running in practice — a new hide requires
-    // the window to have been shown again, which ends a guard —
-    // but a leftover is ended rather than overwritten silently:
-    // its queued events belong to that landing.
-    if let Ok(mut guard) = shared.guard.lock() {
-        guard.active.take();
-        guard.events.clear();
-        guard.active = Some(HandoffGuard {
-            target,
-            started_tick: unsafe { GetTickCount() },
-            reasserts,
-            last_foreground: now,
-        });
-    }
-    unsafe { SetTimer(tray_hwnd, GUARD_TIMER_ID, GUARD_TIMER_MS, None) };
-}
-
-/// The root owner window of a window, the same normalization
-/// the foreground history applies: an owned dialog that takes
-/// the foreground stands for the window that owns it, so the
-/// guard compares root windows against the hand-off target.
-#[cfg(windows)]
-fn root_owner(hwnd: usize) -> usize {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOTOWNER};
-
-    if hwnd == 0 {
-        return 0;
-    }
-    let root = unsafe { GetAncestor(hwnd as HWND, GA_ROOTOWNER) };
-    if root.is_null() {
-        hwnd
-    } else {
-        root as usize
-    }
-}
-
-/// The gap between a foreground switch and the last user input
-/// before it, in milliseconds — the guard's test for "the user
-/// did this himself". Both readings are tick counts: the hook's
-/// event time and GetLastInputInfo's dwTime. Input that came
-/// after the switch (the gap would be negative) reads as no
-/// gap: the user is active now, and the guard yields to him the
-/// same way. A failed read counts as no recent input at all;
-/// the call only fails on a wrong struct size, which the
-/// constant size here rules out in practice.
-#[cfg(windows)]
-fn input_delta_ms(event_tick: u32) -> u32 {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-
-    let mut info = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    if unsafe { GetLastInputInfo(&mut info) } == 0 {
-        return u32::MAX;
-    }
-    let delta = event_tick.wrapping_sub(info.dwTime) as i32;
-    if delta < 0 {
-        0
-    } else {
-        delta as u32
-    }
-}
-
-/// Runs the guard reactions for the foreground switches the
-/// hook callback queued (see MSG_TRAY_GUARD_CHECK). Events are
-/// taken one at a time, in the order the OS reported them; a
-/// reaction can end the guard, after which the rest of the
-/// queue is moot and dropped.
-#[cfg(windows)]
-fn process_guard_events(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWND) {
-    loop {
-        let event = {
-            let Ok(mut guard) = shared.guard.lock() else {
-                return;
-            };
-            if guard.active.is_none() {
-                guard.events.clear();
-                return;
-            }
-            guard.events.pop_front()
-        };
-        let Some((fg, event_tick)) = event else {
-            return;
-        };
-        guard_on_event(shared, tray_hwnd, fg, event_tick);
-    }
-}
-
-/// One foreground switch under the guard, judged by the one
-/// reaction rule (guard_reaction) and acted on here, in the
-/// window proc: kept, re-asserted against, or taken as the
-/// guard's end. Switches from before the hand-off landed are
-/// the world the initial attempt already answered — they queue
-/// while perform_handoff is still running, because the hook's
-/// delivery waits for this thread's loop — so they change
-/// nothing.
-#[cfg(windows)]
-fn guard_on_event(
-    shared: &TrayShared,
-    tray_hwnd: windows_sys::Win32::Foundation::HWND,
-    fg: usize,
-    event_tick: u32,
-) {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
-
-    let (target, started_tick, reasserts) = {
-        let Ok(guard) = shared.guard.lock() else {
-            return;
-        };
-        let Some(active) = guard.active.as_ref() else {
-            return;
-        };
-        (active.target, active.started_tick, active.reasserts)
-    };
-    // A switch timestamped before the hand-off landed belongs
-    // to the world the initial attempt already answered.
-    if (event_tick.wrapping_sub(started_tick) as i32) < 0 {
-        return;
-    }
-    let main = shared
-        .channel
-        .main_hwnd
-        .load(std::sync::atomic::Ordering::SeqCst);
-    let root = root_owner(fg);
-    let is_target = fg == target || root == target;
-    let main_shown =
-        main != 0 && (fg == main || root == main || unsafe { IsWindowVisible(main as HWND) } != 0);
-    let delta = input_delta_ms(event_tick);
-    let reaction = guard_reaction(is_target, main_shown, delta, reasserts);
-    if let Ok(mut guard) = shared.guard.lock() {
-        if let Some(active) = guard.active.as_mut() {
-            active.last_foreground = fg;
-        }
-    }
-    match reaction {
-        GuardReaction::Keep => {}
-        GuardReaction::Reassert => {
-            {
-                let Ok(mut guard) = shared.guard.lock() else {
-                    return;
-                };
-                let Some(active) = guard.active.as_mut() else {
-                    return;
-                };
-                active.reasserts += 1;
-            }
-            raise_foreground(target as HWND);
-            let now = unsafe { GetForegroundWindow() } as usize;
-            if let Ok(mut guard) = shared.guard.lock() {
-                if let Some(active) = guard.active.as_mut() {
-                    active.last_foreground = now;
-                }
-            }
-        }
-        GuardReaction::EndUser | GuardReaction::EndShown | GuardReaction::EndCap => {
-            end_guard(shared, tray_hwnd);
-        }
-    }
-}
-
-/// The guard's clock (GUARD_TIMER_MS while a guard runs):
-/// notices the main window coming back even when that produced
-/// no foreground switch of its own, runs a foreground change
-/// the hook has not delivered yet through the same reaction
-/// path as a hook event, and enforces the deadline — at
-/// GUARD_WINDOW_MS the guard ends, whether the target still
-/// holds the foreground or not.
-#[cfg(windows)]
-fn guard_on_timer(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsWindowVisible, KillTimer,
-    };
-
-    let (started_tick, last_foreground) = {
-        let Ok(guard) = shared.guard.lock() else {
-            return;
-        };
-        let Some(active) = guard.active.as_ref() else {
-            // No guard: a leftover tick (the guard ended between
-            // ticks) — stop the timer and go.
-            unsafe { KillTimer(tray_hwnd, GUARD_TIMER_ID) };
-            return;
-        };
-        (active.started_tick, active.last_foreground)
-    };
-    let main = shared
-        .channel
-        .main_hwnd
-        .load(std::sync::atomic::Ordering::SeqCst);
-    if main != 0 && unsafe { IsWindowVisible(main as HWND) } != 0 {
-        end_guard(shared, tray_hwnd);
-        return;
-    }
-    let now_tick = unsafe { GetTickCount() };
-    let now_fg = unsafe { GetForegroundWindow() } as usize;
-    if now_fg != last_foreground {
-        guard_on_event(shared, tray_hwnd, now_fg, now_tick);
-    }
-    // The event may have ended the guard; the deadline applies
-    // only to one still running.
-    let still_active = shared
-        .guard
-        .lock()
-        .map(|guard| guard.active.is_some())
-        .unwrap_or(false);
-    if still_active && now_tick.wrapping_sub(started_tick) >= GUARD_WINDOW_MS {
-        end_guard(shared, tray_hwnd);
-    }
-}
-
-/// Ends the guard: takes the state out and stops the deadline
-/// timer. Why it ended (the target held to the deadline, the
-/// user took the foreground, the main window came back, the
-/// re-assert cap was spent, or a hand-off or exit superseded
-/// it) is the callers' business; the state does not record it.
-#[cfg(windows)]
-fn end_guard(shared: &TrayShared, tray_hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
-
-    if let Ok(mut guard) = shared.guard.lock() {
-        guard.events.clear();
-        guard.active.take();
-    }
-    unsafe { KillTimer(tray_hwnd, GUARD_TIMER_ID) };
 }
 
 /// Wakes the main window for a tray Exit with plain Win32 calls,
