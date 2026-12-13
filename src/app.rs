@@ -2331,6 +2331,7 @@ impl OscRelayApp {
         // next to the at-close reading.
         let entered_at = Instant::now();
         let mut settled_memory_logged = false;
+        let mut last_memory_release_at = Instant::now();
         loop {
             let exit_requested = crate::instance::exit_request_is_signaled()
                 || self.tray_channel.exit_requested.load(Ordering::SeqCst);
@@ -2348,6 +2349,19 @@ impl OscRelayApp {
                 settled_memory_logged = true;
                 platform::release_unused_memory();
                 self.log_memory("log.app.memory_when_background_settled");
+            }
+            // The loop's own work faults pages back in over time
+            // (the watcher snapshot, the automation frame, the
+            // exit poll touch live objects scattered across the
+            // window phase's heap), so the working set regrows
+            // from the settled reading toward the GUI footprint
+            // while the process sits in the tray. Hand the pages
+            // back periodically: the diagnostic line logs the
+            // regrown size first, so the log shows both numbers.
+            if last_memory_release_at.elapsed() >= Duration::from_secs(30) {
+                last_memory_release_at = Instant::now();
+                self.log_memory("log.app.memory_background_periodic");
+                platform::release_unused_memory();
             }
 
             let status = self.watcher.status();

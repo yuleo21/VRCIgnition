@@ -270,6 +270,7 @@ pub const KEYS: &[&str] = &[
     "log.app.memory",
     "log.app.memory_when_background",
     "log.app.memory_when_background_settled",
+    "log.app.memory_background_periodic",
     "log.app.tray_notice",
     "log.app.tray_notice_skipped",
     "log.app.trigger_delayed",
