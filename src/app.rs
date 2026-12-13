@@ -243,13 +243,6 @@ pub struct OscRelayApp {
     // and by the self-update hand-off, so the close handler knows
     // the close now reaching it is a real exit, not a hide.
     allow_exit: bool,
-    // True while the main window is hidden into the tray: set by the
-    // close handler when it hides the window, cleared when the
-    // window is shown again (the tray Show poll, or the tray-lost
-    // recovery in update()). If the tray thread dies while this is
-    // set, update() shows the window again, so the app is never left
-    // running with no way to reach it.
-    window_hidden: bool,
     pending_conflict: Option<PortConflict>,
     fallback_ephemeral_port: Option<u16>,
     // The app rows whose Details sections are open: each row
@@ -324,8 +317,6 @@ pub struct OscRelayApp {
     // destination keeps its resolved address instead of dropping
     // packets until a rebuild re-resolves it.
     synced_target_keys: Vec<(String, u16)>,
-    // The "minimized to tray" log notice is shown once per run.
-    tray_hide_notice_logged: bool,
     // Whether the first-run tray notice balloon is still owed
     // (decided from the loaded config in new(); see
     // tray_notice_pending). Runtime-only: the persisted record
@@ -602,7 +593,6 @@ impl OscRelayApp {
             tray: None,
             tray_channel: Arc::new(TrayChannel::new()),
             allow_exit: false,
-            window_hidden: false,
             pending_conflict: None,
             fallback_ephemeral_port: None,
             expanded_destinations: HashSet::new(),
@@ -626,7 +616,6 @@ impl OscRelayApp {
             runtime_stopped: false,
             pending_profile_start_ids: std::collections::VecDeque::new(),
             synced_target_keys,
-            tray_hide_notice_logged: false,
             tray_notice_pending: notice_pending,
             relay_start_mark: None,
             relay_rx_hint_done: false,
@@ -2637,7 +2626,7 @@ fn clamp_side_column_width(width: f32, available_width: f32) -> f32 {
     )
 }
 
-fn close_should_hide(minimize_to_tray: bool, tray_alive: bool, allow_exit: bool) -> bool {
+fn close_goes_to_background(minimize_to_tray: bool, tray_alive: bool, allow_exit: bool) -> bool {
     minimize_to_tray && tray_alive && !allow_exit
 }
 
@@ -2780,7 +2769,6 @@ impl OscRelayApp {
             .show_requested
             .swap(false, Ordering::SeqCst)
         {
-            self.window_hidden = false;
             self.logger.set_repaint_enabled(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             // The tray thread already unhid the window and tried
@@ -2802,17 +2790,18 @@ impl OscRelayApp {
             }
         }
 
-        // If the tray was lost after a successful start — its thread
-        // ended, or the thread survived an Explorer restart but the
-        // icon's re-registration failed — the icon is gone. Drop the
-        // handle so the close handling below treats the tray as
-        // absent (closing exits as usual), log the loss, and bring
-        // the window back if it was hidden into the tray: the app
-        // must never be left running with no way to reach or quit
-        // it. A thread that is still running is shut down properly
-        // rather than left orphaned without its icon. Runs once;
-        // the dropped handle keeps it from repeating on later
-        // frames.
+        // If the tray was lost after a successful start — its
+        // thread ended, or the thread survived an Explorer
+        // restart but the icon's re-registration failed — the
+        // icon is gone. Drop the handle so the close handling
+        // below treats the tray as absent (closing exits as
+        // usual) and log the loss. The window itself is never
+        // hidden into the tray (a close destroys it into a
+        // background phase), so there is nothing to bring
+        // back. A thread that is still running is shut down
+        // properly rather than left orphaned without its icon.
+        // Runs once; the dropped handle keeps it from
+        // repeating on later frames.
         if self.tray.is_some() && !self.tray_available() {
             if let Some(tray) = self.tray.take() {
                 if tray.is_alive() {
@@ -2820,12 +2809,6 @@ impl OscRelayApp {
                 }
             }
             self.logger.push(i18n::t("log.app.tray_lost"));
-            if self.window_hidden {
-                self.window_hidden = false;
-                self.logger.set_repaint_enabled(true);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
         }
 
         // The one watcher snapshot for this pass: the close
@@ -2834,81 +2817,37 @@ impl OscRelayApp {
         let status = self.watcher.status();
         self.frame_hmd_status = Arc::clone(&status);
 
-        // The close decision (see close_should_hide): with
-        // minimize-to-tray on and a live tray, a close keeps the
-        // process running. While a delayed action is pending it
-        // takes the established tray hide — the hidden window's
-        // throttled logic passes keep the scheduler's state, so
-        // the pending actions are not interrupted. Otherwise the
-        // close proceeds and destroys the window, and this same
-        // process continues in a background phase (run_background);
-        // on_window_exit only flushes the config save for it. A
-        // tray-menu Exit has allow_exit latched above and remains
-        // a real exit; without a live tray there is nothing to
-        // bring the window back or quit from, so the close exits
-        // as usual.
+        // The close decision (see close_goes_to_background):
+        // with minimize-to-tray on and a live tray, the close
+        // destroys the window and this same process continues
+        // in a background phase (run_background), which runs
+        // the same automation frame, delayed actions included,
+        // so nothing pending is interrupted and the window's
+        // memory is released instead of sitting hidden in the
+        // tray. A tray-menu Exit has allow_exit latched above
+        // and remains a real exit; without a live tray there
+        // is nothing to bring the window back or quit from,
+        // so the close exits as usual.
         if ctx.input(|i| i.viewport().close_requested()) {
             let allow_exit = self.allow_exit;
-            let hide = close_should_hide(
+            if close_goes_to_background(
                 self.config.minimize_to_tray,
                 self.tray_available(),
                 allow_exit,
-            );
-            if hide {
-                if self.trigger_scheduler.has_pending_actions() {
-                    self.logger.push(i18n::t("log.app.background_deferred"));
-                    // The window survives this path (hidden, not
-                    // destroyed), so nothing is released; the
-                    // reading is logged so the two close paths
-                    // can be told apart by their numbers as well
-                    // as their lines.
-                    self.log_memory("log.app.memory_when_tray_hide");
-                    #[cfg(windows)]
-                    crate::tray::request_foreground_handoff(&self.tray_channel);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    self.window_hidden = true;
-                    self.logger.set_repaint_enabled(false);
-                    if !self.tray_hide_notice_logged {
-                        self.tray_hide_notice_logged = true;
-                        self.logger.push(i18n::t("log.app.tray_hidden"));
-                    }
-                    // The first-run notice fires here, at the first
-                    // actual hide into the tray. (A close that goes
-                    // to a background phase shows it there instead;
-                    // see enter_background.) The flag is persisted
-                    // before the balloon is shown, so it fires at
-                    // most once.
-                    if self.tray_notice_pending {
-                        self.tray_notice_pending = false;
-                        self.config.tray_notice_shown = true;
-                        self.mark_config_dirty();
-                        if let Some(tray) = &self.tray {
-                            tray.show_balloon(
-                                i18n::t("tray.notice_title"),
-                                i18n::t("tray.notice_text"),
-                            );
-                        }
-                        self.logger.push_debug(i18n::t("log.app.tray_notice"));
-                    }
-                } else {
-                    // The close path polls at once, not on the
-                    // periodic poll's 250 ms cadence, so process
-                    // exits are on record before the window goes.
-                    // The close itself is not cancelled: the window
-                    // is destroyed and the process continues in the
-                    // background.
-                    self.refresh_cached_app_ports();
-                    self.last_poll_exits_at = Some(Instant::now());
-                    self.launcher.poll_exits(
-                        &self.logger,
-                        &status.vrchat_pids,
-                        status.vrchat_launch_busy(),
-                        self.config.listen_port,
-                        &self.cached_app_ports,
-                    );
-                    self.close_intent = CloseIntent::Background;
-                }
+            ) {
+                // The close path polls at once, not on the
+                // periodic poll's 250 ms cadence, so process
+                // exits are on record before the window goes.
+                self.refresh_cached_app_ports();
+                self.last_poll_exits_at = Some(Instant::now());
+                self.launcher.poll_exits(
+                    &self.logger,
+                    &status.vrchat_pids,
+                    status.vrchat_launch_busy(),
+                    self.config.listen_port,
+                    &self.cached_app_ports,
+                );
+                self.close_intent = CloseIntent::Background;
             }
         }
 
@@ -3583,14 +3522,14 @@ mod tests {
         // The full truth table of the close decision: hiding is the
         // one combination that keeps the app running, and a latched
         // exit must win over it from every state.
-        assert!(close_should_hide(true, true, false));
-        assert!(!close_should_hide(true, true, true)); // tray Exit latched
-        assert!(!close_should_hide(true, false, false)); // tray gone: no way back
-        assert!(!close_should_hide(false, true, false)); // minimize off
-        assert!(!close_should_hide(false, false, false));
-        assert!(!close_should_hide(false, false, true));
-        assert!(!close_should_hide(false, true, true));
-        assert!(!close_should_hide(true, false, true));
+        assert!(close_goes_to_background(true, true, false));
+        assert!(!close_goes_to_background(true, true, true)); // tray Exit latched
+        assert!(!close_goes_to_background(true, false, false)); // tray gone: no way back
+        assert!(!close_goes_to_background(false, true, false)); // minimize off
+        assert!(!close_goes_to_background(false, false, false));
+        assert!(!close_goes_to_background(false, false, true));
+        assert!(!close_goes_to_background(false, true, true));
+        assert!(!close_goes_to_background(true, false, true));
     }
 
     #[test]
