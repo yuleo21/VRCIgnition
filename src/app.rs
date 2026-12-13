@@ -2409,6 +2409,11 @@ impl OscRelayApp {
     /// events are polled by window frames, so it stays pending
     /// for the first window (see update_check_pending).
     fn enter_background(&mut self) {
+        // The GUI logic pass syncs the diagnostic-log flag from
+        // the config every frame; a --headless start never runs
+        // it, so sync here too or the background phase's
+        // diagnostic lines stay off for the whole run.
+        self.logger.set_debug_enabled(self.config.show_debug_log);
         self.logger.push(i18n::t("log.app.background_started"));
         // The window's resources are dropped by now (a close
         // released the retained contexts in on_window_exit, and
