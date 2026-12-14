@@ -500,6 +500,12 @@ pub struct AppConfig {
     pub auto_update_check: bool,
     #[serde(default)]
     pub last_update_check_unix: u64,
+    // The last failed check attempt: the automatic check waits
+    // out a shorter retry interval from it, so a failing check
+    // (a private repository, a rate-limited shared address)
+    // does not run on every window open.
+    #[serde(default)]
+    pub last_update_check_failed_unix: u64,
     #[serde(default)]
     pub dismissed_update_version: String,
     #[serde(default)]
@@ -687,6 +693,7 @@ impl Default for AppConfig {
             advertised_address_override: String::new(),
             auto_update_check: true,
             last_update_check_unix: 0,
+            last_update_check_failed_unix: 0,
             dismissed_update_version: String::new(),
             ui_language: String::new(),
             folders: Vec::new(),

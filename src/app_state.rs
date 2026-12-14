@@ -173,6 +173,7 @@ pub fn push_deleted(stack: &mut Vec<DeletedItem>, entry: DeletedItem) -> Option<
 pub fn history_key(config: &AppConfig) -> String {
     let mut config = config.clone();
     config.last_update_check_unix = 0;
+    config.last_update_check_failed_unix = 0;
     config.dismissed_update_version.clear();
     config.tray_notice_shown = false;
     config.tray_close_default_migrated = false;

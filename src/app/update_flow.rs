@@ -57,16 +57,33 @@ fn now_unix() -> u64 {
 
 /// How often the automatic update check runs (SPEC 2.11).
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// How long the automatic check waits after a failure before
+/// retrying: a failing check (a private repository, a
+/// rate-limited shared address) must not run on every window
+/// open, spending the very quota that is failing it.
+const UPDATE_CHECK_RETRY_SECS: u64 = 6 * 60 * 60;
+
+/// Whether the automatic check is due, from the last success
+/// and the last failure: due when the last success is over
+/// the interval old (or never happened) and the last failure
+/// is over the retry interval old.
+fn update_check_due_at(now: u64, last_success: u64, last_failure: u64) -> bool {
+    (last_success == 0 || now.saturating_sub(last_success) >= UPDATE_CHECK_INTERVAL_SECS)
+        && (last_failure == 0 || now.saturating_sub(last_failure) >= UPDATE_CHECK_RETRY_SECS)
+}
 
 impl OscRelayApp {
     /// True when the automatic update check is due: the check
-    /// is enabled, and it has never run or the last successful
-    /// check is over 24 hours old.
+    /// is enabled, the last successful check is over 24 hours
+    /// old (or never happened), and the last failure is over
+    /// the retry interval old.
     pub(super) fn update_check_due(&self) -> bool {
         self.config.auto_update_check
-            && (self.config.last_update_check_unix == 0
-                || now_unix().saturating_sub(self.config.last_update_check_unix)
-                    >= UPDATE_CHECK_INTERVAL_SECS)
+            && update_check_due_at(
+                now_unix(),
+                self.config.last_update_check_unix,
+                self.config.last_update_check_failed_unix,
+            )
     }
 
     /// Starts a version check on a worker thread. `manual` checks
@@ -234,6 +251,12 @@ impl OscRelayApp {
                             }
                         }
                         Err(err) => {
+                            // Record the attempt so the automatic
+                            // check waits out the retry interval
+                            // instead of running on every window
+                            // open; the manual check is unaffected.
+                            self.config.last_update_check_failed_unix = now_unix();
+                            self.mark_config_dirty();
                             self.logger
                                 .push(i18n::tf("log.update.check_failed", &[("error", &err)]));
                             if manual {
@@ -306,6 +329,26 @@ impl OscRelayApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_check_waits_out_the_retry_interval() {
+        let now = 1_000_000;
+        // Never checked: due.
+        assert!(update_check_due_at(now, 0, 0));
+        // Success inside the interval: not due.
+        assert!(!update_check_due_at(now, now - 60, 0));
+        // Success over the interval: due.
+        assert!(update_check_due_at(
+            now,
+            now - UPDATE_CHECK_INTERVAL_SECS,
+            0
+        ));
+        // A fresh failure holds the check back even with no
+        // success on record.
+        assert!(!update_check_due_at(now, 0, now - 60));
+        // Once the retry interval passes, due again.
+        assert!(update_check_due_at(now, 0, now - UPDATE_CHECK_RETRY_SECS));
+    }
 
     #[test]
     fn download_failure_returns_to_the_offer_with_the_same_release() {

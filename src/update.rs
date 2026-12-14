@@ -483,9 +483,76 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
     let request = http_open(url)?;
     let status = query_number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
     if status != 200 {
-        return Err(format!("request failed with HTTP status {status}"));
+        return Err(http_status_error(&request, status));
     }
     read_body(&request)
+}
+
+/// The error for a non-200 answer. A 403 or 429 from the
+/// GitHub API is usually the unauthenticated rate limit (60
+/// requests an hour per source address, shared behind a
+/// VPN's exit address), so the reset and retry headers are
+/// read into the message: the log then says why, not just
+/// the status number.
+#[cfg(windows)]
+fn http_status_error(request: &HttpRequest, status: u32) -> String {
+    if status == 403 || status == 429 {
+        let mut note = String::new();
+        if let Some(reset) = query_header(request, "x-ratelimit-reset") {
+            note.push_str(&format!(", rate limit resets at unix {reset}"));
+        }
+        if let Some(retry) = query_header(request, "retry-after") {
+            note.push_str(&format!(", retry after {retry} seconds"));
+        }
+        if !note.is_empty() {
+            return format!("request failed with HTTP status {status}{note}");
+        }
+    }
+    format!("request failed with HTTP status {status}")
+}
+
+/// Reads one response header by name (WinHTTP custom query).
+#[cfg(windows)]
+fn query_header(request: &HttpRequest, name: &str) -> Option<String> {
+    use windows_sys::Win32::Networking::WinHttp::{WinHttpQueryHeaders, WINHTTP_QUERY_CUSTOM};
+
+    let name_wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut len: u32 = 0;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.request,
+            WINHTTP_QUERY_CUSTOM,
+            name_wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    if len == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; (len as usize).div_ceil(2)];
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            request.request,
+            WINHTTP_QUERY_CUSTOM,
+            name_wide.as_ptr(),
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let units = (len as usize) / 2;
+    let text = String::from_utf16_lossy(&buffer[..units.min(buffer.len())]);
+    let text = text.trim_end_matches('\0').trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 /// Opens a download: returns the HTTP status, the total length
