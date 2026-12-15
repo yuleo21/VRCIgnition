@@ -77,7 +77,7 @@ The selector beside the launch button chooses what a launch uses: the custom set
 
 The relay listens on UDP port 9001 by default. This is the port VRChat sends OSC to. If a config saved by an early version still has 9000, the app keeps that value and logs a hint about the two ports.
 
-OSC is optional per app. Turn off "Use OSC" for apps that only need launching. They are excluded from OSC relaying.
+OSC relaying is optional per app. Each app has one "Relay" switch in its Details; turn it off for apps that only need launching. They are excluded from OSC relaying, and their host and port fields are hidden.
 
 **Port already in use.** The app logs the name of the process holding the listen port. What happens next depends on the "Use OSCQuery fallback automatically" setting, which is on by default:
 
@@ -90,7 +90,7 @@ OSC is optional per app. Turn off "Use OSC" for apps that only need launching. T
 
 **Advertised address.** The OSCQuery fallback can advertise the wrong address, for example on a machine with several network adapters or a VPN. In that case, set "Advertised address override" under "Advanced" in the Settings card to the IPv4 address VRChat should be told about. Leave it blank for automatic detection. A wrong value means VRChat will not find the app at all.
 
-**Test packet.** Apps with "Use OSC" on have a "Send test packet" button in their Details, next to the "Use OSC" and "Relay" checkboxes. It sends a single OSC `/ping` packet to the app's host and port without starting VRChat. The log names the address the packet was sent to. UDP is fire-and-forget, so whether it arrived can only be checked on the receiving side.
+**Test packet.** Apps with "Relay" on have a "Send test packet" button in their Details, next to the "Relay" switch. It sends a single OSC `/ping` packet to the app's host and port without starting VRChat. The log names the address the packet was sent to. UDP is fire-and-forget, so whether it arrived can only be checked on the receiving side.
 
 ### Automation
 
