@@ -65,11 +65,11 @@ The selector beside the launch button chooses what a launch uses: the custom set
 
 **File types.** Registered files do not have to be executables. Files such as `.py` scripts are opened through their Windows default association and tracked like directly started programs. Stopping an app stops its whole process tree, including programs that a script started under it. An app with no working directory set starts in the folder its file is in.
 
-**Folders.** Create folders with the "Create Folder" button. Each folder is a collapsible section with "Rename", "Delete" and "Start all" / "Stop all". Apps without a folder stay under "Ungrouped". To move an app, drag it by the grip handle (six dots) at the right end of its row onto a folder section, or use the folder dropdown in the row. Folders only organize the list. They do not change OSC relaying or trigger actions.
+**Folders.** Create folders with the "Create folder" button. Each folder is a collapsible section with "Rename", "Delete" and "Start all" / "Stop all". Apps without a folder stay under "Ungrouped". To move an app, drag it by the grip handle (six dots) at the right end of its row onto a folder section, or use the folder dropdown in the row. Folders only organize the list. They do not change OSC relaying or trigger actions.
 
-**Bulk start and stop.** Tick the checkbox at the start of a row, then use "Start Selected" or "Stop Selected" in the list header. "Select All" and "Clear Selection" are next to them.
+**Bulk start and stop.** Tick the checkbox at the start of a row, then use "Start selected" or "Stop selected" in the list header. "Select all" and "Clear selection" are next to them.
 
-**Order.** Each row has "Up" and "Down" buttons, next to its "Start on launch" checkbox. They change the app's position in the list. Dragging a row by its grip handle reorders it too.
+**Order.** Each row has ▲ and ▼ buttons next to "Order", beside its "Start when VRC Ignition launches" checkbox. They change the app's position in the list. Dragging a row by its grip handle reorders it too.
 
 **Undo and redo.** Every change to the settings (adding, editing or deleting apps, folders and launch presets, and the settings themselves) can be undone with Ctrl+Z and redone with Ctrl+Y. The "Undo" and "Redo" buttons next to "Add app" do the same. Starting and stopping apps or the relay is not undone.
 
@@ -100,7 +100,7 @@ Each action can carry a delay in seconds. The action then runs that long after t
 
 **Condition rules.** The same subsection also holds condition rules, under "Conditions". Each rule sets one requirement per source (HMD, SteamVR, VRChat): Any, or the state the source must be in (Connected or Not connected for the HMD, Running or Not running for SteamVR and VRChat). When all of a rule's requirements hold at the same time, the rule runs its action (Start or Stop) once. A rule can carry a delay like the event actions; if a requirement stops holding first, the waiting action is cancelled.
 
-To start an app when VRC Ignition launches, tick "Start on launch" in the app's row, next to the order buttons. The relay auto-start runs first, so the relay is listening before those apps start.
+To start an app when VRC Ignition launches, tick "Start when VRC Ignition launches" in the app's row, next to the order buttons. The relay auto-start runs first, so the relay is listening before those apps start.
 
 ### Background mode (--headless)
 
