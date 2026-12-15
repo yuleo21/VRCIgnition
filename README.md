@@ -110,11 +110,13 @@ For a run with no window, start:
 VRCIgnition.exe --headless
 ```
 
-Background mode reads the same `config.json`. It runs process monitoring, automation triggers, OSC relay auto-start, and apps marked "Start on launch". Runtime logs are appended to `headless.log` beside the config file; at startup, a log past 1 MiB is rotated to `headless.log.old`.
+Closing the window with "Close to tray" on also enters background mode: the window is destroyed and the same process keeps running. The tray icon reopens the window.
+
+Background mode reads the same `config.json`. It runs process monitoring, automation triggers, OSC relay auto-start, and apps marked "Start when VRC Ignition launches". Runtime logs are appended to `headless.log` beside the config file; at startup, a log past 1 MiB is rotated to `headless.log.old`.
 
 - To stop it when it was launched from a console, press Ctrl+C. The "Stop launched apps when VRC Ignition exits" setting is respected.
 - It has no settings window and no update UI.
-- When "Minimize to tray on close" is enabled, its tray icon remains available. "Show" hands the runtime back to a GUI window. "Exit" stops the service normally.
+- When "Close to tray" is enabled, its tray icon remains available. "Show" hands the runtime back to a GUI window. "Exit" stops the service normally.
 
 ### Settings
 
@@ -124,7 +126,7 @@ Background mode reads the same `config.json`. It runs process monitoring, automa
 
 - "Start on Windows login" registers the app as a per-user logon task in Task Scheduler. It removes the task when turned off. If the exe moves, the task is updated on the next start.
 - "Start in background mode" is available while "Start on Windows login" is on. With it on, the login start runs in background mode (no window) instead of opening the window. The window can be opened from the tray icon.
-- "Minimize to tray on close" is on by default. Closing the window hides it in the notification area while monitoring continues. Double-click the icon to bring the window back. The icon's menu has "Show" and "Exit". Turn the option off if the X button should exit the app instead.
+- "Close to tray" is on by default. Closing the window destroys it and the app keeps running in background mode (below), with its icon in the notification area. Double-click the icon to reopen the window. The icon's menu has "Show" and "Exit". Turn the option off if the X button should exit the app instead.
 
 **Updates.** The settings area shows the current version and a "Check for updates" button. The app checks the GitHub Releases of this repository for a newer version. It checks at startup when the last successful check is more than 24 hours old, and on demand from the button. When a newer version exists, the app says so with a tray balloon tip and a banner in the window. "Update now" in the banner downloads the release's Setup, verifies it and hands over to it. The app closes, Setup updates the installed copy and relaunches it. No manual download is needed. The checks read Releases through the anonymous GitHub API, so they only return results once the repository's releases are public.
 
