@@ -1244,10 +1244,25 @@ impl OscRelayApp {
                     "preset.default_name",
                     &[("n", &(self.config.vrchat_profiles.len() + 1).to_string())],
                 );
+                // Copy the setup selected in the VRChat card:
+                // a preset's options and companion apps, or the
+                // custom options.
+                let (args, app_ids) = match self.selected_profile {
+                    Some(idx) => {
+                        let profile = &self.config.vrchat_profiles[idx];
+                        let args = self
+                            .profile_editor
+                            .as_ref()
+                            .map(|editor| editor.args.clone())
+                            .unwrap_or_else(|| profile.args.clone());
+                        (args, profile.app_ids.clone())
+                    }
+                    None => (self.vrchat_editor.args.clone(), Vec::new()),
+                };
                 self.config.vrchat_profiles.push(VrchatProfile {
                     name,
-                    args: self.vrchat_editor.args.clone(),
-                    app_ids: Vec::new(),
+                    args,
+                    app_ids,
                     is_default: false,
                 });
                 let idx = self.config.vrchat_profiles.len() - 1;
@@ -1258,14 +1273,7 @@ impl OscRelayApp {
                 self.select_profile(None);
             }
             PendingProfileAction::Select(idx) => {
-                // The name is a toggle: pressing the selected
-                // preset's name again deselects it and closes its
-                // editor; pressing another name switches to it.
-                if self.selected_profile == Some(idx) {
-                    self.select_profile(None);
-                } else {
-                    self.select_profile(Some(idx));
-                }
+                self.select_profile(Some(idx));
             }
             PendingProfileAction::Launch(idx) => {
                 self.launch_profile(idx);

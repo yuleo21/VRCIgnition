@@ -392,7 +392,7 @@ pub const KEYS: &[&str] = &[
     "preset.no_apps",
     "preset.note",
     "preset.rename",
-    "preset.select_hover",
+    "preset.manage_disabled_hover",
     "preset.set_default",
     "preset.title",
     "row.args_hover",

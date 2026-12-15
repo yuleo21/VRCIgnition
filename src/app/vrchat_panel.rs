@@ -428,8 +428,10 @@ impl OscRelayApp {
     }
 
     /// The launch presets: the list and its management
-    /// buttons. Selecting one edits and launches it from the
-    /// VRChat card. Drawn as a card of the side column.
+    /// buttons. Selection lives only in the VRChat card's
+    /// launch-setup dropdown; this card shows which preset is
+    /// selected and manages that preset. Drawn as a card of
+    /// the side column.
     pub(super) fn show_launch_presets(
         &mut self,
         ui: &mut egui::Ui,
@@ -449,9 +451,10 @@ impl OscRelayApp {
         // exists, so the two explanations do not overlap.
         if self.config.vrchat_profiles.is_empty() {
             ui.label(egui::RichText::new(i18n::t("preset.empty")).weak());
-        } else {
-            ui.label(egui::RichText::new(i18n::t("preset.note")).weak().small());
+            ui.separator();
+            return;
         }
+        ui.label(egui::RichText::new(i18n::t("preset.note")).weak().small());
         for idx in 0..self.config.vrchat_profiles.len() {
             let selected = self.selected_profile == Some(idx);
             let is_default = self.config.vrchat_profiles[idx].is_default;
@@ -469,51 +472,49 @@ impl OscRelayApp {
                     }
                 });
             } else {
-                // The name on its own line, the action buttons
-                // on the two lines under it, instead of one row
-                // of six.
                 let mut label = self.config.vrchat_profiles[idx].name.clone();
                 if is_default {
                     label.push_str(i18n::t("preset.default_suffix"));
                 }
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(selected, label)
-                        .on_hover_text(i18n::t("preset.select_hover"))
-                        .clicked()
-                    {
-                        profile_actions.push(PendingProfileAction::Select(idx));
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if is_default {
-                        if ui.button(i18n::t("preset.clear_default")).clicked() {
-                            profile_actions.push(PendingProfileAction::ClearDefault(idx));
-                        }
-                    } else if ui.button(i18n::t("preset.set_default")).clicked() {
-                        profile_actions.push(PendingProfileAction::SetDefault(idx));
-                    }
-                    if ui.button(i18n::t("preset.duplicate")).clicked() {
-                        profile_actions.push(PendingProfileAction::Duplicate(idx));
-                    }
-                });
-                // Rename and Delete sit one level in, on the
-                // selected preset only, the way an app's Delete
-                // sits inside its details: always-visible delete
-                // buttons next to every preset name invite the
-                // wrong click and lengthen the card.
-                if selected {
-                    ui.horizontal(|ui| {
-                        if ui.button(i18n::t("preset.rename")).clicked() {
-                            profile_actions.push(PendingProfileAction::RenameStart(idx));
-                        }
-                        if ui.button(i18n::t("preset.delete")).clicked() {
-                            profile_actions.push(PendingProfileAction::Delete(idx));
-                        }
-                    });
-                }
+                let text = egui::RichText::new(label);
+                ui.label(if selected { text.strong() } else { text });
             }
         }
+        // Management acts on the selected preset. With Custom
+        // selected there is no target, so the buttons stay
+        // visible but disabled, with the reason on hover.
+        let selected = self.selected_profile;
+        let manage = |ui: &mut egui::Ui, label: &str| {
+            let resp = ui.add_enabled(selected.is_some(), egui::Button::new(label));
+            if selected.is_none() {
+                resp.on_disabled_hover_text(i18n::t("preset.manage_disabled_hover"))
+            } else {
+                resp
+            }
+        };
+        ui.horizontal(|ui| {
+            let is_default = selected
+                .and_then(|idx| self.config.vrchat_profiles.get(idx))
+                .is_some_and(|p| p.is_default);
+            if is_default {
+                if manage(ui, i18n::t("preset.clear_default")).clicked() {
+                    profile_actions.push(PendingProfileAction::ClearDefault(selected.unwrap()));
+                }
+            } else if manage(ui, i18n::t("preset.set_default")).clicked() {
+                profile_actions.push(PendingProfileAction::SetDefault(selected.unwrap()));
+            }
+            if manage(ui, i18n::t("preset.duplicate")).clicked() {
+                profile_actions.push(PendingProfileAction::Duplicate(selected.unwrap()));
+            }
+        });
+        ui.horizontal(|ui| {
+            if manage(ui, i18n::t("preset.rename")).clicked() {
+                profile_actions.push(PendingProfileAction::RenameStart(selected.unwrap()));
+            }
+            if manage(ui, i18n::t("preset.delete")).clicked() {
+                profile_actions.push(PendingProfileAction::Delete(selected.unwrap()));
+            }
+        });
         ui.separator();
     }
 }
