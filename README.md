@@ -33,7 +33,7 @@ To build from source instead, run the built exe as-is, or install it with the Po
 
 ### Launching VRChat
 
-The VRChat section at the top of the window shows whether VRChat is running. It has "Launch VRChat" and "Stop VRChat" buttons.
+The status row at the top of the left column shows whether VRChat, SteamVR and the HMD are running or connected. The VRChat card below it has "Launch VRChat" and "Stop VRChat" buttons.
 
 The launch target is found automatically through the Steam install. `launch.exe` is preferred. It is the Easy Anti-Cheat bootstrapper that Steam itself runs. `VRChat.exe` started directly would run in offline testing mode. You can also set a path by hand. When no exe is found, VRChat is launched through Steam. That launch is not tracked.
 
@@ -57,7 +57,7 @@ The option set follows VRChat's official Launch Options documentation.
 
 A launch preset saves launch options together with the apps to start alongside VRChat. Launching a preset starts its apps, then VRChat with the preset's options. One preset can be marked as the default for a one-click launch.
 
-The selector beside the launch button chooses what a launch uses: the custom setup, or one of the presets. The launch-options editor below it edits whichever is selected. A preset copies the custom options when it is created. Later changes to either side do not affect the other.
+The "Launch setup" selector above the launch button chooses what a launch uses: the custom setup, or one of the presets. The launch-options editor below it edits whichever is selected. A preset copies the custom options when it is created. Later changes to either side do not affect the other.
 
 ### Managing apps
 
