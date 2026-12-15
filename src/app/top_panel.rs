@@ -648,11 +648,13 @@ impl OscRelayApp {
                         self.start_update_download(ui.ctx());
                     }
                     // Two different dismissals, named for what
-                    // they do: hide until the next check finds
-                    // the version again, or never show this
-                    // version again. The old single "Later"
-                    // silently did the second.
+                    // they do: remind at the next launch (the
+                    // persisted flag forces a check then), or
+                    // never show this version again. The old
+                    // single "Later" silently did the second.
                     if ui.button(i18n::t("update.remind_next")).clicked() {
+                        self.config.remind_update_next_launch = true;
+                        self.mark_config_dirty();
                         self.update_state = UpdateState::Idle;
                     }
                     if ui.button(i18n::t("update.dismiss_version")).clicked() {

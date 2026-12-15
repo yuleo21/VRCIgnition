@@ -1644,6 +1644,7 @@ impl OscRelayApp {
         cfg.last_update_check_unix = self.config.last_update_check_unix;
         cfg.last_update_check_failed_unix = self.config.last_update_check_failed_unix;
         cfg.dismissed_update_version = self.config.dismissed_update_version.clone();
+        cfg.remind_update_next_launch = self.config.remind_update_next_launch;
         cfg.tray_notice_shown = self.config.tray_notice_shown;
         cfg.tray_close_default_migrated = self.config.tray_close_default_migrated;
         let language_before = self.config.ui_language.clone();
@@ -3498,6 +3499,7 @@ mod tests {
             last_update_check_unix: 1_700_000_000,
             last_update_check_failed_unix: 0,
             dismissed_update_version: "1.2.3".to_string(),
+            remind_update_next_launch: true,
             ui_language: "ja".to_string(),
             folders: vec!["Tools".to_string()],
             destinations: vec![DestinationConfig {

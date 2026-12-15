@@ -175,6 +175,7 @@ pub fn history_key(config: &AppConfig) -> String {
     config.last_update_check_unix = 0;
     config.last_update_check_failed_unix = 0;
     config.dismissed_update_version.clear();
+    config.remind_update_next_launch = false;
     config.tray_notice_shown = false;
     config.tray_close_default_migrated = false;
     serde_json::to_string(&config).unwrap_or_default()
@@ -936,6 +937,7 @@ mod tests {
         bookkeeping_only.last_update_check_unix = 1_700_000_000;
         bookkeeping_only.dismissed_update_version = "9.9.9".to_string();
         bookkeeping_only.tray_notice_shown = true;
+        bookkeeping_only.remind_update_next_launch = true;
         assert!(!history.differs(&bookkeeping_only));
         assert!(!history.commit(bookkeeping_only));
         assert!(!history.can_undo());

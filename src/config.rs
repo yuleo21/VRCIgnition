@@ -488,7 +488,7 @@ pub struct AppConfig {
     pub advertised_address_override: String,
     // Self-update bookkeeping (SPEC 2.11). The last successful
     // update check as a Unix timestamp (0 = never), the release
-    // version whose update banner the user dismissed with "Later",
+    // version whose update banner the user dismissed with "Skip this version",
     // and the UI language setting (SPEC 2.12): "auto", "en" or
     // "ja" (empty = not set yet; resolution reads the install
     // record and the system language, in i18n::resolve_language).
@@ -508,6 +508,12 @@ pub struct AppConfig {
     pub last_update_check_failed_unix: u64,
     #[serde(default)]
     pub dismissed_update_version: String,
+    // Set by the update banner's "Remind me next launch": the
+    // next startup runs an update check even inside the 24-hour
+    // interval and with the automatic check off, then clears
+    // this. Config files without this field load as false.
+    #[serde(default)]
+    pub remind_update_next_launch: bool,
     #[serde(default)]
     pub ui_language: String,
     pub folders: Vec<String>,
@@ -695,6 +701,7 @@ impl Default for AppConfig {
             last_update_check_unix: 0,
             last_update_check_failed_unix: 0,
             dismissed_update_version: String::new(),
+            remind_update_next_launch: false,
             ui_language: String::new(),
             folders: Vec::new(),
             destinations: Vec::new(),

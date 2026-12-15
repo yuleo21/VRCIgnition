@@ -72,18 +72,33 @@ fn update_check_due_at(now: u64, last_success: u64, last_failure: u64) -> bool {
         && (last_failure == 0 || now.saturating_sub(last_failure) >= UPDATE_CHECK_RETRY_SECS)
 }
 
+/// Whether the startup check runs: a pending "Remind me next
+/// launch" forces it regardless of the automatic-check
+/// setting and both intervals — the user asked for it — and
+/// otherwise the automatic check's own due rule decides.
+fn startup_update_check_due(
+    remind_next_launch: bool,
+    auto_check: bool,
+    now: u64,
+    last_success: u64,
+    last_failure: u64,
+) -> bool {
+    remind_next_launch || (auto_check && update_check_due_at(now, last_success, last_failure))
+}
+
 impl OscRelayApp {
-    /// True when the automatic update check is due: the check
-    /// is enabled, the last successful check is over 24 hours
-    /// old (or never happened), and the last failure is over
-    /// the retry interval old.
+    /// True when the startup update check runs: a pending
+    /// reminder forces it, or the automatic check is enabled
+    /// and due (last success over 24 hours old, last failure
+    /// over the retry interval old).
     pub(super) fn update_check_due(&self) -> bool {
-        self.config.auto_update_check
-            && update_check_due_at(
-                now_unix(),
-                self.config.last_update_check_unix,
-                self.config.last_update_check_failed_unix,
-            )
+        startup_update_check_due(
+            self.config.remind_update_next_launch,
+            self.config.auto_update_check,
+            now_unix(),
+            self.config.last_update_check_unix,
+            self.config.last_update_check_failed_unix,
+        )
     }
 
     /// Starts a version check on a worker thread. `manual` checks
@@ -95,6 +110,12 @@ impl OscRelayApp {
             UpdateState::Idle | UpdateState::Available(_)
         ) {
             return;
+        }
+        // The reminder is spent once a check actually runs,
+        // whichever check it is.
+        if self.config.remind_update_next_launch {
+            self.config.remind_update_next_launch = false;
+            self.mark_config_dirty();
         }
         let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
         self.update_rx = Some(rx);
@@ -348,6 +369,19 @@ mod tests {
         assert!(!update_check_due_at(now, 0, now - 60));
         // Once the retry interval passes, due again.
         assert!(update_check_due_at(now, 0, now - UPDATE_CHECK_RETRY_SECS));
+    }
+
+    #[test]
+    fn a_pending_reminder_forces_the_startup_check() {
+        let now = 1_000_000;
+        // Reminder set: due even with the automatic check off
+        // and a check just done.
+        assert!(startup_update_check_due(true, false, now, now, now));
+        // No reminder and the automatic check off: never due.
+        assert!(!startup_update_check_due(false, false, now, 0, 0));
+        // No reminder, automatic check on: the interval rule.
+        assert!(startup_update_check_due(false, true, now, 0, 0));
+        assert!(!startup_update_check_due(false, true, now, now, 0));
     }
 
     #[test]
