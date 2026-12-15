@@ -57,7 +57,7 @@ The option set follows VRChat's official Launch Options documentation.
 
 A launch preset saves launch options together with the apps to start alongside VRChat. Launching a preset starts its apps, then VRChat with the preset's options. One preset can be marked as the default for a one-click launch.
 
-The "Launch setup" selector above the launch button chooses what a launch uses: the custom setup, or one of the presets. The launch-options editor below it edits whichever is selected. A preset copies the custom options when it is created. Later changes to either side do not affect the other.
+The "Launch setup" selector above the launch button chooses what a launch uses: the custom setup, or one of the presets. The launch-options editor below it edits whichever is selected, and its heading names that setup. A preset copies the custom options when it is created. Later changes to either side do not affect the other.
 
 ### Managing apps
 
@@ -90,7 +90,7 @@ OSC relaying is optional per app. Each app has one "Relay" switch in its Details
 
 **Advertised address.** The OSCQuery fallback can advertise the wrong address, for example on a machine with several network adapters or a VPN. In that case, set "Advertised address override" under "Advanced" in the Settings card to the IPv4 address VRChat should be told about. Leave it blank for automatic detection. A wrong value means VRChat will not find the app at all.
 
-**Test packet.** Apps with "Relay" on have a "Send test packet" button in their Details, next to the "Relay" switch. It sends a single OSC `/ping` packet to the app's host and port without starting VRChat. The log names the address the packet was sent to. UDP is fire-and-forget, so whether it arrived can only be checked on the receiving side.
+**Test packet.** Apps with "Relay" on have a "Send test packet" button in their Details, next to the "Relay" switch. A "Sent" label shows next to the button for a few seconds. It sends a single OSC `/ping` packet to the app's host and port without starting VRChat. The log names the address the packet was sent to. UDP is fire-and-forget, so whether it arrived can only be checked on the receiving side.
 
 ### Automation
 

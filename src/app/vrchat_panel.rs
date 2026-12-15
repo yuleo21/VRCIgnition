@@ -186,6 +186,7 @@ impl OscRelayApp {
                         instance.state != crate::launcher::VrchatInstanceState::Stopping,
                         egui::Button::new(i18n::t("common.stop")),
                     )
+                    .on_disabled_hover_text(i18n::t("vrchat.instance_stop_disabled_hover"))
                     .clicked()
                 {
                     *stop_vrchat_instance = Some(instance.id);
@@ -335,7 +336,17 @@ impl OscRelayApp {
 
         let osc_check = self.osc_check_context();
 
-        egui::CollapsingHeader::new(i18n::t("vrchat.launch_options"))
+        // The heading names the setup being edited, so a
+        // closed fold still shows whether edits land on the
+        // custom setup or a preset.
+        let setup_name = match self
+            .selected_profile
+            .and_then(|idx| self.config.vrchat_profiles.get(idx))
+        {
+            Some(profile) => profile.name.clone(),
+            None => i18n::t("vrchat.using_custom").to_string(),
+        };
+        egui::CollapsingHeader::new(i18n::tf("vrchat.launch_options", &[("name", &setup_name)]))
             .id_salt("vrchat_launch_options")
             .default_open(false)
             .show(ui, |ui| {

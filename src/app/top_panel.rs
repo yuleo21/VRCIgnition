@@ -401,7 +401,10 @@ impl OscRelayApp {
                     }
                 }
             });
+            // Indented under start-on-login, its parent, so
+            // the relation shows without the hover text.
             ui.horizontal(|ui| {
+                ui.add_space(18.0);
                 // A sub-option of start-on-login: operable only
                 // while that setting is on. The stored value is
                 // kept while it is off; it just has no effect.

@@ -37,6 +37,10 @@ pub struct DestinationEntry {
     // narrower scroll column the row keeps its layout and is
     // reached by scrolling sideways. Runtime only, never saved.
     pub(crate) natural_width: f32,
+    // When the test packet was last sent from this row, for
+    // the transient "Sent" label next to the button. Runtime
+    // only, never saved.
+    pub(crate) test_sent_at: Option<std::time::Instant>,
 }
 
 /// One app's automation settings as edited in the Automation
@@ -145,6 +149,7 @@ impl DestinationEntry {
             automation_summary_language,
             selected: false,
             natural_width: 0.0,
+            test_sent_at: None,
         }
     }
 

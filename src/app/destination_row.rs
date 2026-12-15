@@ -263,6 +263,20 @@ pub(super) fn show_destination(
                                 .clicked()
                             {
                                 actions.test_packet = true;
+                                entry.test_sent_at = Some(std::time::Instant::now());
+                            }
+                            // The result otherwise shows only in
+                            // the log; say it here for a few
+                            // seconds too.
+                            if let Some(sent_at) = entry.test_sent_at {
+                                if sent_at.elapsed() < std::time::Duration::from_secs(3) {
+                                    ui.label(i18n::t("row.test_sent"));
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(200),
+                                    );
+                                } else {
+                                    entry.test_sent_at = None;
+                                }
                             }
                         }
                         ui.min_rect().right() - content_left
