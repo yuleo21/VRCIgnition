@@ -298,6 +298,7 @@
   "vrchat.launch_default_hover": "既定のプリセットのアプリと、そのオプションで VRChat を開始します",
   "vrchat.using_custom": "カスタム",
   "vrchat.launch_hover": "選択中の設定で VRChat を開始します",
+  "vrchat.launch_setup_label": "起動設定",
   "vrchat.launch_options": "起動オプション",
   "vrchat.launcher_hint": "Steam から自動検出",
   "vrchat.launcher_hover": "VRChat を開始するファイルのパスです。空欄なら Steam のインストール先から自動で探します（launch.exe を優先）。VRChat.exe を指すパスは、同じフォルダに launch.exe があればそちらを使います。存在しないパスは自動で探す方式に戻ります",

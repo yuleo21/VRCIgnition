@@ -500,6 +500,7 @@ pub const KEYS: &[&str] = &[
     "vrchat.launch_default",
     "vrchat.launch_default_hover",
     "vrchat.launch_hover",
+    "vrchat.launch_setup_label",
     "vrchat.launch_options",
     "vrchat.launcher_hint",
     "vrchat.launcher_hover",

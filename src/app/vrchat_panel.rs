@@ -50,7 +50,7 @@ impl OscRelayApp {
         // one of the launch presets. The editor below edits
         // whichever is chosen here.
         ui.horizontal(|ui| {
-            ui.label(i18n::t("preset.title"));
+            ui.label(i18n::t("vrchat.launch_setup_label"));
             let selected_name = match self
                 .selected_profile
                 .and_then(|idx| self.config.vrchat_profiles.get(idx))
