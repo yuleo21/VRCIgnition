@@ -6,8 +6,6 @@ VRC Ignition is a VRChat launcher with launch presets, companion tools and an OS
 
 Beta. The specification is [SPEC.md](SPEC.md).
 
-In background mode the private working set stays at about 2-3 MB after the window has been shown (about 70 MB of private bytes stays committed, mostly the graphics driver's), and below 1 MB when started with --headless before any window (measured 2026-12-13).
-
 ## Install
 
 Download the Setup file, `VRCIgnition-Setup-<version>.exe`, from the Releases page and run it. Setup first asks for a language, English or Japanese. It remembers the choice for later runs and for the uninstaller.
