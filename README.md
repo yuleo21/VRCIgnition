@@ -98,7 +98,7 @@ Each app has an action for each HMD, SteamVR and VRChat event: None, Start or St
 
 Each action can carry a delay in seconds. The action then runs that long after the event. A waiting action is cancelled if the opposite event comes first, or if the app is started or stopped by hand.
 
-**Condition rules.** The same subsection also holds condition rules, under "Conditions". Each rule sets one requirement per source (HMD, SteamVR, VRChat): Any, or the state the source must be in (Connected or Running, Disconnected or Stopped). When all of a rule's requirements hold at the same time, the rule runs its action (Start or Stop) once. A rule can carry a delay like the event actions; if a requirement stops holding first, the waiting action is cancelled.
+**Condition rules.** The same subsection also holds condition rules, under "Conditions". Each rule sets one requirement per source (HMD, SteamVR, VRChat): Any, or the state the source must be in (Connected or Not connected for the HMD, Running or Not running for SteamVR and VRChat). When all of a rule's requirements hold at the same time, the rule runs its action (Start or Stop) once. A rule can carry a delay like the event actions; if a requirement stops holding first, the waiting action is cancelled.
 
 To start an app when VRC Ignition launches, tick "Start on launch" in the app's row, next to the order buttons. The relay auto-start runs first, so the relay is listening before those apps start.
 
