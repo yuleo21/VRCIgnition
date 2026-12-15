@@ -1787,7 +1787,6 @@ impl OscRelayApp {
         // (Add) and the drop hint above stay.
         if !self.destinations.is_empty() {
             ui.horizontal(|ui| {
-                ui.label(i18n::t("common.folder"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_folder_text)
                         .desired_width(120.0)
