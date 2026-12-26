@@ -428,10 +428,11 @@ impl OscRelayApp {
     }
 
     /// The launch presets: the list and its management
-    /// buttons. Selection lives only in the VRChat card's
-    /// launch-setup dropdown; this card shows which preset is
-    /// selected and manages that preset. Drawn as a card of
-    /// the side column.
+    /// buttons. Each preset name is a full-width button that
+    /// selects it (the selected one is shown selected); the
+    /// VRChat card's launch-setup dropdown selects the same
+    /// state. Management acts on the selected preset. Drawn
+    /// as a card of the side column.
     pub(super) fn show_launch_presets(
         &mut self,
         ui: &mut egui::Ui,
@@ -477,7 +478,18 @@ impl OscRelayApp {
                     label.push_str(i18n::t("preset.default_suffix"));
                 }
                 let text = egui::RichText::new(label);
-                ui.label(if selected { text.strong() } else { text });
+                let text = if selected { text.strong() } else { text };
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 24.0],
+                        egui::Button::new(text).selected(selected),
+                    )
+                    .on_hover_text(i18n::t("preset.select_hover"))
+                    .clicked()
+                    && !selected
+                {
+                    profile_actions.push(PendingProfileAction::Select(idx));
+                }
             }
         }
         // Management acts on the selected preset. With Custom
