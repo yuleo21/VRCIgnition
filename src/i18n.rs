@@ -291,6 +291,8 @@ pub const KEYS: &[&str] = &[
     "log.font.candidate_skipped",
     "log.font.loaded",
     "log.font.none",
+    "log.launcher.adopt_failed",
+    "log.launcher.adopted_existing",
     "log.launcher.already_exited",
     "log.launcher.already_running",
     "log.launcher.close_requested",

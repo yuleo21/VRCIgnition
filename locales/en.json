@@ -167,6 +167,8 @@
   "log.history.undo": "Undid the last change",
   "log.instance.exit_event_failed": "Could not create the Setup exit-request event.",
   "log.instance.mutex_failed": "Could not check for another running copy (mutex: {error})",
+  "log.launcher.adopt_failed": "[{name}] Already running (PID: {pid}); could not adopt it for tracking ({error}), so it was not started again",
+  "log.launcher.adopted_existing": "[{name}] Already running (PID: {pid}); adopted for tracking instead of starting another copy",
   "log.launcher.already_exited": "[{name}] Already exited ({status})",
   "log.launcher.already_running": "[{name}] Already running",
   "log.launcher.close_requested": "[{name}] Asked to close; waiting for it to exit",

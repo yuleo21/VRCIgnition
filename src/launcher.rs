@@ -72,6 +72,73 @@ enum ProcessBackend {
     Child(Child),
     #[cfg(windows)]
     Shell(ShellProcess),
+    /// A process this launcher did not start, adopted by pid
+    /// (see Launcher::start). Windows adoption holds a process
+    /// handle instead (the Shell backend), so this form is for
+    /// other platforms.
+    #[cfg(not(windows))]
+    Adopted(u32),
+}
+
+/// Normalizes an executable path for comparison: quotes and the
+/// extended-length prefix come off, separators unify, `.` and
+/// `..` resolve lexically, and case folds (Windows paths are
+/// case-insensitive; folding elsewhere only risks matching two
+/// files whose names differ by case alone, which the registered
+/// path naming one of them makes a non-issue in practice).
+fn normalize_exe_path(path: &str) -> String {
+    let path = path.trim().trim_matches('"');
+    let path = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\\.\"))
+        .unwrap_or(path);
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("\\").to_lowercase()
+}
+
+/// The pid of an already-running process for the same executable
+/// file, whoever started it, or None. Only a path (not a bare
+/// file name) can identify the file, and on Windows only a
+/// directly spawnable file: a shell-association target (.bat,
+/// .py) runs under an interpreter whose executable is not the
+/// registered file, so it cannot be matched this way. Processes
+/// this launcher already tracks and this process itself never
+/// count. When several match (duplicates left from before this
+/// check existed), the longest-running one is adopted; the rest
+/// are left alone.
+fn existing_process_pid(exe: &str, tracked_pids: &[u32]) -> Option<u32> {
+    if !exe.contains(['\\', '/']) {
+        return None;
+    }
+    #[cfg(windows)]
+    if !is_direct_executable(exe) {
+        return None;
+    }
+    let wanted = normalize_exe_path(exe);
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::Always),
+    );
+    let own_pid = std::process::id();
+    sys.processes()
+        .iter()
+        .filter(|(pid, _)| pid.as_u32() != own_pid && !tracked_pids.contains(&pid.as_u32()))
+        .filter(|(_, proc_info)| {
+            proc_info
+                .exe()
+                .is_some_and(|path| normalize_exe_path(&path.to_string_lossy()) == wanted)
+        })
+        .min_by_key(|(_, proc_info)| proc_info.start_time())
+        .map(|(pid, _)| pid.as_u32())
 }
 
 #[cfg(windows)]
@@ -185,6 +252,8 @@ impl ManagedProcess {
             ProcessBackend::Child(child) => child.id(),
             #[cfg(windows)]
             ProcessBackend::Shell(shell) => shell.pid,
+            #[cfg(not(windows))]
+            ProcessBackend::Adopted(pid) => *pid,
         }
     }
 
@@ -210,6 +279,18 @@ impl ManagedProcess {
             },
             #[cfg(windows)]
             ProcessBackend::Shell(shell) => shell.poll_exit(),
+            #[cfg(not(windows))]
+            ProcessBackend::Adopted(pid) => {
+                let sys_pid = sysinfo::Pid::from_u32(*pid);
+                let mut sys = sysinfo::System::new();
+                sys.refresh_process_specifics(sys_pid, sysinfo::ProcessRefreshKind::new());
+                // No exit code is available for a process this
+                // launcher did not start; the unknown form names
+                // no number rather than inventing one.
+                sys.process(sys_pid)
+                    .is_none()
+                    .then(|| Ok(exit_status_text(None)))
+            }
         }
     }
 
@@ -250,6 +331,34 @@ impl ManagedProcess {
             }
             #[cfg(windows)]
             ProcessBackend::Shell(shell) => shell.kill(),
+            #[cfg(not(windows))]
+            ProcessBackend::Adopted(pid) => {
+                let sys_pid = sysinfo::Pid::from_u32(*pid);
+                let mut sys = sysinfo::System::new();
+                sys.refresh_process_specifics(sys_pid, sysinfo::ProcessRefreshKind::new());
+                match sys.process(sys_pid) {
+                    Some(proc_info) => {
+                        if !proc_info.kill() {
+                            return Err(format!("kill failed for pid {pid}"));
+                        }
+                        let deadline = Instant::now() + KILL_WAIT;
+                        loop {
+                            let mut sys = sysinfo::System::new();
+                            sys.refresh_process_specifics(
+                                sys_pid,
+                                sysinfo::ProcessRefreshKind::new(),
+                            );
+                            let exited = sys.process(sys_pid).is_none();
+                            match kill_wait_decision(deadline, Instant::now(), exited) {
+                                KillWaitDecision::Exited => break Ok(true),
+                                KillWaitDecision::TimedOut => break Ok(false),
+                                KillWaitDecision::Wait => std::thread::sleep(KILL_WAIT_POLL),
+                            }
+                        }
+                    }
+                    None => Ok(true),
+                }
+            }
         };
         #[cfg(windows)]
         self.close_job();
@@ -1539,6 +1648,46 @@ impl Launcher {
             return;
         }
 
+        // Duplicate-launch prevention: an instance of the same
+        // executable file may already be running without this
+        // launcher tracking it — started by hand, or left behind
+        // by an earlier VRC Ignition run that exited without
+        // stopping its apps. Starting another copy is what left
+        // duplicates behind (two OSCQuery advertisers under one
+        // name, so neither was discovered), so the running one
+        // is adopted for tracking instead, on every start path
+        // that comes through here: single start, preset bulk
+        // start, automation, and start-on-launch. VRChat itself
+        // is not covered: several instances are intentional
+        // there (see start_vrchat).
+        let tracked_pids: Vec<u32> = self.processes.values().map(|proc| proc.pid()).collect();
+        if let Some(pid) = existing_process_pid(exe, &tracked_pids) {
+            match self.adopt_existing(id, pid, cfg.name.clone(), exe.to_string()) {
+                Ok(()) => {
+                    self.app_instance_ports.insert(id, cfg.port);
+                    logger.push(i18n::tf(
+                        "log.launcher.adopted_existing",
+                        &[("name", &cfg.name), ("pid", &pid.to_string())],
+                    ));
+                }
+                Err(err) => {
+                    // Still no second copy: an instance that
+                    // cannot be adopted (for example one running
+                    // as administrator) is left running as the
+                    // only one, untracked.
+                    logger.push(i18n::tf(
+                        "log.launcher.adopt_failed",
+                        &[
+                            ("name", &cfg.name),
+                            ("pid", &pid.to_string()),
+                            ("error", &err),
+                        ],
+                    ));
+                }
+            }
+            return;
+        }
+
         let args = build_args(&cfg.args_template, cfg.host.trim(), cfg.port, listen_port);
         // With no working directory set, the app starts in the folder
         // its file is in, not in whatever folder this launcher was
@@ -1944,8 +2093,18 @@ impl Launcher {
         }
         #[cfg(not(windows))]
         {
-            let _ = (pid, name, exe_path);
-            Err("process adoption is only supported on Windows".to_string())
+            self.processes.insert(
+                id,
+                ManagedProcess {
+                    name,
+                    exe_path,
+                    backend: ProcessBackend::Adopted(pid),
+                    job: None,
+                    elevated: false,
+                },
+            );
+            self.vrchat_instances_dirty = true;
+            Ok(())
         }
     }
 
@@ -2592,6 +2751,54 @@ mod tests {
 
         launcher.stop_all(&logger);
         assert!(!launcher.has_running());
+    }
+
+    #[test]
+    fn exe_path_normalization_matches_the_same_file() {
+        assert_eq!(
+            normalize_exe_path(r"C:\Tools\ToN_Overlay.exe"),
+            normalize_exe_path(r"c:/tools/ton_overlay.exe")
+        );
+        assert_eq!(
+            normalize_exe_path(r"\\?\C:\Tools\..\Tools\app.exe"),
+            normalize_exe_path(r"C:\Tools\app.exe")
+        );
+        assert_ne!(
+            normalize_exe_path(r"C:\Tools\app.exe"),
+            normalize_exe_path(r"D:\Tools\app.exe")
+        );
+        // A bare file name identifies no file, so it never
+        // matches a running process.
+        assert_eq!(existing_process_pid("sleep", &[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_adopts_an_already_running_instance() {
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("sleep exists");
+        // Started outside the launcher, as a hand-started or
+        // left-behind instance would be.
+        let mut external = Command::new(sleep).arg("30").spawn().unwrap();
+        let logger = Logger::new();
+        let mut launcher = Launcher::default();
+        let cfg = DestinationConfig {
+            name: "Sleeper".to_string(),
+            exe_path: sleep.to_string(),
+            args_template: "30".to_string(),
+            ..Default::default()
+        };
+        launcher.start(1, &cfg, 9001, &logger);
+        // Adopted, not started again: the tracked pid is the
+        // external process itself.
+        assert_eq!(launcher.running_ids(), vec![1]);
+        assert_eq!(launcher.processes[&1].pid(), external.id());
+        // Stop acts on the adopted process.
+        assert!(launcher.stop(1, "Sleeper", &logger));
+        assert!(!launcher.is_running(1));
+        assert!(external.wait().is_ok());
     }
 
     #[test]

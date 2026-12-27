@@ -167,6 +167,8 @@
   "log.history.undo": "変更を取り消しました",
   "log.instance.exit_event_failed": "セットアップの終了要求イベントを作成できませんでした。",
   "log.instance.mutex_failed": "二重起動の確認に失敗しました（ミューテックス: {error}）",
+  "log.launcher.adopt_failed": "[{name}] すでに実行中です（PID: {pid}）。追跡対象として取り込めなかったため（{error}）、二重起動はしませんでした",
+  "log.launcher.adopted_existing": "[{name}] すでに実行中です（PID: {pid}）。二重起動せず、追跡対象として取り込みました",
   "log.launcher.already_exited": "[{name}] すでに終了していました（{status}）",
   "log.launcher.already_running": "[{name}] すでに実行中です",
   "log.launcher.close_requested": "[{name}] 終了を依頼しました。終了を待ちます",
