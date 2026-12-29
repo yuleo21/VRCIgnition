@@ -113,6 +113,7 @@
   "log.app.auto_skipped_self": "VRC Ignition 起動時の中継開始をスキップ: 中継の待ち受けポートは別の VRC Ignition が使用中です",
   "log.app.auto_started": "VRC Ignition 起動時: 中継を開始しました",
   "log.app.background_started": "バックグラウンドモードを開始しました",
+  "log.app.drop_outside_frame": "枠の外にドロップされたため、アプリを追加しませんでした",
   "log.app.fallback_skip": "アプリ {name} は中継の待ち受けポート {port} を指しているため、OSCQuery フォールバック中はスキップされます（二重配送になります）",
   "log.app.folder_not_added": "フォルダを追加できませんでした: 名前が空か、すでに存在します",
   "log.app.folder_rename_rejected": "フォルダの名前変更を却下: 「{name}」は空か、すでに使われています",

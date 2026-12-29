@@ -1753,11 +1753,17 @@ impl OscRelayApp {
     /// Paint only, on a foreground layer, so it never takes input.
     /// hovered_files holds OS file drags only, so internal row drags
     /// (reorder, folder move) never show it.
+    /// The dashed frame inside the apps pane. This is also the
+    /// drop area: files dropped outside it are not added.
+    fn drop_frame_rect(pane: egui::Rect) -> egui::Rect {
+        pane.shrink(12.0)
+    }
+
     fn paint_drop_overlay(ctx: &egui::Context, pane: egui::Rect) {
         if !pane.is_positive() {
             return;
         }
-        let rect = pane.shrink(12.0);
+        let rect = Self::drop_frame_rect(pane);
         let radius = 16.0_f32.min(rect.width() / 2.0).min(rect.height() / 2.0);
         let accent = Status::Accent.color(ctx.theme() == egui::Theme::Dark);
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -1787,12 +1793,12 @@ impl OscRelayApp {
             16.0,
             10.0,
         ));
-        // Plus sign: two filled bars with slightly rounded corners,
-        // so the edges stay crisp.
+        // Plus sign: two filled bars with fully rounded ends, so
+        // the edges stay crisp without looking squared off.
         let c = rect.center();
         let arm = 44.0_f32.min(rect.width() / 4.0).min(rect.height() / 4.0);
-        let half = 7.0_f32;
-        let corner = 3.0_f32;
+        let half = 4.0_f32;
+        let corner = half;
         painter.rect_filled(
             egui::Rect::from_min_max(
                 egui::pos2(c.x - arm, c.y - half),
@@ -3505,7 +3511,19 @@ impl OscRelayApp {
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
-            self.handle_dropped_files(dropped);
+            // The drop area is the overlay frame, nothing else.
+            // The pointer position on the drop frame says where
+            // the files landed; when no position is available,
+            // accept rather than lose the drop.
+            let inside_frame = match pointer_pos {
+                Some(pos) => Self::drop_frame_rect(apps_pane_rect).contains(pos),
+                None => true,
+            };
+            if inside_frame {
+                self.handle_dropped_files(dropped);
+            } else {
+                self.logger.push(i18n::t("log.app.drop_outside_frame"));
+            }
         }
 
         // If a change during this frame set the save deadline, make sure

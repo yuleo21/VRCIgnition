@@ -240,6 +240,7 @@ pub const KEYS: &[&str] = &[
     "log.app.auto_skipped_confirm",
     "log.app.auto_skipped_self",
     "log.app.auto_started",
+    "log.app.drop_outside_frame",
     "log.app.fallback_skip",
     "log.app.folder_not_added",
     "log.app.folder_rename_rejected",
