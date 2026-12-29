@@ -106,10 +106,10 @@ SetCompressor /SOLID lzma
 ; absolute path instead (makensis builds whose icon loader does
 ; not resolve relative paths need one).
 !ifndef MUI_ICON
-  !define MUI_ICON "${__FILEDIR__}/../assets/icon.ico"
+  !define MUI_ICON "../assets/icon.ico"
 !endif
 !ifndef MUI_UNICON
-  !define MUI_UNICON "${__FILEDIR__}/../assets/icon.ico"
+  !define MUI_UNICON "../assets/icon.ico"
 !endif
 
 ; The language selection dialog remembers its choice per-user
