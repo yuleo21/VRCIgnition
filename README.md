@@ -8,7 +8,7 @@ Beta. The specification is [SPEC.md](SPEC.md).
 
 ## Install
 
-Download the Setup file, `VRCIgnition-Setup-<version>.exe`, from the Releases page and run it. Setup first asks for a language, English or Japanese. It remembers the choice for later runs and for the uninstaller.
+Download the Setup file, `VRCIgnition-Setup-<version>.exe`, from the Releases page and run it. Setup first asks for a language, English or Japanese. It remembers the choice for later runs and for the uninstaller. The Setup file is not code-signed, so Windows SmartScreen may warn when it is first run; choose "More info" and then "Run anyway" to continue.
 
 | Item | What Setup does |
 | --- | --- |
@@ -146,3 +146,7 @@ The design and behavior of this tool are based on the works below.
 - [VRChat OSC documentation](https://docs.vrchat.com/docs/osc-overview): the port layout this tool follows (VRChat sends OSC on UDP 9001 and receives on 9000) and the OSC enable setting in VRChat that the relay hints point at.
 - [OSCQuery protocol](https://github.com/Vidvox/OSCQueryProposal): the discovery protocol behind the fallback receive mode. It uses an mDNS advertisement plus a small HTTP tree that VRChat reads to find the app.
 - [OSC 1.0 specification](https://opensoundcontrol.stanford.edu/spec-1_0.html): the wire format of the test packet the app can send (address pattern, type tag string, 4-byte alignment).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
