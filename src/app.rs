@@ -1747,6 +1747,68 @@ impl OscRelayApp {
         self.destinations = rebuilt;
     }
 
+    /// Paint the drop overlay over the apps pane while OS files are
+    /// dragged over the window: a dashed rounded rectangle inset from
+    /// the pane edges, the inside darkened, a plus in the center.
+    /// Paint only, on a foreground layer, so it never takes input.
+    /// hovered_files holds OS file drags only, so internal row drags
+    /// (reorder, folder move) never show it.
+    fn paint_drop_overlay(ctx: &egui::Context, pane: egui::Rect) {
+        if !pane.is_positive() {
+            return;
+        }
+        let rect = pane.shrink(6.0);
+        let radius = 12.0_f32.min(rect.width() / 2.0).min(rect.height() / 2.0);
+        let accent = Status::Accent.color(ctx.theme() == egui::Theme::Dark);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop_overlay"),
+        ));
+        painter.rect_filled(rect, radius, egui::Color32::from_black_alpha(72));
+        // Rounded-rectangle outline as a point path for the dashes:
+        // straight runs joined by quarter arcs.
+        let mut path = Vec::with_capacity(72);
+        let corners = [
+            (rect.right() - radius, rect.top() + radius, -90.0_f32),
+            (rect.right() - radius, rect.bottom() - radius, 0.0),
+            (rect.left() + radius, rect.bottom() - radius, 90.0),
+            (rect.left() + radius, rect.top() + radius, 180.0),
+        ];
+        for (cx, cy, start) in corners {
+            for i in 0..=8 {
+                let a = (start + i as f32 * 11.25).to_radians();
+                path.push(egui::pos2(cx + radius * a.cos(), cy + radius * a.sin()));
+            }
+        }
+        path.push(path[0]);
+        painter.extend(egui::Shape::dashed_line(
+            &path,
+            egui::Stroke::new(2.0_f32, accent),
+            10.0,
+            7.0,
+        ));
+        // Plus sign: two rounded bars in the accent color.
+        let c = rect.center();
+        let arm = 26.0_f32.min(rect.width() / 4.0).min(rect.height() / 4.0);
+        let bar = egui::Stroke::new(7.0_f32, accent);
+        painter.line_segment(
+            [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
+            bar,
+        );
+        painter.line_segment(
+            [egui::pos2(c.x, c.y - arm), egui::pos2(c.x, c.y + arm)],
+            bar,
+        );
+        for end in [
+            egui::pos2(c.x - arm, c.y),
+            egui::pos2(c.x + arm, c.y),
+            egui::pos2(c.x, c.y - arm),
+            egui::pos2(c.x, c.y + arm),
+        ] {
+            painter.circle_filled(end, 3.5, accent);
+        }
+    }
+
     /// The apps list with its header controls: the title row,
     /// the folder creation row, the selection buttons, the
     /// folder sections and rows, and the drag follow-up. Drawn
@@ -3017,6 +3079,7 @@ impl OscRelayApp {
         let mut launch_default_profile = false;
         let mut apps = AppsActions::default();
 
+        let mut apps_pane_rect = egui::Rect::NOTHING;
         egui::CentralPanel::default().show_inside(ui, |ui| {
             // Solid scroll bars in this panel: egui's default
             // floating bar reserves no width and is hit-tested
@@ -3081,7 +3144,7 @@ impl OscRelayApp {
                 });
             self.side_column_width =
                 clamp_side_column_width(panel.response.rect.width(), root_width);
-            egui::Frame::new()
+            let apps_frame = egui::Frame::new()
                 .inner_margin(egui::Margin {
                     left: COLUMN_INNER_MARGIN,
                     right: COLUMN_INNER_MARGIN,
@@ -3106,7 +3169,12 @@ impl OscRelayApp {
                             );
                         });
                 });
+            apps_pane_rect = apps_frame.response.rect;
         });
+
+        if is_hovering_files {
+            Self::paint_drop_overlay(&ctx, apps_pane_rect);
+        }
 
         for action in profile_actions {
             self.apply_profile_action(action);
