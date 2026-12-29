@@ -1757,14 +1757,14 @@ impl OscRelayApp {
         if !pane.is_positive() {
             return;
         }
-        let rect = pane.shrink(6.0);
-        let radius = 12.0_f32.min(rect.width() / 2.0).min(rect.height() / 2.0);
+        let rect = pane.shrink(12.0);
+        let radius = 16.0_f32.min(rect.width() / 2.0).min(rect.height() / 2.0);
         let accent = Status::Accent.color(ctx.theme() == egui::Theme::Dark);
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("drop_overlay"),
         ));
-        painter.rect_filled(rect, radius, egui::Color32::from_black_alpha(72));
+        painter.rect_filled(rect, radius, egui::Color32::from_black_alpha(120));
         // Rounded-rectangle outline as a point path for the dashes:
         // straight runs joined by quarter arcs.
         let mut path = Vec::with_capacity(72);
@@ -1783,30 +1783,32 @@ impl OscRelayApp {
         path.push(path[0]);
         painter.extend(egui::Shape::dashed_line(
             &path,
-            egui::Stroke::new(2.0_f32, accent),
+            egui::Stroke::new(2.5_f32, accent),
+            16.0,
             10.0,
-            7.0,
         ));
-        // Plus sign: two rounded bars in the accent color.
+        // Plus sign: two filled bars with slightly rounded corners,
+        // so the edges stay crisp.
         let c = rect.center();
-        let arm = 26.0_f32.min(rect.width() / 4.0).min(rect.height() / 4.0);
-        let bar = egui::Stroke::new(7.0_f32, accent);
-        painter.line_segment(
-            [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
-            bar,
+        let arm = 44.0_f32.min(rect.width() / 4.0).min(rect.height() / 4.0);
+        let half = 7.0_f32;
+        let corner = 3.0_f32;
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(c.x - arm, c.y - half),
+                egui::pos2(c.x + arm, c.y + half),
+            ),
+            corner,
+            accent,
         );
-        painter.line_segment(
-            [egui::pos2(c.x, c.y - arm), egui::pos2(c.x, c.y + arm)],
-            bar,
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(c.x - half, c.y - arm),
+                egui::pos2(c.x + half, c.y + arm),
+            ),
+            corner,
+            accent,
         );
-        for end in [
-            egui::pos2(c.x - arm, c.y),
-            egui::pos2(c.x + arm, c.y),
-            egui::pos2(c.x, c.y - arm),
-            egui::pos2(c.x, c.y + arm),
-        ] {
-            painter.circle_filled(end, 3.5, accent);
-        }
     }
 
     /// The apps list with its header controls: the title row,
