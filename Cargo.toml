@@ -2,6 +2,7 @@
 name = "vrc-ignition"
 version = "1.0.0-beta.1"
 edition = "2021"
+license = "MIT"
 
 [[bin]]
 name = "VRCIgnition"
