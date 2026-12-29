@@ -113,7 +113,6 @@
   "log.app.auto_skipped_self": "Skipped starting the relay on VRC Ignition launch: relay listen port is in use by another VRC Ignition instance",
   "log.app.auto_started": "On VRC Ignition launch: Started relay",
   "log.app.background_started": "Background mode started",
-  "log.app.drop_outside_frame": "Dropped outside the frame; no app was added",
   "log.app.fallback_skip": "App {name} is skipped during OSCQuery fallback because it targets the relay listen port {port} (which would cause duplicate delivery)",
   "log.app.folder_not_added": "Could not add folder: Name is empty or already exists",
   "log.app.folder_rename_rejected": "Rejected folder rename: \"{name}\" is empty or already in use",

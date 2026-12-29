@@ -59,7 +59,7 @@ The "Launch setup" selector above the launch button chooses what a launch uses: 
 
 ### Managing apps
 
-**Adding and replacing.** Use "Add app" to register a file from a file-open dialog. The new entry is named after the picked file. Drag and drop works too: while files are dragged over the window, the apps list shows a dashed frame with a plus in the center, and a file dropped inside the frame is added as a new entry. Dropping outside the frame adds nothing. To replace the file of an existing entry, use the "Browse" button next to its path. If the entry still has the name it got from its old file, it is renamed after the new file. A name you typed yourself is kept.
+**Adding and replacing.** Use "Add app" to register a file from a file-open dialog. The new entry is named after the picked file. Drag and drop works too: while files are dragged over the apps list, it darkens and shows a dashed frame with a plus in the center, and a file dropped there is added as a new entry. Dropping anywhere else adds nothing. To replace the file of an existing entry, use the "Browse" button next to its path. If the entry still has the name it got from its old file, it is renamed after the new file. A name you typed yourself is kept.
 
 **File types.** Registered files do not have to be executables. Files such as `.py` scripts are opened through their Windows default association and tracked like directly started programs. Stopping an app stops its whole process tree, including programs that a script started under it. An app with no working directory set starts in the folder its file is in.
 

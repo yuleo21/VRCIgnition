@@ -1748,13 +1748,12 @@ impl OscRelayApp {
     }
 
     /// Paint the drop overlay over the apps pane while OS files are
-    /// dragged over the window: a dashed rounded rectangle inset from
-    /// the pane edges, the inside darkened, a plus in the center.
-    /// Paint only, on a foreground layer, so it never takes input.
-    /// hovered_files holds OS file drags only, so internal row drags
-    /// (reorder, folder move) never show it.
-    /// The dashed frame inside the apps pane. This is also the
-    /// drop area: files dropped outside it are not added.
+    /// dragged over it: the whole pane darkened edge to edge, a
+    /// dashed rounded rectangle inset from the pane edges, a plus
+    /// in the center. Paint only, on a foreground layer, so it
+    /// never takes input. hovered_files holds OS file drags only,
+    /// so internal row drags (reorder, folder move) never show it.
+    /// The dashed frame drawn inside the apps pane.
     fn drop_frame_rect(pane: egui::Rect) -> egui::Rect {
         pane.shrink(12.0)
     }
@@ -1770,7 +1769,7 @@ impl OscRelayApp {
             egui::Order::Foreground,
             egui::Id::new("drop_overlay"),
         ));
-        painter.rect_filled(rect, radius, egui::Color32::from_black_alpha(120));
+        painter.rect_filled(pane, 0.0, egui::Color32::from_black_alpha(120));
         // Rounded-rectangle outline as a point path for the dashes:
         // straight runs joined by quarter arcs.
         let mut path = Vec::with_capacity(72);
@@ -3180,7 +3179,9 @@ impl OscRelayApp {
             apps_pane_rect = apps_frame.response.rect;
         });
 
-        if is_hovering_files {
+        // The overlay shows only while the pointer is over the
+        // apps pane, the one place a drop adds apps.
+        if is_hovering_files && pointer_pos.is_some_and(|pos| apps_pane_rect.contains(pos)) {
             Self::paint_drop_overlay(&ctx, apps_pane_rect);
         }
 
@@ -3511,18 +3512,16 @@ impl OscRelayApp {
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
-            // The drop area is the overlay frame, nothing else.
-            // The pointer position on the drop frame says where
-            // the files landed; when no position is available,
-            // accept rather than lose the drop.
-            let inside_frame = match pointer_pos {
-                Some(pos) => Self::drop_frame_rect(apps_pane_rect).contains(pos),
+            // The apps pane is the drop area, nothing else. The
+            // pointer position on the drop frame says where the
+            // files landed; when no position is available, accept
+            // rather than lose the drop.
+            let inside_pane = match pointer_pos {
+                Some(pos) => apps_pane_rect.contains(pos),
                 None => true,
             };
-            if inside_frame {
+            if inside_pane {
                 self.handle_dropped_files(dropped);
-            } else {
-                self.logger.push(i18n::t("log.app.drop_outside_frame"));
             }
         }
 
