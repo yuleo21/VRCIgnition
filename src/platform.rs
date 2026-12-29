@@ -110,6 +110,39 @@ pub fn release_unused_memory() {
 #[cfg(not(windows))]
 pub fn release_unused_memory() {}
 
+/// The cursor position in the given window's client coordinates,
+/// in physical pixels. Read directly from Win32 because an OLE
+/// file drag reports no pointer position to egui (the source
+/// application owns the drag), which is exactly when the drop
+/// overlay needs to know where the cursor is. None when the
+/// handle is unset or either call fails.
+#[cfg(windows)]
+pub fn cursor_client_position(hwnd: usize) -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    if hwnd == 0 {
+        return None;
+    }
+    let mut point = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        return None;
+    }
+    if unsafe { ScreenToClient(hwnd as HWND, &mut point) } == 0 {
+        return None;
+    }
+    Some((point.x, point.y))
+}
+
+/// The cursor position in client coordinates (non-Windows
+/// development builds only; egui reports the position during a
+/// drag there, so there is nothing to read).
+#[cfg(not(windows))]
+pub fn cursor_client_position(_hwnd: usize) -> Option<(i32, i32)> {
+    None
+}
+
 /// Live bytes handed out by the Rust allocator, counted by
 /// CountingAllocator. The diagnostic memory line reports it
 /// beside the private commit: the difference is what the

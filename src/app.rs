@@ -253,13 +253,13 @@ pub struct OscRelayApp {
     // apps registered, off once the relay receives its first
     // packet. Runtime state only.
     guide_active: bool,
-    // Last pointer position reported by a PointerMoved event while
-    // OS files were being dragged over the window. During a file
-    // drag the pointer position is often not reported at all (on
-    // Windows the drag is owned by the source application, winit
-    // delivers no CursorMoved, and leaving for the source already
-    // cleared the position), so this stays None there and the
-    // drop overlay falls back to showing. Runtime state only.
+    // Cursor position while OS files are being dragged over the
+    // window, in egui points. egui reports no position during a
+    // Windows file drag (the source application owns it), so on
+    // Windows this is read from Win32 each frame; elsewhere it
+    // comes from PointerMoved events. It stays None only when no
+    // position can be had at all, and then the drop overlay
+    // falls back to showing. Runtime state only.
     drag_pointer_pos: Option<egui::Pos2>,
     new_folder_text: String,
     // Runtime state for folder rename edit mode. Never saved to config.json.
@@ -3050,12 +3050,13 @@ impl OscRelayApp {
                 .or_else(|| i.pointer.hover_pos())
                 .or_else(|| i.pointer.latest_pos())
         });
-        // Track the pointer only from PointerMoved events that
-        // arrive during a file drag: pointer_pos above is stale or
-        // absent then (see drag_pointer_pos), so gating the drop
-        // overlay on it hid the overlay entirely. The cached
-        // position survives the drop frame itself (hovered_files
-        // clears as dropped_files fills) and resets after.
+        // Track the cursor during a file drag from PointerMoved
+        // events and, on Windows, from Win32 (see
+        // drag_pointer_pos): pointer_pos above is stale or absent
+        // then, so gating the drop overlay on it hid the overlay
+        // entirely. The cached position survives the drop frame
+        // itself (hovered_files clears as dropped_files fills)
+        // and resets after.
         if is_hovering_files {
             let moved_pos = ctx.input(|i| {
                 i.events.iter().rev().find_map(|event| match event {
@@ -3066,6 +3067,20 @@ impl OscRelayApp {
             if let Some(pos) = moved_pos {
                 self.drag_pointer_pos = Some(pos);
             }
+            // On Windows the drag reports no position to egui at
+            // all, so read the cursor from Win32 instead: client
+            // pixels over pixels-per-point are egui points, which
+            // is what the pane rect is measured in. This is what
+            // confines the overlay to the apps pane there.
+            let hwnd = self.tray_channel.main_hwnd.load(Ordering::SeqCst);
+            if let Some((x, y)) = platform::cursor_client_position(hwnd) {
+                let scale = ctx.pixels_per_point();
+                self.drag_pointer_pos = Some(egui::pos2(x as f32 / scale, y as f32 / scale));
+            }
+            // The cursor can cross the pane edge without egui
+            // seeing any event, so keep frames coming for the
+            // length of the drag; the overlay tracks the cursor.
+            ctx.request_repaint();
         } else if ctx.input(|i| i.raw.dropped_files.is_empty()) {
             self.drag_pointer_pos = None;
         }
