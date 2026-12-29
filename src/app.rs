@@ -261,6 +261,12 @@ pub struct OscRelayApp {
     // position can be had at all, and then the drop overlay
     // falls back to showing. Runtime state only.
     drag_pointer_pos: Option<egui::Pos2>,
+    // Screen y where the apps list starts, below the pane
+    // header (title row, drop hint, folder and selection
+    // rows). The drop overlay frame starts there so its top
+    // edge does not cross the header text. Refreshed every
+    // frame the section is drawn. Runtime state only.
+    apps_list_top: f32,
     new_folder_text: String,
     // Runtime state for folder rename edit mode. Never saved to config.json.
     renaming_folder: Option<String>,
@@ -606,6 +612,7 @@ impl OscRelayApp {
             expanded_destinations: HashSet::new(),
             guide_active,
             drag_pointer_pos: None,
+            apps_list_top: 0.0,
             new_folder_text: String::new(),
             renaming_folder: None,
             rename_buffer: String::new(),
@@ -1762,16 +1769,25 @@ impl OscRelayApp {
     /// in the center. Paint only, on a foreground layer, so it
     /// never takes input. hovered_files holds OS file drags only,
     /// so internal row drags (reorder, folder move) never show it.
-    /// The dashed frame drawn inside the apps pane.
-    fn drop_frame_rect(pane: egui::Rect) -> egui::Rect {
-        pane.shrink(12.0)
+    /// The dashed frame drawn inside the apps pane: inset
+    /// 12 px from the sides and bottom, and starting below
+    /// the pane header so the top edge does not cross the
+    /// header text. When the header is scrolled out of view
+    /// the plain 12 px top inset applies again.
+    fn drop_frame_rect(pane: egui::Rect, list_top: f32) -> egui::Rect {
+        let mut rect = pane.shrink(12.0);
+        rect.min.y = rect.min.y.max(list_top + 4.0);
+        rect
     }
 
-    fn paint_drop_overlay(ctx: &egui::Context, pane: egui::Rect) {
+    fn paint_drop_overlay(ctx: &egui::Context, pane: egui::Rect, list_top: f32) {
         if !pane.is_positive() {
             return;
         }
-        let rect = Self::drop_frame_rect(pane);
+        let rect = Self::drop_frame_rect(pane, list_top);
+        if !rect.is_positive() {
+            return;
+        }
         let radius = 16.0_f32.min(rect.width() / 2.0).min(rect.height() / 2.0);
         let accent = Status::Accent.color(ctx.theme() == egui::Theme::Dark);
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -1931,6 +1947,7 @@ impl OscRelayApp {
             });
         }
         ui.separator();
+        self.apps_list_top = ui.cursor().top();
 
         ui.push_id("dest_scroll", |ui| {
             // The first-run guide: the steps to a working relay,
@@ -3231,7 +3248,7 @@ impl OscRelayApp {
                 .drag_pointer_pos
                 .is_none_or(|pos| apps_pane_rect.contains(pos))
         {
-            Self::paint_drop_overlay(&ctx, apps_pane_rect);
+            Self::paint_drop_overlay(&ctx, apps_pane_rect, self.apps_list_top);
         }
 
         for action in profile_actions {
