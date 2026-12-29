@@ -253,6 +253,14 @@ pub struct OscRelayApp {
     // apps registered, off once the relay receives its first
     // packet. Runtime state only.
     guide_active: bool,
+    // Last pointer position reported by a PointerMoved event while
+    // OS files were being dragged over the window. During a file
+    // drag the pointer position is often not reported at all (on
+    // Windows the drag is owned by the source application, winit
+    // delivers no CursorMoved, and leaving for the source already
+    // cleared the position), so this stays None there and the
+    // drop overlay falls back to showing. Runtime state only.
+    drag_pointer_pos: Option<egui::Pos2>,
     new_folder_text: String,
     // Runtime state for folder rename edit mode. Never saved to config.json.
     renaming_folder: Option<String>,
@@ -597,6 +605,7 @@ impl OscRelayApp {
             fallback_ephemeral_port: None,
             expanded_destinations: HashSet::new(),
             guide_active,
+            drag_pointer_pos: None,
             new_folder_text: String::new(),
             renaming_folder: None,
             rename_buffer: String::new(),
@@ -3041,6 +3050,25 @@ impl OscRelayApp {
                 .or_else(|| i.pointer.hover_pos())
                 .or_else(|| i.pointer.latest_pos())
         });
+        // Track the pointer only from PointerMoved events that
+        // arrive during a file drag: pointer_pos above is stale or
+        // absent then (see drag_pointer_pos), so gating the drop
+        // overlay on it hid the overlay entirely. The cached
+        // position survives the drop frame itself (hovered_files
+        // clears as dropped_files fills) and resets after.
+        if is_hovering_files {
+            let moved_pos = ctx.input(|i| {
+                i.events.iter().rev().find_map(|event| match event {
+                    egui::Event::PointerMoved(pos) => Some(*pos),
+                    _ => None,
+                })
+            });
+            if let Some(pos) = moved_pos {
+                self.drag_pointer_pos = Some(pos);
+            }
+        } else if ctx.input(|i| i.raw.dropped_files.is_empty()) {
+            self.drag_pointer_pos = None;
+        }
         // One clone of the frame snapshot, shared by both panels
         // (they take it by reference); the panels are &mut self
         // methods, so it cannot borrow frame_hmd_status directly.
@@ -3179,9 +3207,15 @@ impl OscRelayApp {
             apps_pane_rect = apps_frame.response.rect;
         });
 
-        // The overlay shows only while the pointer is over the
-        // apps pane, the one place a drop adds apps.
-        if is_hovering_files && pointer_pos.is_some_and(|pos| apps_pane_rect.contains(pos)) {
+        // The overlay shows while the pointer is over the apps
+        // pane, the one place a drop adds apps. When no pointer
+        // position is reported during the drag, it shows anyway:
+        // hiding it then hid it for the whole drag.
+        if is_hovering_files
+            && self
+                .drag_pointer_pos
+                .is_none_or(|pos| apps_pane_rect.contains(pos))
+        {
             Self::paint_drop_overlay(&ctx, apps_pane_rect);
         }
 
@@ -3513,13 +3547,12 @@ impl OscRelayApp {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
             // The apps pane is the drop area, nothing else. The
-            // pointer position on the drop frame says where the
-            // files landed; when no position is available, accept
+            // last position reported during the drag says where
+            // the files landed; when none was reported, accept
             // rather than lose the drop.
-            let inside_pane = match pointer_pos {
-                Some(pos) => apps_pane_rect.contains(pos),
-                None => true,
-            };
+            let inside_pane = self
+                .drag_pointer_pos
+                .is_none_or(|pos| apps_pane_rect.contains(pos));
             if inside_pane {
                 self.handle_dropped_files(dropped);
             }
