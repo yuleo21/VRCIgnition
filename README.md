@@ -1,10 +1,30 @@
+<div align="center">
+
+<img src="assets/icon.svg" width="96" alt="VRC Ignition icon">
+
 # VRC Ignition
 
-VRC Ignition is a VRChat launcher with launch presets, companion tools and an OSC relay. It can also start and stop apps automatically on HMD connection, SteamVR events and VRChat events.
+**An ultra-lightweight launcher for VRChat, its companion tools, and OSC.**
 
-## Status
+[![Release](https://img.shields.io/github/v/release/yuleo21/VRCIgnition?include_prereleases&style=flat-square&color=5aaaFF&label=release)](https://github.com/yuleo21/VRCIgnition/releases)
+[![License](https://img.shields.io/github/license/yuleo21/VRCIgnition?style=flat-square&color=5aaaFF)](LICENSE)
 
-Beta. The specification is [SPEC.md](SPEC.md).
+[Download](https://github.com/yuleo21/VRCIgnition/releases) · [Usage](#usage) · [Issues](https://github.com/yuleo21/VRCIgnition/issues)
+
+</div>
+
+VRC Ignition launches VRChat with saved presets, starts and stops companion tools, and relays OSC to them. Apps can also start and stop automatically on HMD connection, SteamVR events, and VRChat events. Closing the window leaves it running in the tray as a background process of a few MB, still monitoring and relaying.
+
+> **Status:** Beta. The specification is [SPEC.md](SPEC.md).
+
+## Features
+
+- **Launch presets** — save launch options together with the apps to start alongside VRChat, and launch either a preset or a custom setup in one click
+- **Multiple instances** — per-instance OSC port allocation, with every documented VRChat launch option reachable from dedicated controls
+- **Companion apps** — register any file, organize it in folders, start and stop in bulk, and undo any settings change
+- **Automation** — start or stop apps on HMD, SteamVR, and VRChat events, with delays and condition rules
+- **OSC relay** — forwards VRChat's OSC to each app, with an OSCQuery fallback when the listen port is taken
+- **Background mode** — close the window and keep monitoring and relaying from the tray, or run with no window at all
 
 ## Install
 
